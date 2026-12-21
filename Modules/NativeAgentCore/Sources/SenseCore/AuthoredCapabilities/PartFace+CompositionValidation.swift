@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFace+CompositionValidation.swift` | Composition block validation (stat, gauge, status table, timeline; a new face's block of those kinds refused at admission without its payload, a saved packet's still decoded as before): each field's kind and bounds, a value or a bind for what it must show, a stat's trace a list of numbers or a bind into one list, a gauge's warn and critical within each end it gives (a min left out being 0) with critical past warn (judged only when low_is_bad is a Boolean or left out), each bind's field and path, a table's or timeline's rows given or taken from one list (never both, never two lists), every fault collected at its path, naming what is wrong (never a supplied value or path) and then the composition's whole shape with one example |
+// Blueprint: | `PartFace+CompositionValidation.swift` | Composition block validation (stat, gauge, status table, timeline; a new face's block of those kinds refused at admission without its payload, a saved packet's still decoded as before): each field's kind and bounds, a value or a bind for what it must show, a stat's trace a list of numbers or a bind into one list, a stat's tone (good, warn or bad) and better (up or down), a gauge's form (dial, ring or bar), its warn, critical and target within each end it gives (a min left out being 0) with critical past warn (judged only when low_is_bad is a Boolean or left out) and its zones' words (normal, and warn and critical only beside their lines), a timeline event's end (an ISO 8601 instant or clock time of the same kind as its time, not before it, every span in one timeline of one kind) and tone (good, warn or bad), its bind taking time and words with end and tone optional, each bind's field and path, a table's or timeline's rows given or taken from one list (never both, never two lists), every fault collected at its path, naming what is wrong (never a supplied value or path) and then the composition's whole shape with one example |
 
 extension PartFace {
     static func validateFaceComposition(_ block: [String: JSONValue], kind: String, at path: Path, _ faults: Faults) {
@@ -103,8 +103,15 @@ private struct CompositionCheck {
         return Set(entries.keys)
     }
 
+    func choice(_ value: JSONValue?, _ allowed: [String], _ words: String, at place: Path) {
+        guard let value else { return }
+        if !allowed.contains(value.stringValue ?? "") { refused(place, words) }
+    }
+
     func stat(_ fields: [String: JSONValue], at place: Path) {
         only(fields, PartFace.Stat.fields, "A stat", at: place)
+        choice(fields["tone"], PartFace.Stat.tones, "stat.tone is good, warn or bad: the state its figure wears.", at: place["tone"])
+        choice(fields["better"], PartFace.Stat.betters, "stat.better is up or down: the way its delta is good.", at: place["better"])
         words(fields["label"], "stat.label", at: place["label"], limit: 80)
         words(fields["unit"], "stat.unit", at: place["unit"], limit: 16)
         words(fields["since"], "stat.since", at: place["since"], limit: 40)
@@ -144,6 +151,24 @@ private struct CompositionCheck {
         }
         let warn = number(fields["warn"], "gauge.warn", at: place["warn"])
         let critical = number(fields["critical"], "gauge.critical", at: place["critical"])
+        let target = number(fields["target"], "gauge.target", at: place["target"])
+        choice(fields["form"], PartFace.Gauge.forms, "gauge.form is dial, ring or bar.", at: place["form"])
+        if let given = fields["zones"] {
+            if case .object(let named) = given, !named.isEmpty {
+                for (zone, words) in named.sorted(by: { $0.key < $1.key }) {
+                    guard PartFace.Gauge.zoneNames.contains(zone) else {
+                        refused(place["zones"][zone], "gauge.zones names only normal, warn and critical.")
+                        continue
+                    }
+                    if zone != "normal", fields[zone] == nil {
+                        refused(place["zones"][zone], "gauge.zones.\(zone) names a zone the gauge has no \(zone) line for.")
+                    }
+                    self.words(words, "gauge.zones.\(zone)", at: place["zones"][zone], limit: PartFace.Gauge.zoneLimit)
+                }
+            } else {
+                refused(place["zones"], "gauge.zones is {normal?, warn?, critical?}: the word its state says in each zone.")
+            }
+        }
         var falls: Bool? = false
         if let given = fields["low_is_bad"] {
             falls = given.boolValue
@@ -154,7 +179,7 @@ private struct CompositionCheck {
             }
         }
         let top: Double? = bound.contains("max") ? nil : high
-        for (name, line) in [("warn", warn), ("critical", critical)] {
+        for (name, line) in [("warn", warn), ("critical", critical), ("target", target)] {
             guard let line else { continue }
             if let floor, line < floor {
                 refused(place[name], "gauge.\(name) lies below its min (0 when left out); a line is drawn within its range.")
@@ -231,10 +256,11 @@ private struct CompositionCheck {
         let listed = fields["events"] != nil
         if !listed, fields["bind"] == nil { refused(place["events"], "A timeline holds events or binds them; this one does neither.") }
         if listed, fields["bind"] != nil { refused(place["bind"], "A timeline takes its events from events or from one list with bind, not both.") }
-        if !bound.isEmpty, bound != PartFace.Timeline.binds {
-            refused(place["bind"][PartFace.Timeline.binds.subtracting(bound).sorted().first ?? "time"],
+        if !bound.isEmpty, !PartFace.Timeline.needs.isSubset(of: bound) {
+            refused(place["bind"][PartFace.Timeline.needs.subtracting(bound).sorted().first ?? "time"],
                     "timeline.bind takes both time and words from the list.")
         }
+        var kind: Bool?
         for (index, entry) in events.enumerated() {
             let what = "timeline.events[\(index)]"
             let at = place["events"][index]
@@ -245,6 +271,15 @@ private struct CompositionCheck {
             only(event, PartFace.Timeline.eventFields, what, at: at)
             words(event["time"], what + ".time", at: at["time"], limit: PartFace.Timeline.timeLimit)
             words(event["words"], what + ".words", at: at["words"], limit: PartFace.Timeline.wordLimit)
+            words(event["end"], what + ".end", at: at["end"], limit: PartFace.Timeline.timeLimit)
+            choice(event["tone"], PartFace.Timeline.tones, what + ".tone is good, warn or bad.", at: at["tone"])
+            if let end = event["end"]?.stringValue {
+                if let fault = PartFace.Timeline.spanFault(from: event["time"]?.stringValue, to: end, kind: kind) {
+                    refused(at["end"], what + ".end: " + fault + "; an end is the same kind as its time, not before it, and every span in one timeline one kind.")
+                } else {
+                    kind = kind ?? PartFace.Timeline.moment(end)?.clock
+                }
+            }
             for field in ["time", "words"] where event[field] == nil { refused(at[field], "\(what) gives its \(field).") }
         }
     }

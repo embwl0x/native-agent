@@ -3,9 +3,17 @@ import SenseCore
 import NativeAgentCore
 import ProviderRouting
 import MindCore
-// Blueprint: | `ModelRoundKernel.swift` | Shared request fitting, stream consumption and incremental prose release for resident and helper turns; a request carrying `app` marks the kept hand used |
+// Blueprint: | `ModelRoundKernel.swift` | Fit resident and helper rounds, stream prose and bound each unfinished call before dispatch |
 
 enum ModelRoundKernel {
+    struct DraftLimit: LocalizedError {
+        static let bytes = 2 * AbilityStore.sourceLimit
+        let received: Int
+        var errorDescription: String? {
+            "An unfinished tool call exceeded the inline limit again. No calls from that round ran. Earlier steps are preserved."
+        }
+    }
+
     class Stream {
         var iterAccumulated = ""
         var pendingProtocolDelta = ""
@@ -22,11 +30,24 @@ enum ModelRoundKernel {
             codec.proseReleasedAtDispatch(pendingProtocolDelta, lineHasProse: lineHasProse)
         }
 
-        func release(_ event: LLMMessageStreamEvent, codec: ToolCallCodec) -> String {
+        private var nextMarkerCheck = DraftLimit.bytes
+
+        func release(_ event: LLMMessageStreamEvent, codec: ToolCallCodec) throws -> String {
+            if case .callInput(let input) = event, input.bytes > DraftLimit.bytes {
+                throw DraftLimit(received: input.bytes)
+            }
             guard case .textDelta(let delta) = event else { return "" }
             iterAccumulated += delta
             pendingProtocolDelta += delta
-            return codec.releasableProse(holding: &pendingProtocolDelta, lineHasProse: &lineHasProse)
+            let safe = codec.releasableProse(holding: &pendingProtocolDelta, lineHasProse: &lineHasProse)
+            let held = pendingProtocolDelta.utf8.count
+            if held > nextMarkerCheck {
+                if let draft = ToolCallParser.callBeingWritten(in: pendingProtocolDelta), draft.input.utf8.count > DraftLimit.bytes {
+                    throw DraftLimit(received: draft.input.utf8.count)
+                }
+                nextMarkerCheck = held + 1024
+            } else if held <= DraftLimit.bytes { nextMarkerCheck = DraftLimit.bytes }
+            return safe
         }
     }
 
@@ -35,23 +56,25 @@ enum ModelRoundKernel {
                               root: URL, surface: String, session: String?, owner: String,
                               turn: Turn, call: LLMCall) async throws -> (conversation: [LLMMessage], wire: [LLMMessage], reasoningCharacters: Int) {
         let fixed = LLMMessage.inputCharacters([], system: system, tools: tools ?? [])
-        @Sendable func request(_ wire: [LLMMessage]) async throws -> (size: SessionContextRequest, replay: Int) {
-            let replay = try await (turn.client as? ProviderLLMClient)?.reasoningCharacters(messages: wire, system: system, tools: tools,
+        @Sendable func reasoning(_ wire: [LLMMessage]) async throws -> Int {
+            try await (turn.client as? ProviderLLMClient)?.reasoningCharacters(messages: wire, system: system, tools: tools,
                 model: context.modelId, provider: context.providerId ?? call.admission?.provider, call: call) ?? 0
-            let size = try SessionContextRequest(messages: wire, systemAndToolsCharacters: fixed + replay, historyCharacters: 0)
-            return (size, replay)
         }
-        let fitted = try await TurnToolResultPointers.fit(messages, window: window, dataRoot: root,
-            surface: surface, sessionID: session, turn: turn) { candidate in
-            let wire = try codec.providerMessages(candidate, records: records, schemas: context.toolSchemas, turn: turn)
-            return try await SessionContextMeasurement.measure(request(wire).size, sessionId: owner, model: context.modelId,
-                providerID: context.providerId, dataRoot: root, windowTokens: window, call: call)
+        @Sendable func prepare(_ conversation: [LLMMessage]) throws -> TurnToolResultPointers.Candidate {
+            let wire = try codec.providerMessages(conversation, records: records, schemas: context.toolSchemas, turn: turn)
+            let base = try SessionContextRequest(messages: wire, systemAndToolsCharacters: fixed, historyCharacters: 0)
+            return .init(wire: wire, base: base)
         }
-        let wire = try codec.providerMessages(fitted, records: records, schemas: context.toolSchemas, turn: turn)
-        let admitted = try await request(wire)
-        try await SessionContextMeasurement.requireFits(admitted.size, sessionId: owner, model: context.modelId,
-            providerID: context.providerId, dataRoot: root, windowTokens: window, call: call)
-        return (fitted, wire, admitted.replay)
+        let (fitted, prepared, checks) = try await TurnToolResultPointers.fit(messages, window: window, dataRoot: root,
+            surface: surface, sessionID: session, turn: turn, prepare: prepare) { candidate in
+            let size = try await candidate.base.includingReasoning(reasoning(candidate.wire))
+            return try await SessionContextMeasurement.measure(size, sessionId: owner, model: context.modelId,
+                providerID: context.providerId, dataRoot: root, call: call)
+        }
+        let replay = try await reasoning(prepared.wire)
+        try await SessionContextMeasurement.requireFits(prepared.base.includingReasoning(replay), sessionId: owner, model: context.modelId,
+            providerID: context.providerId, dataRoot: root, windowTokens: window, call: call, pointerChecks: checks)
+        return (fitted, prepared.wire, replay)
     }
 
     @discardableResult

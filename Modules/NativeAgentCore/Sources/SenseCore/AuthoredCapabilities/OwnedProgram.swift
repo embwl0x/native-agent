@@ -56,6 +56,6 @@ public struct OwnedProgram: Codable, Sendable, Equatable {
 }
 
 extension OwnedProgram {
-    public static let verbs: Set<String> = ["read", "find", "log", "expect", "expect_fail", "decide", "step"]
+    public static let verbs: Set<String> = ["read", "find", "log", "past", "expect", "expect_fail", "decide", "step"]
 
 }

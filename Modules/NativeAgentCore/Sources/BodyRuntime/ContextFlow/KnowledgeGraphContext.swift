@@ -86,7 +86,8 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
             let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
             let byID = try await memory.uniqueContextRecords(ids: ids)
             exclusion.atomIDs.formUnion(supported.lazy.filter { _, id, compiled in
-                !MemoryContext.speakable(byID[MemoryStorage.contextRecordID(id)], compiledAt: compiled, on: surface)
+                MemoryContext.admittedDisclosure(byID[MemoryStorage.contextRecordID(id)]?.record,
+                                                 compiledAt: compiled, on: surface) == nil
             }.map(\.0.draft.id))
         } catch {
             exclusion.atomIDs.formUnion(supported.map(\.0.draft.id))
@@ -198,13 +199,14 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
                          audience: AssociationAudience, memory: MemoryStore) async throws -> Set<ContextAtomID> {
         guard try MemoryPolicyGate.knowledgeGraphEnabled(dataRoot: dataRoot) else { return [] }
         let records = try await memory.uniqueContextRecords(ids: Array(ids.keys))
-        let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, records.values.map(\.extras))
+        let trust = PeerDataTaint.readTrust(dataRoot, records.values.flatMap(\.principals))
         var verified: Set<ContextAtomID> = []
-        for (key, record) in records {
+        for (key, row) in records {
             guard let id = ids[key], let atom = generation.atoms(id: id).first else { continue }
-            if MemoryContext.speakable(record, compiledAt: atom.draft.freshness.updatedAt, on: need.surface),
-               MemoryRecordDisclosurePolicy.classify(record)?.privacy.rawValue == atom.draft.privacy.rawValue,
-               MemoryContext.provenanceMatches(record, atom: atom, trust: trust), audience.permits(atom.draft) {
+            if let disclosure = MemoryContext.admittedDisclosure(row.record, compiledAt: atom.draft.freshness.updatedAt, on: need.surface),
+               MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: row.record.validTo, at: Date()),
+               disclosure.privacy.rawValue == atom.draft.privacy.rawValue,
+               MemoryContext.provenanceMatches(row, atom: atom, trust: trust), audience.permits(atom.draft) {
                 verified.insert(id)
             }
         }

@@ -85,11 +85,22 @@ without that check reads the same row through the listed first-party spelling
 (dated and undated names of one model are the same row; OpenRouter matches
 exactly). Capabilities are outside the admission's equality and its saved form,
 so a resumed turn reads them again. `ContextBudgetPolicy` takes the turn's window
-from them, and the turn's own history fitting uses that window every round. Before dispatch, Google checks
+from them, and the turn's own history fitting uses that window every round. Before dispatch, Google and DeepSeek check
 the request's API key against routing's saved credential verdict, including for
 parts that explicitly select a surface. `ProviderSurfaceGroups` names
 the shared Chat, Work, and Memory and mind choices. Dependent operations read the
 admission or its failure. Independent groups can keep working.
+
+DeepSeek uses the protected API-key entry and checks it against `GET /models`.
+The built-in Flash and Pro descriptors supply fields missing from ID-only
+lists. DeepSeek's stated context window, output ceiling, input modalities,
+and thinking levels take precedence when present. Flash can take images and
+Pro has text input according to the built-in descriptors. The admitted
+model's catalog determines what the transport sends. A provider default of
+`none` turns thinking off. DeepSeek uses the shared call-bound reasoning
+profile and requires a `reasoning_content` field on every assistant row.
+The shared encoder fills that field with an empty string when no live tool-call
+reasoning is held. See [the turn's request assembly](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled).
 
 Cloud speech reads Chat's provider from `chatRouteProvider()` and uses that
 provider's declared speech model.

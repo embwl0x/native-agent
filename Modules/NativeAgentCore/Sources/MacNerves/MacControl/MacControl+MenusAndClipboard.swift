@@ -1,4 +1,5 @@
 import Foundation
+import ApplicationServices
 import NativeAgentCore
 import PersistenceCore
 import Synchronization
@@ -255,7 +256,19 @@ extension MacControl {
                 output: .object(output),
                 error: result.error, durationMs: result.durationMs)
         }
-        return held.value.recording(held.receipt)
+        var receipt = held.receipt
+        if held.value.ok, held.value.verification == .unverified, receipt["sheet_appeared"] == .bool(true),
+           case .object(let fields) = held.value.output {
+            let seen = MacActClosedLoop.ActClassification(status: "acted", note: MacWindowSurface.Change.attached.rawValue).receipt
+            return MacControlResult(ok: true, action: held.value.action,
+                output: .object(fields.merging(receipt) { _, new in new }.merging(seen) { _, new in new }),
+                error: nil, durationMs: held.value.durationMs)
+        }
+        if held.value.ok, held.value.verification == .unverified {
+            let path = held.value.output.objectValue?["path"]?.stringValue ?? "the selected menu command"
+            receipt["message"] = .string(MacFourVerbs.unconfirmedMenuPress(path))
+        }
+        return held.value.recording(receipt)
     }
 
     private enum MenuPressCommand {
@@ -427,20 +440,30 @@ extension MacControl {
         let windowsBefore: [MacAXWindowRef]
         do { windowsBefore = try accessibilityActSource(context: context).windows(pid: pid, context: context) }
         catch { return press.refuse("window_evidence_unavailable", error.localizedDescription) }
-        let focusedBefore = accessibilityActSource(context: context).focusedElement(pid: pid, context: context)
-        let shortcut = accessibilityActSource(context: context).menuShortcut(target, context: context)
-            .flatMap { try? MacKeySyntax.parseChords($0.chord).first }
-        let declaration: MacActClosedLoop.DeclaredEffect =
-            shortcut?.keyCode == 0x00 && shortcut?.modifiers == .command ? .selectAll : .surface(nil)
+        let command = item.titlePath.last.map(MacMenuBar.normalized)
+        let selectAll = command == "select all" || source.menuShortcut(target, context: context)?.chord == "cmd+a"
+        let bold = command == "bold"
+        let save = command == "save"
+        let editor = bold ? source.focusedElement(pid: pid, context: context) : nil
         let collector = MacAXEffectCollector()
         let observation = effectObserverSource.install(
             pid: pid, kinds: MacActClosedLoop.notificationKinds,
             onNotification: { collector.record($0) })
         defer { observation?.stop() }
-        let surfaceCommand = if case .surface = declaration { true } else { false }
+        let surfaceCommand = !selectAll && !bold
         let listed = surfaceCommand ? MacWindowSurface.listed(pid, context) : nil
         let parent = continuation?.window ?? source.focusedWindow(pid: pid, context: context)?.identity
         let surface = surfaceCommand ? MacWindowSurface(parent, context: context) : nil
+        func edited() -> Bool? {
+            guard let window = parent?.nativeWindow else { return nil }
+            return MacAXExecutionLane.sync { MacAXAttributeRead.copyBool(window.element, kAXEditedAttribute, context: context) }
+        }
+        func formatting() -> (range: NSRange, bold: Bool)? {
+            guard let editor else { return nil }
+            return (source as? SystemMacAXActSource)?.selectedBold(editor, context: context)
+        }
+        let editedBefore = save ? edited() : nil
+        let formatBefore = bold ? formatting() : nil
         if let refusal = capturedWindowRefusal() { return refusal }
         if let refusal = frontRefusal() { return refusal }
         let performedAt = now()
@@ -470,9 +493,21 @@ extension MacControl {
         }
         press.pressed = true
         func pass() -> MacActClosedLoop.ActClassification {
-            let input = surfaceCommand ? nil : focusedBefore.flatMap { accessibilityActSource(context: context).textInput($0, context: context) }
-            return MacActClosedLoop.verify(declaration,
-                value: input?.value, selection: input?.selection,
+            if save, editedBefore == true, edited() == false {
+                return .init(status: "acted", note: "The same document window cleared its edited flag.")
+            }
+            if bold {
+                if let before = formatBefore, let after = formatting(), before.range == after.range, before.bold != after.bold {
+                    return .init(status: "acted", note: after.bold ? "The selected text is now bold." : "The selected text is no longer bold.")
+                }
+                return .init(status: "acted_unobserved", reason: "effect_unreadable")
+            }
+            if selectAll {
+                let focus = source.focusedElement(pid: pid, context: context)
+                let input = focus.flatMap { source.textInput($0, context: context) }
+                return MacActClosedLoop.verify(.selectAll, value: input?.value, selection: input?.selection)
+            }
+            return MacActClosedLoop.verify(.surface(nil),
                 surfaceChanged: MacWindowSurface.newWindow(pid, since: listed, known: windowsBefore, context: context),
                 processGone: accessibilitySource(context: context).appInfo(pid: pid) == nil,
                 transition: surface?.change(context: context))
@@ -481,7 +516,8 @@ extension MacControl {
         let signals = MacWaitSignals(collector: collector, startedAt: performedAt)
         defer { signals.stop() }
         _ = await macSettle("menu_press", signals: signals, patience: Double(MacActClosedLoop.defaultWaitMs) / 1000,
-            until: surfaceCommand ? MacActClosedLoop.navigationNotificationKinds : ["AXSelectedTextChanged", "AXSelectedChildrenChanged"]) {
+            until: surfaceCommand ? MacActClosedLoop.navigationNotificationKinds :
+                ["AXSelectedTextChanged", "AXSelectedChildrenChanged", "AXValueChanged", "AXTitleChanged"]) {
             verdict = pass()
             return verdict.status == "acted"
         }

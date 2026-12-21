@@ -5,7 +5,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `RuntimeReadProjection.swift` | Checked activity and observed context usage; unknown measurements stay unavailable |
+// Blueprint: | `RuntimeReadProjection.swift` | Checked activity and the selected route's last observed input against its verified model window |
 
 public struct ActivityEvent: Identifiable, Codable, Hashable, Sendable {
     public var id: String
@@ -60,35 +60,29 @@ public enum RuntimeReadouts {
         model: String? = nil,
         providerID: String,
         dataRoot: URL
-    ) async throws -> SessionContextStatus {
+    ) throws -> SessionContextStatus {
         let resolvedModel = model ?? ""
-        guard let window = ContextBudgetPolicy.windowTokens(forModel: resolvedModel, providerID: providerID, dataRoot: dataRoot) else {
+        guard let window = ContextBudgetPolicy.windowTokens(forModel: resolvedModel, providerID: providerID, dataRoot: dataRoot),
+              window > 0 else {
             throw ProviderRoutingError.configurationFailed("The selected model's context window is unavailable. Refresh its catalog in Providers.")
         }
-        guard let measurement = try await SessionContextMeasurement.read(sessionId: sessionId,
-            model: resolvedModel, providerID: providerID, dataRoot: dataRoot, windowTokens: window,
-            call: .init(turn: nil, surface: "chat", purpose: "context_usage", session: sessionId)),
-            let usedTokens = measurement.observedInputTokens else {
+        guard let receipt = try LLMCallTraceRecorder.readSessionUsage(sessionId: sessionId,
+            model: resolvedModel, providerID: providerID, dataRoot: dataRoot) else {
             throw RuntimeReadError.unreadableFeed("""
                 Context usage has not been observed for this session's selected provider and model. Send a turn on this route to obtain a provider \
                 usage receipt.
                 """)
         }
-        let budget = window
-        let percent = (Double(usedTokens) / Double(budget)) * 100.0
-
         return SessionContextStatus(
             session_id: sessionId,
-            used_tokens: usedTokens,
-            previous_turn_tokens: measurement.previousTurnTokens,
-            turn_delta_tokens: measurement.turnDeltaTokens,
-            budget: budget,
-            percent: percent,
-            message_count: measurement.messageCount,
+            used_tokens: receipt.lastRequestInputTokens,
+            previous_turn_tokens: receipt.previousTurnInputTokens,
+            turn_delta_tokens: receipt.turnInputDeltaTokens,
+            budget: window,
+            percent: Double(receipt.lastRequestInputTokens) / Double(window) * 100,
             model: resolvedModel,
             context_loaded: true,
-            context_mode: "provider_usage_receipt",
-            context_prompt_chars: measurement.renderedCharacters
+            context_mode: "provider_usage_receipt"
         )
     }
 

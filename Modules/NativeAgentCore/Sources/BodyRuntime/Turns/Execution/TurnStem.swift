@@ -56,6 +56,7 @@ final class TurnStem {
         var ctx: TurnContext
         var providerTools: ProviderToolNameMap
         var bookkeeping = Task<Void, Never> {}
+        private var pendingBookkeeping: (@Sendable () -> Task<Void, Never>)?
         var conversation: [LLMMessage] = []
 
         func keep(prose: String) {
@@ -92,13 +93,23 @@ final class TurnStem {
                 LocalToolImage.boundConversation(&conversation)
                 turn.execution?.keepPixels(LocalToolImage.imageNames(conversation))
             }
-            let seed = prefixSeed
-            let telemetry = Task { await TurnEngine.preparePrefixTelemetry(seed) }
-            prefixSink?.setPending(Task { let result = await telemetry.value; return result.snapshot })
-            bookkeeping = Task { [remPinsDataRoot] in
-                await TurnEngine.recordDispatchBookkeeping(seed: seed, telemetry: telemetry, sink: prefixSink, surface: surface, sessionId: sessionId,
-                    runId: runId, userMessageID: replacementUserMessageID, dataRoot: remPinsDataRoot, turn: turn)
+            pendingBookkeeping = {
+                let publication = Task {
+                    await TurnEngine.recordDispatchBookkeeping(seed: prefixSeed, surface: surface, sessionId: sessionId,
+                        runId: runId, userMessageID: replacementUserMessageID, dataRoot: remPinsDataRoot, turn: turn)
+                }
+                prefixSink?.setPending(publication)
+                return Task {
+                    let snapshot = await publication.value
+                    prefixSink?.set(snapshot)
+                }
             }
+        }
+
+        func startBookkeeping() {
+            guard let start = pendingBookkeeping else { return }
+            pendingBookkeeping = nil
+            bookkeeping = start()
         }
     }
 
@@ -113,15 +124,15 @@ final class TurnStem {
         var cameToMindHeld: Set<ContextAtomID> = []
         var reminders: [Reminder] = []
         var agentNow: AgentNowCursor?
+        var actsThrough: Date?
         var lastBreath: String?
         var breathActs: Set<String>
 
         init(commitInstructionDelivery: (@Sendable () async throws -> Void)?, commitPartsDelivery: (@Sendable (String) -> Void)?,
-             replayedArrivals: Set<String>, agentNow: AgentNowCursor?, breathActs: Set<String>) {
+             replayedArrivals: Set<String>, breathActs: Set<String>) {
             self.commitInstructionDelivery = commitInstructionDelivery
             self.commitPartsDelivery = commitPartsDelivery
             self.replayedArrivals = replayedArrivals
-            self.agentNow = agentNow
             self.breathActs = breathActs
         }
     }
@@ -129,6 +140,7 @@ final class TurnStem {
     final class Voice {
         var spoken = false
         var visibleText = ""
+        var arrivalMark = 0
         var retainedProse = ""
         var workingCommentaryCharacters = 0
         var liveLast: Character?
@@ -153,7 +165,6 @@ final class TurnStem {
         var repeated = (calls: [JSONValue](), call: "", count: 0), longest = (call: "", count: 0)
         var practiceChecked: Set<String> = [], practiceNoted = false
         var providerCallCount = 0
-        var openingAdditionalCharacters = 0
         var providerFailurePending: Bool
         var round: (calls: [ParsedToolCall], raw: String, codec: TextMarkerCodec?, boundary: LLMToolBoundaryReason?)?
 
@@ -196,6 +207,7 @@ final class TurnStem {
         self.owed = owed
         self.voice = voice
         self.tally = tally
+        self.turn[AgentScreen.WorkDelivery.self] = AgentScreen.WorkDelivery()
     }
 
     func dispatchContext(isolation: isolated (any Actor)? = #isolation) async throws -> TurnContext {
@@ -205,7 +217,10 @@ final class TurnStem {
     }
 
     func observed(_ result: TurnEngineResult, reason: TurnEngineResult.TerminalReason) -> TurnEngineResult {
-        return result.observingTerminal(reason: reason, counters: tally.counters, cognitiveContextDelivered: owed.cognitiveContextDelivered)
+        var observed = result.observingTerminal(reason: reason, counters: tally.counters, cognitiveContextDelivered: owed.cognitiveContextDelivered)
+        observed.lifeReading.elsewhereThrough = owed.agentNow?.at.map(NativeTimestampFormat.fractionalZulu)
+        observed.lifeReading.actsThrough = owed.actsThrough.map(NativeTimestampFormat.fractionalZulu)
+        return observed
     }
 
     func stopCarryingPartial() -> Error {

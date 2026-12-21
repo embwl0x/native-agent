@@ -51,9 +51,12 @@ struct PersonalityEditor: View {
                     ShellLoadingState(text: "Waiting on my saved profile…")
                 }
             }
+            .padding([.horizontal, .top], NativeAgentSpacing.xl)
             .padding(.bottom, NativeAgentSpacing.section)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
+        .tint(NativeAgentShell.text)
         .navigationTitle("Personality")
         .quietReadTask { await loadProfile(forceRefresh: false) }
     }
@@ -78,6 +81,9 @@ struct PersonalityEditor: View {
                   case .string(let notes)? = input.values?["notes"] else { throw formFailure("Enter the names and setup notes.") }
             if let issue = NativeAgentIdentity.nameValidationMessage(agent.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 throw WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["agentName": issue])
+            }
+            if let issue = NativeAgentIdentity.userNameValidationMessage(user) {
+                throw WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["userName": issue])
             }
             if input.checking { return await readStarter(agent: agent, user: user, notes: notes) }
             let reply = try await appModel.protectedFormAct(.onboarding(.complete(agentName: agent, personaType: "ai", userName: user)))
@@ -152,23 +158,24 @@ struct PersonalityEditor: View {
 
     private var docsPanel: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-            Picker("Document", selection: Binding(get: { selectedDocument?.id ?? "" }, set: { selectedDocumentID = $0 })) {
-                ForEach(appModel.personaDocuments) { document in
-                    Text(PersonalityDocumentPurpose.label(for: document.id)).tag(document.id)
+            FacePreferences(keys: [HazeColor.key]) {
+                if !appModel.personaDocuments.isEmpty {
+                    ShellTabs(tabs: appModel.personaDocuments.map { ShellTab(key: $0.id, title: PersonalityDocumentPurpose.label(for: $0.id)) },
+                              selection: Binding(get: { selectedDocument?.id ?? "" }, set: { selectedDocumentID = $0 }), label: "Document")
                 }
             }
-            .pickerStyle(.segmented)
-            .font(ShellType.label)
-            .hazeTinted()
             if let document = selectedDocument {
-                Text(PersonalityDocumentPurpose.explanation(for: document.id)).font(ShellType.body)
+                Text(PersonalityDocumentPurpose.explanation(for: document.id))
+                    .font(ShellType.pageSentence)
+                    .foregroundStyle(ShellInk.quiet)
                     .fixedSize(horizontal: false, vertical: true)
                 if ["USER", "MEMORY"].contains(document.id.uppercased()) {
                     FaceDocumentContent(text: document.content)
                 }
                 FaceView(face: documentFace(document), door: identityDoor, session: session)
                 if conflictDocumentID == document.id, let conflictVersion, conflictVersion.id == document.id {
-                    Text("Saved version read for this conflict — compare with your draft above").font(ShellType.label)
+                    Text("Saved version read for this conflict — compare with your draft above").font(ShellType.labelSemibold)
+                        .foregroundStyle(ShellInk.text)
                     FaceDocumentContent(text: conflictVersion.content)
                 }
             } else {
@@ -207,7 +214,7 @@ struct PersonalityEditor: View {
             actions.append(.init(id: "use-saved", label: "Use saved version", role: .destructive,
                 call: .init("persona.document.use-saved", ["id": .string(document.id)])))
         }
-        sections.append(.init(id: key + ".commands", footer: document.path, rows: [
+        sections.append(.init(id: key + ".commands", rows: [
             .init(id: key + ".commands", title: "Document", actions: actions)
         ]))
         return PartFace(sections: sections)
@@ -235,7 +242,7 @@ struct PersonalityEditor: View {
                     do {
                         let saved = try await appModel.savePersonaFormDocument(id: id, content: content, expectedContent: baseline)
                         conflictDocumentID = nil
-                        return .init(words: saved.filename + " saved", effects: .known, accepted: true,
+                        return .init(words: saved.title + " saved", effects: .known, accepted: true,
                             committed: [.init(id: "content", value: .string(saved.content))])
                     } catch {
                         if let failure = error as? WireFailure, failure.code == "persona_document_conflict" {
@@ -311,7 +318,7 @@ struct PersonalityEditor: View {
            outcome.committed?.contains(where: { $0.id == "agentName" }) == true,
            let notes = session.formValues(starterBlock, section: "face:persona.starter")["notes"]?.stringValue,
            !notes.isEmpty {
-            Text("Unsaved setup notes").font(ShellType.label)
+            Text("Unsaved setup notes").font(ShellType.labelSemibold).foregroundStyle(ShellInk.text)
             FaceDocumentContent(text: notes)
             FaceView(face: PartFace(sections: [.init(id: "persona.setup-notes", rows: [
                 .init(id: "persona.setup-notes", title: "Keep editing the notes", actions: [

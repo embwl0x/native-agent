@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
-// Blueprint: | `PersonaTemplates.swift` | One genesis template owner shared by onboarding and compilation's named missing-only document creation |
+// Blueprint: | `PersonaTemplates.swift` | One genesis template owner shared by onboarding and `PersonaEngine.genesisDocument` |
 
 
 package enum PersonaTemplates {

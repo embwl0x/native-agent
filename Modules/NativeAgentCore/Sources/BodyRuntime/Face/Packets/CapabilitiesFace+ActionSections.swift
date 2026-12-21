@@ -17,11 +17,13 @@ extension CapabilitiesFace {
         let fullMac = policy.map { TrustAccessModeCapabilityCatalog.fullMacGrantIsActive($0) } == true
         let nativeRows = NativeActionRoutes.swiftNativeActionRecords().map { action in
             let receipt = tools.nativeActionReceipts.last { $0.matchesAction(action.id) }
-            var details = [action.kind, nativeGate(action, fullMac: fullMac), receipt?.detail].compactMap { $0 }
+            var details = [nativeGate(action, fullMac: fullMac), receipt?.detail].compactMap { $0 }
             if action.dryRunAvailable == false { details.append("Dry run is unavailable for this action.") }
             let id: [String: PartFace.Value] = ["id": .string(action.id)]
-            return PartFace.Row(id: action.id, title: action.name, detail: details.joined(separator: " "),
-                value: [action.risk, receipt?.status].compactMap { $0 }.joined(separator: " · "), at: receipt?.createdAt,
+            return PartFace.Row(id: action.id, title: CapabilityRecord.sentenceCase(action.name),
+                detail: details.isEmpty ? nil : details.joined(separator: " "),
+                value: [action.risk.map { riskLabel($0) }, receipt.map { outcomeLabel($0.status) }].compactMap { $0 }.joined(separator: " · "),
+                at: receipt?.createdAt,
                 tone: receipt.map { tone($0.status) }, actions: [
                     .init(id: "native.dry_run", label: "Dry run", call: .init("native.dry_run", id)),
                     .init(id: runActionID(action), label: "Run", call: .init("native.run", id)),
@@ -33,16 +35,18 @@ extension CapabilitiesFace {
         }
         if let registry = connectors.actions {
             connectorRows += registry.actions.map { action in
-                .init(id: action.id, title: action.name,
-                    detail: [action.connectorId, action.authState, action.dryRunAvailable == false ? "Dry run is unavailable." : nil]
-                        .compactMap { $0 }.joined(separator: " · "),
-                    value: action.connectorStatus ?? "Not set up", tone: tone(action.connectorStatus),
+                .init(id: action.id, title: action.userTitle ?? CapabilityRecord.sentenceCase(action.name),
+                    detail: [action.userLine, action.dryRunAvailable == false ? "Dry run is unavailable." : nil].compactMap { $0 }.joined(separator: "\n"),
+                    value: action.connectorStatus.map { statusLabel($0) } ?? "Built in", tone: action.connectorStatus.map { tone($0) } ?? .plain,
+                    open: capabilityLink("connector_action:" + action.id),
                     actions: [.init(id: "connector.dry_run", label: "Dry run", call: .init("connector.dry_run", ["id": .string(action.id)]))])
             }
             if registry.actions.isEmpty { connectorRows.append(.init(id: "connector-empty", title: "No registered connector actions")) }
             if let receipt = registry.latestReceipt {
-                connectorRows.append(.init(id: "connector-receipt", title: "Latest connector action", detail: receipt.actionId,
-                    value: receipt.status, at: receipt.createdAt, tone: tone(receipt.status)))
+                let action = registry.actions.first(where: { $0.id == receipt.actionId })
+                let name = action?.userTitle ?? (action?.name ?? receipt.name).map { CapabilityRecord.sentenceCase($0) }
+                connectorRows.append(.init(id: "connector-receipt", title: "Latest connector action", detail: name ?? receipt.actionId,
+                    value: outcomeLabel(receipt.status), at: receipt.createdAt, tone: tone(receipt.status)))
             }
         }
         let nativeReadFailure = tools.nativePowerRefresh.flatMap { receipt in

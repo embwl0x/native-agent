@@ -161,7 +161,7 @@ extension PartFaces {
                 }
             }
             var read = PartFaceSnapshot(part: snapshot?.part ?? id, version: snapshot?.version, sourceEpoch: snapshot?.sourceEpoch ?? 0,
-                                        status: .ready, face: face, error: nil, owed: snapshot?.owed ?? false, pageRevision: revision)
+                                        status: .ready, face: Self.marked(face, authority), error: nil, owed: snapshot?.owed ?? false, pageRevision: revision)
             read.readingSources = sources
             return read
         }

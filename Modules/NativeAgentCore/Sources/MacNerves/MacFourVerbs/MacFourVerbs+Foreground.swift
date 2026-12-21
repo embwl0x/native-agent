@@ -5,7 +5,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import Synchronization
-// Blueprint: | `MacFourVerbs+Foreground.swift` | `MacFourVerbs`, `FrontExpectation`, `actBroughtForward`, `settlementDispatch`, `missBeforeRaise` |
+// Blueprint: | `MacFourVerbs+Foreground.swift` | `MacFourVerbs`, `FrontExpectation`, `actBroughtForward`: an act whose app is not open opens it behind through go's application opening and acts on the verified landing, and an act in a named window reads that window first, `settlementDispatch`, `missBeforeRaise` |
 
 extension MacFourVerbs {
     typealias FrontExpectation = (pid: Int32, frame: MacAXFrame?)
@@ -64,7 +64,8 @@ extension MacFourVerbs {
                     let result = await verbs.settlementDispatch(action: "focus_app", body: body, turn: turn, context: context)
                     let readback = Self.object(result?.output)["foreground_readback"]?.objectValue
                     let restored = result?.ok == true && readback?["matches"] == .bool(true)
-                    return (app.name, restored ? nil : (result?.error ?? "Foreground readback did not confirm the restore."))
+                    let diagnostic = result?.output.objectValue?["diagnostic"]?.stringValue
+                    return (app.name, restored ? nil : (diagnostic ?? result?.error ?? "Foreground readback did not confirm the restore."))
                 } catch { return (app.name, error.localizedDescription) }
             }()
             if held != nil { part.state.withLock { $0.lease = nil } }
@@ -91,28 +92,55 @@ extension MacFourVerbs {
 
     func actBroughtForward(
         app: String,
+        window: String? = nil,
         seek: String,
         menuOrKey: Bool,
         raise: Bool,
+        open: (() async -> AppOpening)?,
         missBefore: (Sighting?) async -> MacFourVerbsReply?,
-        inBack: (Sighting?) async -> MacFourVerbsReply,
+        inBack: (String, Sighting?) async -> MacFourVerbsReply,
         turn: Turn, context: MacOperationContext, run: (FrontExpectation?, Sighting?) async -> MacFourVerbsReply) async -> MacFourVerbsReply {
         var anchored: Sighting?
         var windowless: MacFourVerbsReply?
         let capture = MacSightCaptureBinding(frameID: UUID().uuidString)
-        switch await sight(part: nil, app: app, seek: seek, observed: capture, turn: turn, context: context) {
+        let observed: Sighted
+        if window == nil, let held = await turn.macActSight?.take(app: app, expectedPid: nil, turn: turn, context: context),
+           held.isFront || !raise {
+            observed = .seen(held)
+        } else {
+            observed = await sight(part: nil, app: app, window: window, seek: seek, observed: capture, turn: turn, context: context)
+        }
+        switch observed {
         case .blind(let reply):
+            if reply.detail["error"] == .string("app_not_running"), let open {
+                let opening = await open()
+                guard let landed = opening.landed else {
+                    guard opening.reply.ok else { return opening.reply }
+                    return MacFourVerbsReply(ok: false,
+                        text: opening.reply.text + "\nThe act did not run: I could not confirm the app I opened is the one running.",
+                        detail: opening.reply.detail.merging(["error": .string("open_unverified")]) { current, _ in current })
+                }
+                let acted = await actBroughtForward(app: landed.bundle, window: window, seek: seek, menuOrKey: menuOrKey, raise: raise, open: nil,
+                    missBefore: missBefore, inBack: inBack, turn: turn, context: context, run: run)
+                guard landed.launched else { return acted }
+                let name = Self.string(opening.reply.detail["matched_name"]) ?? app
+                var detail = acted.detail
+                detail["opened_first"] = .string(name)
+                return MacFourVerbsReply(ok: acted.ok, text: "Opened \(name) first.\n" + acted.text, detail: detail)
+            }
+            if reply.detail["error"] == .string("app_busy") { return reply }
+            if reply.detail["error"] == .string("renderer_accessibility_unavailable"), context.actReadRetry?.attempted == true { return reply }
             let front = Self.object(reply.detail["frontmost_app"])
             let frontName = Self.string(front["name"])
             let inFront = frontName != nil && frontName == Self.string(reply.detail["requested_app"])
-            guard raise || inFront else { return await inBack(nil) }
+            guard raise || inFront else { return await inBack(app, nil) }
             guard menuOrKey, Self.windowlessApp(reply.detail) else { return reply }
             if let miss = await missBefore(nil) { return miss }
             if inFront, let pid = Self.int(front["pid"]).flatMap(Int32.init(exactly:)) { return await run((pid, nil), nil) }
             windowless = reply
         case .seen(let hit): anchored = hit
         }
-        if let anchored, !anchored.isFront, !raise { return await inBack(anchored) }
+        if let anchored, !anchored.isFront, !raise { return await inBack(app, anchored) }
         let appName = anchored?.appName ?? app
         func stamped(_ reply: MacFourVerbsReply, note: String?, _ extra: [String: JSONValue]) -> MacFourVerbsReply {
             MacFourVerbsReply(
@@ -167,9 +195,10 @@ extension MacFourVerbs {
                 "foreground_readback": readback,
                 "front_seconds": .int(Int64(elapsed.rounded())),
             ]
+            let diagnostic = Self.string(output["diagnostic"]).map { " " + $0 } ?? ""
             if matches == true { return ("Put \(previous.name) back in front and checked its focus.", extra) }
-            if matches == false { return ("The foreground read showed another app or window.", extra) }
-            return ("The foreground restore to \(previous.name) could not be confirmed.", extra)
+            if matches == false { return ("The foreground read showed another app or window." + diagnostic, extra) }
+            return ("The foreground restore to \(previous.name) could not be confirmed." + diagnostic, extra)
         }
         let focusBody: [String: JSONValue]
         if let anchored, let targetPid = anchored.pid {
@@ -180,6 +209,13 @@ extension MacFourVerbs {
         if let raised, let error = raised.error, error.hasPrefix("human_takeover:") {
             return MacFourVerbsReply(ok: false, text: error,
                 detail: Self.operationDetail(raised).merging(["error": .string(error)]) { _, new in new })
+        }
+        if let raised, raised.error == MacControl.personActive {
+            let touched = raisedOutput["effects"] != .string("none")
+            return MacFourVerbsReply(ok: false, text: Self.string(raisedOutput["guidance"]) ?? MacControl.personActive,
+                detail: Self.operationDetail(raised).merging(["error": .string(MacControl.personActive),
+                    "owner_front_changed": .bool(raisedOutput["frontmost_pid_matches"] == .bool(true)),
+                    "effects": .string(touched ? "unknown" : "none"), "effects_may_have_occurred": .bool(touched)]) { _, new in new })
         }
         let targetPid = anchored?.pid ?? Self.int(raisedOutput["process_identifier"]).flatMap(Int32.init(exactly:))
         guard raised?.ok == true, let targetPid else {

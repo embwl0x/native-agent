@@ -5,7 +5,7 @@ import Observation
 import DeskCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `InboxFacade.swift` | Root-specific ForPerson inbox reading, the newest question whose decision is still open, and face-change subscription lifetime |
+// Blueprint: | `InboxFacade.swift` | Publish settled ForPerson inbox changes, the newest open question and read failures while retaining disclosed rows |
 
 extension InboxItemRecord {
     public var isUnread: Bool { normalizedStatus == "unread" }
@@ -39,7 +39,7 @@ public final class InboxFacade {
     }
 
     public nonisolated func observe() async {
-        for await _ in await ForPerson.at(dataRoot).changes() {
+        for await _ in await ForPerson.at(dataRoot).changes(inboxOnly: true) {
             guard !Task.isCancelled else { return }
             await self.refresh()
         }
@@ -51,7 +51,6 @@ private actor InboxReadings {
     private let counts: CountsFeedProjection
     private let latest = LatestRead()
     private var face = InboxCountsFace()
-    private var reads: Set<UUID> = []
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     init(dataRoot: URL, counts: CountsFeedProjection) {
@@ -72,18 +71,15 @@ private actor InboxReadings {
     private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
 
     func list(unreadOnly: Bool) async throws -> [InboxItemRecord] {
-        let id = UUID()
-        reads.insert(id)
-        face.isReading = true
-        await counts.updateInbox(face)
         let result: Result<[InboxItemRecord], Error> = await latest.read({
             do { return .success(try await ForPerson.at(dataRoot).inbox()) }
             catch { return .failure(error) }
         }) { result in
-            let previous = face
             switch result {
             case .success(let rows):
-                face.rows = rows.map(Self.disclosed)
+                let disclosed = rows.map(Self.disclosed)
+                guard !face.unread.isAvailable || face.rows != disclosed else { return }
+                face.rows = disclosed
                 face.noteIDs = rows.filter {
                     $0.isUnread && $0.source != InlineInteractionDelivery.source && !$0.hasLinkedApproval
                 }.map(\.id)
@@ -95,12 +91,12 @@ private actor InboxReadings {
                     return PartFace.Row(id: row.id, title: line.isEmpty ? row.title : line)
                 }
             case .failure(let error):
-                face.unread.issue = NativeAppSecretRedactor.redactText(UserFacingError.message(error, action: "read your inbox"))
+                let issue = NativeAppSecretRedactor.redactText(UserFacingError.message(error, action: "read your inbox"))
+                guard face.unread.issue != issue else { return }
+                face.unread.issue = issue
             }
-            if face != previous { for continuation in observers.values { continuation.yield() } }
+            for continuation in observers.values { continuation.yield() }
         }
-        reads.remove(id)
-        face.isReading = !reads.isEmpty
         await counts.updateInbox(face)
         let rows = try result.get()
         return unreadOnly ? rows.filter(\.isUnread) : rows

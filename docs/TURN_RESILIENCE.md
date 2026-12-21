@@ -51,8 +51,14 @@ begins and carries it on its call (`LLMCall.providerRecovery`) through all of it
 pending reconnect and exhaustion carry from one round to the next and the stem reads only its own
 state. A standalone model call outside any stem, such as a supporting judgment, gets a fresh one per
 call, so it never takes or spends a stem's allowance. The recovery owns one reconnect per
-interrupted sequence across rounds. A clean completion of the reconnect clears the allowance for a
-later sequence.
+interrupted sequence across rounds. A clean completion clears the allowance for a later sequence.
+A request that never reached the provider (its host could not be found or connected to, or this Mac
+was not connected) spends none of that allowance and counts as no attempt against a token budget:
+nothing was sent, so the stem waits, paced from one second up to a minute, and sends when the
+provider can be reached. Only the caller's stop ends that wait. Such an attempt writes no
+`llm.call` receipt, since no call happened: its wait is in the trace as `provider.reconnecting`
+with the cause and the attempt number. A request the provider answered with a redirect was sent,
+whatever fails after it.
 `ProviderStreamGuard` reconnects before output on the same binding. After output,
 `TurnEngine` can retain prose and complete proposals and carry the pending reconnect
 into the next request. The typed cause and any captured `Retry-After` travel with the failure.
@@ -64,16 +70,37 @@ turn's token budget refuses the reconnect, the provider failure surfaces and the
 `ProviderRecoveryPolicy` classifies network loss and overload for reconnect.
 `ProviderRecovery` waits for network return or reconnects immediately on overload. Rate limits
 stop recovery with the server's timing if supplied. An exhausted sequence closes later model
-admission with its typed cause. Authentication, malformed responses and context overflow
-receive their own failure handling without reconnect. A deliberate
+admission with its typed cause. Authentication, malformed responses, empty completions and
+context overflow receive their own failure handling without reconnect. A deliberate
 [hearing cut](ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn) discards proposals. Recovery
 that cannot continue reaches the turn program as `provider_failure` or settles as failure. The words the
 user sees are the failure's plain description ("The model returned an unreadable response; try again.");
-the full diagnostic and its remedy ride the event as `detail` and `remedy` for the record and the agent.
+the full diagnostic, its code and its remedy ride the event as `detail`, `code` and `remedy` for the record and the agent.
 
 `TurnEngine` accepts a clean terminal without text or calls only when the call
 admits silence, including an attended thought or an eligible closing round. Otherwise an
-empty terminal is malformed output. A missing terminal, refusal or incomplete boundary keeps
+empty terminal is its own typed cause, an empty completion (`emptyCompletion`), from every
+adapter: it reaches recovery, the `provider_failure` event (whose `code` is
+`provider_empty_completion`) and the terminal explanation by that name, and the turn counts it
+(`emptyReplyRoundCount`) as that event is recorded, so a resumed turn restores the count from its
+recorded events; an older failure recorded without a code stays uncounted. Emptiness is judged on
+the provider's raw text, before protocol debris is stripped: only whitespace is empty. Non-empty
+text with no answer or call in it, a placeholder or tool-call markup alone, is malformed output
+whatever silence the call admits: the first such round is a format correction, a repeat after one
+fails as a malformed response, and it teaches no closing outcome. A recovered terminal reads the
+same count from the checkpoint's recorded events.
+An unfinished structured tool input or recognized open text call exceeding
+the [inline draft budget](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool)
+ends that model round before dispatch. The first such round gives the same
+agent a `tool_draft_limit` observation. It can finish from existing evidence
+or propose a smaller action. No unfinished arguments are copied into the
+observation. Already released words and previous receipts stay in the turn.
+A resident turn records `draft_bytes` in its checkpoint log so restarting
+does not reset the correction. A second breach ends the turn with an explicit
+failure. A helper has the same single correction within its existing budget.
+This adds no timer, transport reconnect or routine prompt text.
+
+A missing terminal, refusal or incomplete boundary keeps
 its own outcome; a whole-reply call (`complete`) that ends on a refusal fails as a typed refusal.
 Its partial-reply record keeps only that outcome and the byte count, never the refusal's words. The [model round](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool)
 owns output-limit settlement.
@@ -84,9 +111,10 @@ owns output-limit settlement.
 
 `ContextBudgetPolicy` gives history fitting the smaller of the model's physical input allowance
 and 200,000 tokens. Physical allowance is model window minus the response allowance.
-`SessionContextRequestBuilder` uses the
-[conversation fitting contract](conversation-context-history.md), removing oldest whole turns at
-half-budget checkpoints. `ModelRoundKernel` measures the provider-facing encoding again. If
+`SessionContextRequestBuilder` uses the half-budget checkpoints defined by the
+[conversation fitting contract](conversation-context-history.md#the-conversation-is-held).
+`ModelRoundKernel` checks the exact [prepared provider messages](ANATOMY_OF_A_TURN.md#measuring-the-work-before-the-model)
+against the physical limit. If
 results threaten the physical limit, `TurnToolResultPointers` and `ProviderToolResultPage` project
 retained bodies as handles and bound the wire view. An oversized request that still cannot fit
 fails visibly. The [result paging contract](ONE_DOOR.md) owns reading the retained bytes.
@@ -96,7 +124,9 @@ fails visibly. The [result paging contract](ONE_DOOR.md) owns reading the retain
 ## Process continuation
 
 `TurnCheckpointWriter` saves accepted work, the admitted model route, current conversation state,
-started effect identities and the turn-program journal. Replay uses Mac Regenerate's saved question
+started effect identities and the turn-program journal. A thought of the agent's own that had
+no delivery route is saved as unrouted and resumes with none; every other turn, and any real
+route, resumes as saved. Replay uses Mac Regenerate's saved question
 and answer row IDs and restores a thought's recorded care wakes for after-turn interpretation.
 A resumed reply restores turn-image provenance only when the selection passes the current attachment
 fence and the saved path still names bytes matching its content digest. Older path-only selections
@@ -129,15 +159,34 @@ leaves the outcome unknown, and the preparation error returns to checkpoint reco
 call. Structured chat, including chat in a helper-owned conversation, uses the checkpoint's provider,
 model, Think level and service tier. Standing-helper replay enters through `BotRunner` and uses the same
 saved route when present. Live and resumed structured chat use the same routing check for the exact
-route. Google also checks the request's API key at dispatch. An inadmissible route fails with the
+route. Google and DeepSeek also check the request's API key at dispatch.
+DeepSeek's `insufficient_system_resource` and `aborted` stream terminals enter
+provider overload recovery. They release no tool calls from that attempt. An inadmissible route fails with the
 routing reason. Checkpoints without a route use ordinary admission. Replaying selected program
 events rebuilds state.
 `TurnEngine` requires the execution-time `ranCall` identity on a saved tool receipt. The resumed conversation presents
 saved calls and their matching results in order, using the serving provider's live round
-format. The restart observation names the actions with landed evidence in the agent's own
-voice, a batch by the actions inside it. A transcript receipt beyond the logged results can prove a started call landed.
-Each uncertain call consumes the first remaining match by name and input. Unmatched calls
-stay uncertain. The program sees `resumed` and can decide about work that never started.
+format. DeepSeek's transport includes an empty `reasoning_content` value on
+reconstructed assistant rows without held live reasoning. The restart observation
+names landed actions, including those inside a batch or script.
+Action names come from the catalog. An unverifiable name reads “an unlisted action”.
+Each app start in the checkpoint carries its time and the invocation ID shared by dispatch and
+the transcript. Older starts match remaining transcript receipts by call ID when available,
+otherwise by name and input. A `resumed` event clears earlier starts and records how many
+receipts the agent has already seen.
+
+The note shows up to three unresolved calls since the last resume, newest first. Each keeps the
+tool and up to 400 characters of redacted input, including search text, page and item, action
+arguments or the start of a script. An interruption receipt can still leave a step's effect
+explicitly unknown. A matching `tool.dispatch` begin supplies the start time. A checkpoint
+start alone is labeled as logged. Elapsed time names its endpoint, including recovery when
+the interruption time is unavailable.
+
+Inside a script, `parentId` identifies the enclosing dispatch and `callID` pairs each begin
+with its end. The note reports recorded completion and settlement, receipt outcomes and
+missing receipts. A missing receipt proves neither continued execution nor a cause.
+Inspect the affected state before repeating the call. The program sees `resumed` and can
+decide about work that never started.
 
 `AbandonedTurnReconciler` applies the guarded terminal settlement and checkpoint retention
 described in [Stop](STOP.md#keep-the-landed-evidence). If an accepted

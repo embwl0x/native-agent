@@ -11,6 +11,8 @@ public struct OwnedProgramExecution: Sendable {
     public var preview: Bool
     public var wake: JSONValue?
     public var options: OwnedProgramRunOptions
+    package typealias RecordRead = @Sendable ([String: JSONValue], JSONValue, JSONValue) -> [String: JSONValue]?
+    package var beginScriptRead: (@Sendable (Turn) -> RecordRead)?
     public var readContent: OwnedProgramRunner.ReadContent?
     package struct AnatomyScrub: Sendable {
         package let text: @Sendable (String) -> String

@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import SenseCore
-// Blueprint: | `SessionFaceProjection.swift` | Publish ordered session-list, navigation and search faces |
+// Blueprint: | `SessionFaceProjection.swift` | Publish changed rows, ordered session lists, navigation and active searches together from each session snapshot |
 
 actor SessionFaceProjection {
     struct Input: Sendable, Equatable {
@@ -58,7 +58,7 @@ actor SessionFaceProjection {
         let (lifetime, end) = AsyncStream<Void>.makeStream()
         defer { end.finish() }
         searchObservers[viewID] = SearchObserver(lease: id, query: query)
-        await postSearch(viewID)
+        if let answer = changedSearch(viewID) { await source.post(answer, at: .sessionSearch(viewID)) }
         for await _ in lifetime {}
         await endSearch(viewID, lease: id)
     }
@@ -70,8 +70,8 @@ actor SessionFaceProjection {
         await source.remove(.sessionSearch(viewID))
     }
 
-    private func postSearch(_ viewID: UUID) async {
-        guard var next = list, let query = searchObservers[viewID]?.query else { return }
+    private func changedSearch(_ viewID: UUID) -> SessionSearchFace? {
+        guard var next = list, let query = searchObservers[viewID]?.query else { return nil }
         let matching = Set(words.compactMap { id, text in
             text.sidebarTitle.contains(query) || text.sidebarPreview.contains(query) ? id : nil
         })
@@ -79,11 +79,11 @@ actor SessionFaceProjection {
         next.working = next.working.filter { matching.contains($0) }
         next.briefs = next.briefs.filter { matching.contains($0) }
         next.emptyIDs = next.emptyIDs.filter { matching.contains($0) }
+        next.uncountedIDs = next.uncountedIDs.filter { matching.contains($0) }
         let answer = SessionSearchFace(query: query, sections: next)
-        if searchLists[viewID] != answer {
-            searchLists[viewID] = answer
-            await source.post(answer, at: .sessionSearch(viewID))
-        }
+        guard searchLists[viewID] != answer else { return nil }
+        searchLists[viewID] = answer
+        return answer
     }
 
     func post(_ input: Input) async {
@@ -94,9 +94,9 @@ actor SessionFaceProjection {
             || previous?.pins != input.pins || previous?.anchor != input.anchor
         previous = input
         previousRunning = running
-        var seen = Set<String>()
-        let sessions = input.sessions.filter { seen.insert($0.id).inserted }
-        let ids = Set(sessions.map(\.id))
+        var changes: [FaceKey: AnyFaceValue] = [:]
+        var ids = Set<String>()
+        let sessions = input.sessions.filter { ids.insert($0.id).inserted }
         for session in sessions {
             let next = RowInput(session: session, opening: input.openings[session.id], unread: input.unread.contains(session.id),
                                 pinned: input.pinsKnown ? input.pins.contains(session.id) : nil, running: running.contains(session.id))
@@ -122,14 +122,14 @@ actor SessionFaceProjection {
                 isUnread: next.unread, isPinned: next.pinned, isRunning: next.running, issue: next.opening?.issue)
             if rows[session.id] != row {
                 rows[session.id] = row
-                await source.post(row, at: .session(session.id))
+                changes[.session(session.id)] = AnyFaceValue(row)
             }
         }
-        for id in Set(rows.keys).subtracting(ids) {
+        for id in rows.keys where !ids.contains(id) {
             if let row = rows.removeValue(forKey: id) {
-                await source.post(SessionRowFace(title: row.title, preview: row.preview, surface: row.surface, date: row.date,
+                changes[.session(id)] = AnyFaceValue(SessionRowFace(title: row.title, preview: row.preview, surface: row.surface, date: row.date,
                     isUnread: row.isUnread, isPinned: row.isPinned, isRunning: row.isRunning,
-                    isPresent: false, issue: row.issue), at: .session(id))
+                    isPresent: false, issue: row.issue))
             }
             rowInputs[id] = nil
             words[id] = nil
@@ -146,17 +146,21 @@ actor SessionFaceProjection {
             for session in ordered {
                 guard let prepared = words[session.id] else { continue }
                 if session.messageCount == 0 { next.emptyIDs.append(session.id) }
+                if session.messageCount == nil { next.uncountedIDs.append(session.id) }
                 if prepared.isWorking { next.working.append(session.id) }
                 else if !navigationIDs.contains(session.id), prepared.isAgentOwn {
                     next.briefs.append(session.id)
                 } else { next.rows.append(session.id) }
             }
-            if list != next { list = next; await source.post(next, at: .sessions) }
-            for viewID in Array(searchObservers.keys) { await postSearch(viewID) }
+            if list != next { list = next; changes[.sessions] = AnyFaceValue(next) }
+            for viewID in searchObservers.keys {
+                if let answer = changedSearch(viewID) { changes[.sessionSearch(viewID)] = AnyFaceValue(answer) }
+            }
         }
         let issues = [input.indexIssue, input.navigationIssue].compactMap { $0 }
         let status = SessionNavigationFace(hasLoadedIndex: input.loaded,
             issue: issues.isEmpty ? nil : issues.joined(separator: "\n"))
-        if navigation != status { navigation = status; await source.post(status, at: .sessionNavigation) }
+        if navigation != status { navigation = status; changes[.sessionNavigation] = AnyFaceValue(status) }
+        if !changes.isEmpty { await source.post(changes) }
     }
 }

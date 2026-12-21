@@ -4,7 +4,7 @@ import GRDB
 import NativeAgentCore
 import PersistenceCore
 import Synchronization
-// Blueprint: | `ExperienceStore.swift` | Experience actor, committed writes and delivery, observation and database setup |
+// Blueprint: | `ExperienceStore.swift` | Experience actor, committed writes through the shared fold, delivery, observation and database setup |
 
 public actor ExperienceStore {
     public enum Change: Codable, Sendable, Equatable {
@@ -143,11 +143,11 @@ public actor ExperienceStore {
     private var addressees: [UUID: (to: String, continuation: AsyncStream<Experience>.Continuation)] = [:]
     public nonisolated static let processID = UUID().uuidString
 
-    public func changes() -> AsyncStream<Void> {
+    public func changes(emitInitial: Bool = true) -> AsyncStream<Void> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             observers[id] = continuation
-            continuation.yield(())
+            if emitInitial { continuation.yield(()) }
             continuation.onTermination = { _ in Task { await self.removeObserver(id) } }
         }
     }
@@ -165,17 +165,6 @@ public actor ExperienceStore {
     private func removeAddressee(_ id: UUID) { addressees[id] = nil }
     func wrote(_ experience: Experience) {
         for (to, continuation) in addressees.values where experience.addressedTo.contains(to) { continuation.yield(experience) }
-    }
-
-    public func addressed(to: String, after: Date, limit: Int) throws -> [Experience] {
-        let address = Experience.addressSpellings(to)
-        return try database().read {
-            try Self.fold($0, matching: """
-                experience.id IN (SELECT DISTINCT experience_id FROM experience_address
-                                  WHERE (address IN (?, ?) OR address IS NULL) AND born_at > ? ORDER BY born_at DESC, rowid LIMIT ?)
-                """, arguments: [address.current, address.earlier, NativeTimestampFormat.fractionalZulu(after), max(0, limit)],
-                order: "experience.at, experience.rowid")
-        }
     }
     func changed() { for observer in observers.values { observer.yield(()) } }
     func committed() { guard gap != nil, !owedUnreadable else { return }; gap = nil; changed() }
@@ -313,6 +302,9 @@ public actor ExperienceStore {
                was.route == now.route, was.reply == now.reply, was.peers == now.peers, was.elevated == now.elevated { return nil }
             (existing.at, proposed.at) = ("", "")
             (existing.sequence, proposed.sequence) = (nil, nil)
+            if existing.kind == .heard, existing.attribution == nil || proposed.attribution == nil {
+                proposed.attribution = existing.attribution
+            }
             guard existing == proposed else { throw LawError.reused(new.id) }
             return nil
         }
@@ -367,22 +359,22 @@ public actor ExperienceStore {
     }
 
     static func append(_ changes: [Change], to id: String, from experience: Experience, in db: Database) throws -> Experience? {
-        var current = experience
+        var fold = RecordFold(experience)
         let at = NativeTimestampFormat.fractionalZulu(Date())
         var moved = false
         for change in changes {
-            if case .progress(let progress) = change, current.progress == progress { continue }
-            guard try Self.apply(change, to: &current) else { continue }
+            if case .progress(let progress) = change, fold.experience.progress == progress { continue }
+            guard try fold.apply(change) else { continue }
             try db.execute(sql: "INSERT INTO event (experience_id, at, event) VALUES (?, ?, ?)",
                            arguments: [id, at, try Self.json(change)])
-            current.sequence = db.lastInsertedRowID
+            fold.experience.sequence = db.lastInsertedRowID
             moved = true
         }
         guard moved else { return nil }
-        try db.execute(sql: "UPDATE experience SET open = ?, updated_at = ? WHERE id = ?", arguments: [current.isOpen, at, id])
-        if current.kind == .answer, !current.addressedTo.isEmpty { try Self.indexSpoken(db, id: id) }
-        current.updatedAt = at
-        return current
+        try db.execute(sql: "UPDATE experience SET open = ?, updated_at = ? WHERE id = ?", arguments: [fold.experience.isOpen, at, id])
+        if fold.experience.kind == .answer, !fold.experience.addressedTo.isEmpty { try Self.indexSpoken(db, id: id) }
+        fold.experience.updatedAt = at
+        return fold.experience
     }
 
     package func settleRepairsIfOlder(operation: String, olderThan healthyAt: Date, evidence: Experience.Ref) async throws -> Bool {
@@ -455,8 +447,8 @@ public actor ExperienceStore {
     }
 
     public func recordedExperiences(id: String? = nil, idPrefix: String? = nil, kind: Experience.Kind? = nil,
-                                    openOnly: Bool = false, conversation: String? = nil, before: (at: String, rowid: Int64)? = nil,
-                                    skip: Int = 0, byteBudget: Int? = nil, limit: Int = 20, history: Bool = false)
+                                    openOnly: Bool = false, conversation: String? = nil, since: Date? = nil,
+                                    before: (at: String, rowid: Int64)? = nil, skip: Int = 0, byteBudget: Int? = nil, limit: Int = 20, history: Bool = false)
         throws -> (total: Int, items: [Experience], unreadable: [Unreadable], places: [(id: String, at: String, rowid: Int64)], history: JSONValue?) {
         var clauses: [String] = [], arguments = StatementArguments()
         if let id { clauses.append("experience.id = ?"); arguments += [id] }
@@ -487,6 +479,7 @@ public actor ExperienceStore {
                 """)
             arguments += [address, address, conversation, conversation]
         }
+        if let since { clauses.append("experience.at >= ?"); arguments += [NativeTimestampFormat.fractionalZulu(since)] }
         if let before {
             clauses.append("(experience.at, experience.rowid) < (?, ?)")
             arguments += [before.at, before.rowid]
@@ -511,7 +504,8 @@ public actor ExperienceStore {
             }
             let ids = String(decoding: try JSONEncoder().encode(places.map { $0.id }), as: UTF8.self)
             let page = try Self.foldReadable(db, matching: "experience.id IN (SELECT value FROM json_each(?))", arguments: [ids],
-                                             order: "experience.at DESC, experience.rowid DESC", history: history && id != nil)
+                                             order: "experience.at DESC, experience.rowid DESC",
+                                             view: history && id != nil ? .history : .records)
             return (total, page.experiences, page.unreadable, places, id.flatMap { page.histories[$0] })
         }
     }

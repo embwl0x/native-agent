@@ -1,11 +1,14 @@
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `DeskFaceEditors.swift` | Mounted Desk editors await chat draft receipts; notes commit through the body owner |
+// Blueprint: | `DeskFaceEditors.swift` | A shown Desk page's editors await chat draft receipts (a Desk page kept hidden holds no editor, answers no palette request and closes its Find item when left); notes commit through the body owner; a selection is a passing notice, and any other Desk command outcome or failure stays over the page in full words, announced to VoiceOver, until the user dismisses it |
 
 @MainActor struct DeskFaceEditors: ViewModifier {
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+    @Environment(\.hudInk) private var inHUD
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
     private struct NoteTarget: Identifiable {
         let id: String
     }
@@ -16,27 +19,32 @@ import SwiftUI
     private func preferenceContent(_ content: Content) -> some View {
         @Bindable var sheets = sheets
         return content
-            .onAppear { if !quietOffscreenRead { sheets.registerEditor(mountID) } }
+            .onAppear { if pageShown, !quietOffscreenRead { sheets.registerEditor(mountID) } }
+            .onChange(of: pageShown) { _, shown in
+                if shown, !quietOffscreenRead { sheets.registerEditor(mountID) }
+                else { sheets.unregisterEditor(mountID); sheets.finding = false }
+            }
             .onDisappear { sheets.unregisterEditor(mountID) }
-            .sheet(item: Binding(get: { sheets.note.map(NoteTarget.init) }, set: { sheets.note = $0?.id })) { target in
+            .pageSheet(item: Binding(get: { sheets.note.map(NoteTarget.init) }, set: { sheets.note = $0?.id })) { target in
                 DeskFaceNoteSheet(handle: target.id)
             }
-            .sheet(isPresented: $sheets.newTask) { NewDeskTaskSheet() }
-            .sheet(isPresented: $sheets.finding, onDismiss: answerPalette) {
+            .pageSheet(isPresented: $sheets.newTask) { NewDeskTaskSheet() }
+            .sheet(isPresented: Binding(get: { sheets.finding && pageShown }, set: { sheets.finding = $0 }), onDismiss: answerPalette) {
                 CommandPaletteView(isPresented: $sheets.finding, desk: DeskPaletteScope(
                     onSelect: select, onCommand: { sheets.paletteAction = $0 }))
             }
-            .alert("Desk", isPresented: Binding(get: { sheets.actionMessage != nil }, set: { if !$0 { sheets.actionMessage = nil } })) {
-                Button("OK") { sheets.actionMessage = nil }
-            } message: {
-                Text(sheets.actionMessage ?? "")
-            }
-            .sheet(item: $sheets.pageSheet) { which in
+            .pageSheet(item: $sheets.pageSheet) { which in
                 DeskPageSheetHost(sheet: which) { sheets.pageSheet = nil }
             }
             .onMessage(OpenCommandPaletteRequest.self) { _ in
-                guard !quietOffscreenRead else { return }
+                guard !quietOffscreenRead, pageShown, inHUD == HUDController.shared.isOn else { return }
                 sheets.finding = true
+            }
+            .overlay(alignment: .top) {
+                if let notice = sheets.notice {
+                    DeskNoticeView(notice: notice) { if sheets.notice?.id == notice.id { sheets.notice = nil } }
+                        .transition(NativeAgentMotion.fade)
+                }
             }
     }
 
@@ -44,9 +52,9 @@ import SwiftUI
         Task {
             do {
                 try FaceWindowReply.check(await appModel.client.act(.deskCommand(.init(command: "select", handle: handle, arguments: [:]))))
-                sheets.actionMessage = "Desk item selected."
+                appModel.systemToasts.push(success: "Desk item selected.")
             }
-            catch { sheets.actionMessage = error.localizedDescription }
+            catch { sheets.notice = DeskNotice(words: error.localizedDescription, trouble: true) }
         }
     }
 
@@ -56,20 +64,55 @@ import SwiftUI
         Task {
             do {
                 let reply = try await appModel.client.act(.deskCommand(command))
+                let words: String?
                 if command.command == "close", case .object(let receipt) = try FaceWindowReply.value(reply),
                    case .string(let confirmation)? = receipt["confirmation"] {
-                    sheets.actionMessage = confirmation
-                } else { sheets.actionMessage = try FaceWindowReply.message(reply) }
+                    words = confirmation
+                } else { words = try FaceWindowReply.message(reply) }
+                if let words { sheets.notice = DeskNotice(words: words, trouble: false) }
             }
-            catch { sheets.actionMessage = error.localizedDescription }
+            catch { sheets.notice = DeskNotice(words: error.localizedDescription, trouble: true) }
         }
+    }
+}
+
+struct DeskNotice: Equatable, Identifiable {
+    let id = UUID()
+    let words: String
+    let trouble: Bool
+}
+
+private struct DeskNoticeView: View {
+    let notice: DeskNotice
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.md) {
+            Text(notice.words)
+                .font(ShellType.label)
+                .foregroundStyle(notice.trouble ? NativeAgentShell.trouble : NativeAgentShell.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Dismiss", action: dismiss)
+                .font(ShellType.label)
+                .buttonStyle(.shellPlain)
+        }
+        .frame(maxWidth: NativeAgentShellLayout.replyMaxWidth, alignment: .leading)
+        .padding(.horizontal, NativeAgentSpacing.lg)
+        .padding(.vertical, NativeAgentSpacing.md)
+        .shellCard()
+        .padding(NativeAgentSpacing.lg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desk.notice")
+        .onChange(of: notice.id, initial: true) { AccessibilityNotification.Announcement(notice.words).post() }
     }
 }
 
 private struct DeskFaceNoteSheet: View {
     let handle: String
     @Environment(AppModel.self) private var appModel
-    @Environment(\.dismiss) private var dismiss
+    @SheetDismiss private var dismiss
     private var session: FacePageSession { appModel.pageSessions.page("desk-item/" + handle + "/note") }
     private var call: PartFace.Call { .init("desk.note", ["handle": .string(handle)]) }
 
@@ -81,11 +124,12 @@ private struct DeskFaceNoteSheet: View {
                     .init(id: "text", label: "Note", kind: "lines", value: .string(""), placeholder: "Note…", required: true),
                 ], submit: [.init(id: "add", label: "Add", role: .primary, call: call)])),
             ]), door: door, session: session)
-            .padding(NativeAgentSpacing.xl)
+            .padding(NativeAgentSpacing.lg)
+            .scrollsInPlace()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .shellSheetFrame(.form)
-        .macFaceStyle()
+        .sheetFaceStyle()
     }
 
     private var door: ClosureFaceDoor {
@@ -123,7 +167,7 @@ private struct DeskFaceNoteSheet: View {
     var newTask = false
     var finding = false
     var paletteAction: DeskCommandRequest?
-    var actionMessage: String?
+    var notice: DeskNotice?
     @ObservationIgnored private var mountedEditors: Set<UUID> = []
     var hasMountedEditor: Bool { !mountedEditors.isEmpty }
 

@@ -56,6 +56,7 @@ extension FirstPartyModelDiscovery {
     }
 
     static func resolve(_ stated: StatedModel, route: String) -> FirstPartyModelDescriptor {
+        if route == "deepseek" { return deepSeekDescriptor(stated) }
         let shipped = FirstPartyModelCatalog.models(forProviderID: route)
         let id = stated.id.lowercased()
         if let row = shipped.first(where: { $0.id.lowercased() == id }) ?? shipped.first(where: { sameModel($0.id, id) }) {

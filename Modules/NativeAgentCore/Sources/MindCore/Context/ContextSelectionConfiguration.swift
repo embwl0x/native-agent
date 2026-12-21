@@ -32,6 +32,7 @@ public struct ContextSelectionConfiguration: Equatable, Sendable {
     public let maximumCandidates: Int = 256
     public let maximumDynamicAtoms: Int = 12
     public let maximumAtomsPerSource: Int = 2
+    public let maximumMemoryAtomsPerSource: Int = 1
     public let maximumAtomsPerKind: Int = 4
     public let maximumAtomsPerKindOverrides: [ContextAtomKind: Int] = [.memory: 8, .relationship: 4]
     public let minimumRelevance: Double = 0.05

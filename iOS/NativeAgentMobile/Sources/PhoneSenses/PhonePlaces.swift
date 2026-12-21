@@ -502,22 +502,22 @@ struct PhonePlacesSettings: View {
                     guard let id = submission.expectedCall.args["id"]?.stringValue, let value = submission.value,
                           ["on", "off"].contains(value),
                           let control = places.settingControls.first(where: { $0.id == "phone.places.\(id.lowercased()).enabled" }),
-                          let write = control.write else { throw PhoneLocalSetting.failure("Read the saved place again before changing its switch.") }
+                          let write = control.write else { throw PhoneLocalSetting.refusal("Read the saved place again before changing its switch.") }
                     try await write(value == "on" ? "true" : "false", .person)
                     let saved = try control.read()
                     return .init(effects: .known, accepted: true, committed: [.init(id: "value", value: .string(saved == "true" ? "on" : "off"))])
                 case "phone.place.remove":
                     guard let id = submission.expectedCall.args["id"]?.stringValue,
-                          places.places.contains(where: { $0.id == id }) else { throw PhoneLocalSetting.failure("Read the saved place before deleting it.") }
+                          places.places.contains(where: { $0.id == id }) else { throw PhoneLocalSetting.refusal("Read the saved place before deleting it.") }
                     places.errorMessage = nil
                     await places.remove(id)
                     if let error = places.errorMessage { throw PhoneLocalSetting.failure(error) }
                     return .init(words: "Place deleted.", effects: .known, accepted: true)
                 case "phone.settings.open":
-                    guard let url = URL(string: UIApplication.openSettingsURLString) else { throw PhoneLocalSetting.failure("iPhone Settings has no URL.") }
+                    guard let url = URL(string: UIApplication.openSettingsURLString) else { throw PhoneLocalSetting.refusal("iPhone Settings has no URL.") }
                     guard await UIApplication.shared.open(url) else { throw PhoneLocalSetting.failure("iPhone Settings could not be opened.") }
                     return .init(effects: .none, accepted: true)
-                default: throw PhoneLocalSetting.failure("This Places action is unavailable.")
+                default: throw PhoneLocalSetting.refusal("This Places action is unavailable.")
                 }
             } catch { return .interrupted(error) }
         }

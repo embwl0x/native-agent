@@ -11,6 +11,7 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     public struct HiddenInput: Codable, Sendable, Equatable {
         public var persona: String?
         public let origin: JSONValue?
+        public var attribution: MessageAttribution?
         public let attachments: [MultimodalAttachment]
         public let completion: JSONValue?
         public let queryUserMessage: String?
@@ -21,7 +22,8 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
 
         public init(origin: JSONValue?, attachments: [MultimodalAttachment], completion: JSONValue?,
                     queryUserMessage: String?, threadKind: ChatThreadKind?, ownedSessionID: String?,
-                    questionRunID: String?, verifiedSessionID: String?) {
+                    questionRunID: String?, verifiedSessionID: String?, attribution: MessageAttribution? = nil) {
+            self.attribution = attribution
             self.origin = origin; self.attachments = attachments; self.completion = completion
             self.queryUserMessage = queryUserMessage; self.threadKind = threadKind; self.ownedSessionID = ownedSessionID
             self.questionRunID = questionRunID; self.verifiedSessionID = verifiedSessionID

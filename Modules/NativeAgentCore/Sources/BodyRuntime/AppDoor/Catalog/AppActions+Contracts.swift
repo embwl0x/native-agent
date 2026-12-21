@@ -103,7 +103,7 @@ extension AppActions {
                                 + (tool.permissions.isEmpty ? "none" : tool.permissions.joined(separator: ", "))
                                 + "; actions: " + (tool.actions.isEmpty ? "none" : tool.actions.joined(separator: ", ")),
                              tool: tool.schema.name, input: answered == nil ? [:] : ["verb": .string(member)], read: read, versionExempt: true,
-                             schema: schema, partAction: tool.action != nil, folded: false, bundled: tool.bundled)
+                             schema: schema, partAction: tool.action != nil, folded: false, bundled: tool.bundled, hasDeclaredPage: tool.page != nil)
             }
         }
         let selected = Array(toolsByID.keys)
@@ -141,7 +141,7 @@ extension AppActions {
     static var personaReadResultSchema: JSONValue {
         var schema: [String: JSONValue] = if case .object(let fields) = resultEnvelope { fields } else { [:] }
         var properties: [String: JSONValue] = if case .object(let fields)? = schema["properties"] { fields } else { [:] }
-        for name in ["status", "kind", "path", "content"] { properties[name] = .object(["type": .string("string")]) }
+        for name in ["status", "kind", "content"] { properties[name] = .object(["type": .string("string")]) }
         properties["ok"] = .object(["type": .string("boolean")])
         properties["size_bytes"] = .object(["type": .string("integer")])
         schema["properties"] = .object(properties)
@@ -192,7 +192,7 @@ extension AppActions {
     }
 
     static func dependencyContract(_ action: AppAction) throws -> JSONValue {
-        let args: JSONValue = if case .object(let fields) = try discovery(action) { fields["args_schema"] ?? .null } else { .null }
+        let args = try action.arguments.projection(action).schema
         return .object(["id": .string(action.id), "args_schema": contractSchema(args),
             "result_schema": contractSchema(action.resultSchema), "revision": .int(Int64(action.revision)),
             "read": .bool(action.read), "readWhen": .object(action.readWhen),

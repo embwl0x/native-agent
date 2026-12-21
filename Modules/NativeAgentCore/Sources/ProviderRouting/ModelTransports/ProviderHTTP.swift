@@ -32,7 +32,8 @@ func mapTransportError(_ error: Error, fallback: @autoclosure () -> LLMError) ->
         return ProviderFailure.Diagnostic(
             cause: failure,
             detail: ProviderFailure.diagnosticDescription(error),
-            deadlineExpired: nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
+            deadlineExpired: nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut,
+            unreached: ProviderFailure.unreached(error)
         )
     }
     return ProviderFailure.normalize(fallback())

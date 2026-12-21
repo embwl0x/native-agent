@@ -9,11 +9,26 @@ import PersistenceCore
 import SenseCore
 import ProviderRouting
 import MacNerves
-// Blueprint: | `SessionHistoryPromptRenderer.swift` | `renderDetailed`, `recallQuery`; `Renderable.replay(words:)`, the one form every replayed row takes; `replayedUserText`, a user row as history replays it, which a whole-input-cache route also sends live |
+// Blueprint: | `SessionHistoryPromptRenderer.swift` | Share each row's shape across lineage and replay, resolve contact names at reading, render earlier leads and recall the user's last exchange outside the mind stream. Whole-input-cache routes also send the live user row in replay form |
 
 public enum SessionHistoryPromptRenderer {
     static let recallQueryCharCap = 1_200
     private static let normalizationInputCharacterCap = 8_000
+
+    fileprivate final class SearchDocument: Sendable {
+        typealias Counts = (length: Int, frequencies: [String: Int])
+        private let cached = Mutex<Counts?>(nil)
+
+        func counts(for content: String) -> Counts {
+            cached.withLock { saved in
+                if let saved { return saved }
+                let tokens = SessionHistoryPromptRenderer.searchTokens(content)
+                let counts: Counts = (tokens.count, tokens.reduce(into: [:]) { $0[$1, default: 0] += 1 })
+                saved = counts
+                return counts
+            }
+        }
+    }
 
     package struct Renderable: Sendable {
         let role: String
@@ -25,10 +40,20 @@ public enum SessionHistoryPromptRenderer {
         let stamp: String?
         let messageID: String
         package let isTool: Bool
+        let isInlineCardPlaceholder: Bool
         package var runId: String? = nil
         package var sentContext: SentTurnContext? = nil
         var attachments: JSONValue? = nil
+        var opensOwnThought = false
+        var conversation: String? = nil
+        var speaker: String { opensOwnThought ? "thought" : role }
+        var isUsers: Bool { role == "user" && !opensOwnThought }
         fileprivate(set) var replayed = ""
+        fileprivate let search = SearchDocument()
+
+        var boundaryRunID: String? {
+            isInlineCardPlaceholder ? nil : runId
+        }
 
         var displayContent: String {
             ChatTranscriptEvidenceRendering.displayContent(
@@ -60,19 +85,21 @@ public enum SessionHistoryPromptRenderer {
         renderables: [Renderable],
         deliveredHistoryIdentities: Set<String>,
         userMessage: String,
+        sessionID: String,
         historyLimit: Int,
         budget: ContextBudgetPolicy.Resolved
-    ) -> (text: String?, leads: Int) {
+    ) -> (text: String?, runs: Set<String>) {
         let cappedLimit = max(0, historyLimit)
-        guard cappedLimit > 0 else { return (nil, 0) }
+        guard cappedLimit > 0 else { return (nil, []) }
 
-        guard !renderables.isEmpty else { return (nil, 0) }
+        guard !renderables.isEmpty else { return (nil, []) }
 
         var sections: [String] = [
             "Earlier messages are history, not live readings; recheck anything current before relying on it."
         ]
         let leads = relevantEarlierSessionSnippets(
             userMessage: userMessage,
+            sessionID: sessionID,
             promptRenderables: renderables,
             candidates: renderables,
             deliveredHistoryIdentities: deliveredHistoryIdentities,
@@ -81,12 +108,13 @@ public enum SessionHistoryPromptRenderer {
         if let leads {
             sections.append(leads.text)
         }
-        return (sections.joined(separator: "\n\n"), leads?.count ?? 0)
+        return (sections.joined(separator: "\n\n"), leads?.runs ?? [])
     }
 
     package static func recallQuery(
         userMessage: String,
         renderables: [Renderable],
+        sessionID: String,
         cap maxCount: Int = recallQueryCharCap
     ) -> String {
         let currentUser = normalize(userMessage)
@@ -95,8 +123,9 @@ public enum SessionHistoryPromptRenderer {
         guard !currentUser.isEmpty || !userAssistant.isEmpty else { return "" }
 
         let anchors = Array(userAssistant.prefix(3))
-        let latestUser = userAssistant.reversed().first { $0.role == "user" }
-        let latestAssistant = userAssistant.reversed().first { $0.role == "assistant" }
+        let exchange = usersLastExchange(renderables, sessionID: sessionID)
+        let latestUser = exchange?.asked
+        let latestAssistant = exchange?.answered
 
         var lines: [String] = []
         if !currentUser.isEmpty {
@@ -110,7 +139,7 @@ public enum SessionHistoryPromptRenderer {
         }
         if !anchors.isEmpty {
             let rendered = anchors
-                .map { "[\($0.role)] \(cap($0.content, 180))" }
+                .map { "[\($0.speaker)] \(cap($0.content, 180))" }
                 .joined(separator: " | ")
             lines.append("Initial anchors: \(rendered)")
         }
@@ -136,9 +165,10 @@ public enum SessionHistoryPromptRenderer {
     package static func renderables(_ messages: [HistoryChatMessage], dataRoot: URL, cacheableOnly: Bool) async -> [Renderable] {
         var names: [String: String]?
         var rows: [Renderable] = []
+        rows.reserveCapacity(messages.count)
         for message in messages {
             if cacheableOnly && Task.isCancelled { break }
-            guard message.role == "user", let fields = message.extras?.objectValue, ContactThread.Line(fields).source != nil else {
+            guard message.needsContactName else {
                 if let row = renderable(message) { rows.append(row) }
                 continue
             }
@@ -149,16 +179,43 @@ public enum SessionHistoryPromptRenderer {
         return rows
     }
 
+    struct Shape: Sendable {
+        let role: String
+        let isTool: Bool
+        let isInlineCardPlaceholder: Bool
+        let runID: String?
+        let hasRun: Bool
+
+        init(_ message: HistoryChatMessage) {
+            let rawRole = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let fields = message.extras?.objectValue
+            let metadata = fields?["metadata"]?.objectValue
+            role = metadata?["mechanicalKind"] == .string(CognitiveMechanicalRowKind.systemRow.rawValue)
+                ? "runtime" : (rawRole.isEmpty ? "message" : rawRole)
+            isTool = role == "tool" || metadata?["kind"]?.stringValue?.lowercased() == "tool_use"
+            isInlineCardPlaceholder = role == "tool" && ChatTranscriptEvidenceRendering.isInlineCardPlaceholder(metadata)
+            runID = fields?["runId"]?.stringValue ?? metadata?["runId"]?.stringValue
+            hasRun = runID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        }
+    }
+
+    package static func shape(_ message: HistoryChatMessage) -> (role: String, isTool: Bool, run: String?) {
+        let shape = message.replayShape
+        return (shape.role, shape.isTool, shape.isInlineCardPlaceholder ? nil : shape.runID)
+    }
+
+    private static func door(_ metadata: [String: JSONValue]?) -> String? {
+        let envelope = metadata?["envelope"]?.objectValue
+        guard metadata?["origin"] == nil, metadata?["mechanicalKind"] == nil, envelope?["agent"]?.stringValue == nil,
+              let door = envelope?["surface"]?.stringValue.flatMap(AgentScreen.door), door != "bridge" else { return nil }
+        return door
+    }
+
     private static func uncachedRenderable(_ message: HistoryChatMessage, names: [String: String] = [:]) -> Renderable? {
-        let rawRole = message.role
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
         let extrasObject = message.extras?.objectValue
         let metadata = extrasObject?["metadata"]?.objectValue
-        let role = metadata?["mechanicalKind"] == .string(CognitiveMechanicalRowKind.systemRow.rawValue)
-            ? "runtime" : (rawRole.isEmpty ? "message" : rawRole)
-        let kind = metadata?["kind"]?.stringValue?.lowercased() ?? ""
-        let isTool = role == "tool" || kind == "tool_use"
+        let shape = message.replayShape
+        let role = shape.role, isTool = shape.isTool
 
         var content: String
         if isTool {
@@ -183,7 +240,7 @@ public enum SessionHistoryPromptRenderer {
         guard !content.isEmpty else { return nil }
         guard let historyIdentity = message.historyIdentity(),
               let messageID = extrasObject?["id"]?.stringValue else { return nil }
-        let at = NativeTimestampFormat.parseISO8601FractionalFirst(message.timestamp)
+        let at = message.recordedDate
         let sent = role == "user" ? SentTurnContext(metadata: metadata) : nil
         let kept = sent?.replay
         var row = Renderable(
@@ -191,19 +248,29 @@ public enum SessionHistoryPromptRenderer {
             content: content,
             historyIdentity: historyIdentity,
             originLabel: role == "user"
-                ? kept.map(\.origin) ?? ChatTranscriptEvidenceRendering.recordedOriginLabel(extrasObject ?? [:], role: role, names: names) : nil,
+                ? kept.map(\.origin) ?? ChatTranscriptEvidenceRendering.recordedOriginLabel(extrasObject ?? [:], role: role, names: names)
+                    ?? door(metadata) : nil,
             incompleteReplyLabel: role == "assistant"
                 ? ChatTranscriptEvidenceRendering.recordedIncompleteReplyLabel(extras: extrasObject, metadata: metadata) : nil,
             timestamp: message.timestamp,
             stamp: kept.map(\.stamp) ?? at.map { Self.stamp($0) },
             messageID: messageID,
             isTool: isTool,
-            runId: extrasObject?["runId"]?.stringValue ?? metadata?["runId"]?.stringValue,
+            isInlineCardPlaceholder: shape.isInlineCardPlaceholder,
+            runId: shape.runID,
             sentContext: sent,
             attachments: metadata?["attachments"]
         )
+        row.opensOwnThought = opensOwnThought(message)
+        row.conversation = extrasObject?["sessionId"]?.stringValue
         row.replay(words: sent?.userText)
         return row
+    }
+
+    static func opensOwnThought(_ message: HistoryChatMessage) -> Bool {
+        let origin = message.extras?.objectValue?["metadata"]?.objectValue?["origin"]?.objectValue
+        return shape(message).role == "user" && message.extras?.objectValue?["sessionId"] == .string(Attention.stream)
+            && origin?["agent"] == .string("self") && origin?["authored"] == .string("agent")
     }
 
     private static let stampFormat = Mutex<DateFormatter>({
@@ -221,13 +288,14 @@ public enum SessionHistoryPromptRenderer {
 
     private static func relevantEarlierSessionSnippets(
         userMessage: String,
+        sessionID: String,
         promptRenderables: [Renderable],
         candidates: [Renderable],
         deliveredHistoryIdentities: Set<String>,
         budget: ContextBudgetPolicy.Resolved
-    ) -> (text: String, count: Int)? {
+    ) -> (text: String, runs: Set<String>)? {
         guard budget.relevantChars > 0, !candidates.isEmpty else { return nil }
-        let query = middleSearchQuery(userMessage: userMessage, renderables: promptRenderables)
+        let query = middleSearchQuery(userMessage: userMessage, renderables: promptRenderables, sessionID: sessionID)
         let queryTerms = Set(searchTokens(query))
         guard !queryTerms.isEmpty else { return nil }
 
@@ -235,11 +303,17 @@ public enum SessionHistoryPromptRenderer {
         docs.reserveCapacity(candidates.count)
         for (index, candidate) in candidates.enumerated() {
             guard !deliveredHistoryIdentities.contains(candidate.historyIdentity) else { continue }
-            let tokens = searchTokens(candidate.content)
-            guard !tokens.isEmpty else { continue }
+            let counts = candidate.search.counts(for: candidate.content)
+            guard counts.length > 0 else { continue }
             var frequencies: [String: Int] = [:]
-            for token in tokens where queryTerms.contains(token) { frequencies[token, default: 0] += 1 }
-            docs.append((index: index, message: candidate, length: tokens.count, frequencies: frequencies))
+            if queryTerms.count < counts.frequencies.count {
+                for term in queryTerms {
+                    if let count = counts.frequencies[term] { frequencies[term] = count }
+                }
+            } else {
+                frequencies = counts.frequencies.filter { queryTerms.contains($0.key) }
+            }
+            docs.append((index: index, message: candidate, length: counts.length, frequencies: frequencies))
         }
         guard !docs.isEmpty else { return nil }
 
@@ -268,32 +342,48 @@ public enum SessionHistoryPromptRenderer {
         var lines = ["Earlier in this conversation, beyond what you hold verbatim (open one with its pointer):"]
         var used = lines[0].count
         var added = 0
+        var runs: Set<String> = []
         for hit in ranked {
             let row = hit.message
             let pointer = "[context.expand history:\(row.messageID)]"
             let words = row.isTool && row.content.hasSuffix(" " + pointer)
                 ? String(row.content.dropLast(pointer.count + 1)) : row.displayContent
-            let line = (row.stamp.map { $0 + " " } ?? "") + "[\(row.role)] "
+            let line = (row.stamp.map { $0 + " " } ?? "") + "[\(row.speaker)] "
                 + cap(words, ContextBudgetPolicy.packetAtomExpandThresholdChars) + " " + pointer
             let projected = used + line.count + 1
             if added > 0 && projected > budget.relevantChars { break }
             lines.append(line)
             used = projected
             added += 1
+            if let run = row.runId { runs.insert(run) }
         }
-        return added > 0 ? (lines.joined(separator: "\n"), added) : nil
+        return added > 0 ? (lines.joined(separator: "\n"), runs) : nil
     }
 
     private static func middleSearchQuery(
         userMessage: String,
-        renderables: [Renderable]
+        renderables: [Renderable],
+        sessionID: String
     ) -> String {
         let current = normalize(userMessage)
         guard ContextCorrectionScope.isReferentialFollowup(current) else { return current }
-        let latestUser = renderables.last { $0.role == "user" }
-        let latestAssistant = renderables.last { $0.role == "assistant" }
-        let recent = [latestUser, latestAssistant].compactMap { $0?.content }.map(boundedRecentWords)
+        let exchange = usersLastExchange(renderables, sessionID: sessionID)
+        let recent = [exchange?.asked, exchange?.answered].compactMap { $0?.content }.map(boundedRecentWords)
         return ([current] + recent).joined(separator: " ")
+    }
+
+    static func usersLastExchange(_ rows: [Renderable], sessionID: String) -> (asked: Renderable, answered: Renderable?)? {
+        guard let found = lastExchangeIndices(rows, sessionID: sessionID, conversation: { $0.conversation },
+                                              isUsers: { $0.isUsers }, isAgent: { $0.role == "assistant" }) else { return nil }
+        return (rows[found.asked], found.answered.map { rows[$0] })
+    }
+
+    static func lastExchangeIndices<Row>(
+        _ rows: [Row], sessionID: String, conversation: (Row) -> String?, isUsers: (Row) -> Bool, isAgent: (Row) -> Bool
+    ) -> (asked: Int, answered: Int?)? {
+        guard let at = rows.lastIndex(where: { isUsers($0) && (conversation($0) ?? sessionID) != Attention.stream }) else { return nil }
+        let own = conversation(rows[at]) ?? sessionID
+        return (at, rows[(at + 1)...].lastIndex { isAgent($0) && (conversation($0) ?? sessionID) == own })
     }
 
     package static func worldRecord(from messages: [HistoryChatMessage]) -> String? {
@@ -301,7 +391,7 @@ public enum SessionHistoryPromptRenderer {
         day.locale = Locale(identifier: "en_US_POSIX")
         day.dateFormat = "yyyy-MM-dd HH:mm"
         var seen: Set<String> = [], lines: [String] = []
-        for message in messages.reversed() where message.role == "assistant" && lines.count < 12 {
+        for message in messages.suffix(24).reversed() where message.role == "assistant" && lines.count < 12 {
             guard let entries = message.extras?.objectValue?["metadata"]?.objectValue?["world"]?.arrayValue else { continue }
             for entry in entries.compactMap(\.objectValue) where lines.count < 12 {
                 guard let path = entry["path"]?.stringValue else { continue }

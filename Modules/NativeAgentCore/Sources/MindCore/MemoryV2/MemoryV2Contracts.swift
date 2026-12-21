@@ -30,6 +30,22 @@ public enum MemoryCommitArguments {
         }
         return topics.isEmpty ? nil : topics
     }
+
+    package static func restatedContextTopics(_ value: JSONValue, kind: String?) throws(ToolFailureError) -> [String] {
+        do {
+            let topics = try contextTopics(value, kind: nil) ?? []
+            guard let kind, MemoryKindStamp.agreementKinds.contains(kind) else {
+                throw MemoryV2Error.underlying("context_topics scopes agreements (correction, instruction, preference)")
+            }
+            var seen: Set<String> = []
+            return topics.compactMap(\.stringValue).filter { seen.insert($0.lowercased()).inserted }
+        } catch {
+            throw ToolFailureError(error.localizedDescription, argumentPath: "context_topics",
+                accepted: "up to \(topicLimit) scope phrases of 1...\(topicCharacterLimit) characters on an agreement",
+                effects: .none, code: "memory_context_topics_invalid", status: .refused,
+                instruction: "Correct context_topics in memory.rewrite, or omit it.", recovery: .correctArguments)
+        }
+    }
 }
 
 public struct MemoryProposalEvidence: Sendable {

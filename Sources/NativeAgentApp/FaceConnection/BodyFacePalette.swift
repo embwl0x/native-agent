@@ -47,7 +47,7 @@ final class BodyFacePalette {
 
     private func observe(_ view: UUID, query: String) async {
         await post(view, query: query, state: .waiting(on: "search sources"))
-        let paths = ["chat/sessions.json", "dream_diary",
+        let paths = ["chat/sessions.json",
             "memory/memory.sqlite", "memory/memory.sqlite-wal", "bots/definitions", "bots/shelf-index.json",
             "clock/times.json", "bots/missed-runs.json", "bots/last-events.json", "trust/policy.json", "agents/peers.json"]
             .map { engine.dataRoot.appendingPathComponent($0) }

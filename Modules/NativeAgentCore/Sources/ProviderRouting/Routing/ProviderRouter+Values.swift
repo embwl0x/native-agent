@@ -83,7 +83,8 @@ extension ProviderRouter {
         providerID: String? = nil,
         supportedReasoningEfforts: [String]? = nil
     ) throws -> String {
-        let normalized = TextNormalization.trimmedLowercased(raw)
+        let word = TextNormalization.trimmedLowercased(raw)
+        let normalized = providerID == "deepseek" ? DeepSeekTransport.mappedEffort(word) : word
         guard let model, !model.isEmpty else { return normalized }
         let supported = supportedReasoningEfforts
             ?? FirstPartyModelCatalog.routeSupportedEfforts(model, providerID: providerID ?? "")

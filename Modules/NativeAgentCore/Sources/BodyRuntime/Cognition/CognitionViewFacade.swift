@@ -21,7 +21,7 @@ public final class CognitionViewFacade {
     public private(set) var contextFlowHealthCheckedAt: Date?
     public var subconsciousRuntime: NativeSubconsciousRuntimeState?
     public var reflectionRoute: NativeReflectionRouteStatus?
-    public private(set) var diary: DreamDiary?
+    public private(set) var diary: DreamDiary.Reading?
     public private(set) var diaryError: String?
     @ObservationIgnored private var diaryLimit = 60
     @ObservationIgnored private let diaryRead = LatestRead()
@@ -128,18 +128,19 @@ public final class CognitionViewFacade {
         try await dreamGate().dreamEnabled
     }
 
-    public func dreamDiary(limit: Int = 30) async throws -> DreamDiary {
+    public func dreamDiary(limit: Int = 30) async throws -> DreamDiary.Reading {
         diaryLimit = max(diaryLimit, limit)
         if diaryWatch == nil {
             let watcher = await FileChangeWatcher.armed(paths: [
-                dataRoot.appendingPathComponent("dream_diary", isDirectory: true),
+                dataRoot.appendingPathComponent("memory/memory.sqlite"),
+                dataRoot.appendingPathComponent("memory/memory.sqlite-wal"),
                 TrustCenter.policyURL(dataRoot: dataRoot)
             ]) { [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refreshDiary() }
             }
             if diaryWatch == nil { diaryWatch = watcher } else { watcher.cancel() }
         }
-        let read: Result<DreamDiary, Error> = await diaryRead.read({
+        let read: Result<DreamDiary.Reading, Error> = await diaryRead.read({
             do {
                 let checked = try await dreamGateChecked()
                 return .success(try await readDreamDiary(limit: diaryLimit, enabled: checked.dreamEnabled))
@@ -154,11 +155,11 @@ public final class CognitionViewFacade {
             }
         })
         let next = try read.get()
-        return DreamDiary(entries: Array(next.entries.prefix(max(1, limit))), enabled: next.enabled,
-                          totalEntries: next.totalEntries, unreadableEntries: next.unreadableEntries)
+        return DreamDiary.Reading(entries: Array(next.entries.prefix(max(1, limit))), enabled: next.enabled,
+                                  totalEntries: next.totalEntries)
     }
 
-    public nonisolated func latestDreamDiary() async -> Result<DreamDiary, Error> {
+    public nonisolated func latestDreamDiary() async -> Result<DreamDiary.Reading, Error> {
         do {
             let policyURL = TrustCenter.policyURL(dataRoot: dataRoot)
             let before = SnapshotTailOpLog.fileStamp(policyURL)
@@ -187,28 +188,14 @@ public final class CognitionViewFacade {
         do { _ = try await dreamDiary(limit: limit) } catch {  }
     }
 
-    @concurrent nonisolated func readDreamDiary(limit: Int, enabled: Bool) async throws -> DreamDiary {
-        let diary = dataRoot.appendingPathComponent("dream_diary", isDirectory: true)
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: diary.path, isDirectory: &isDirectory), !isDirectory.boolValue {
-            throw DreamREMCycleError.underlying("dream_diary is not a directory")
-        }
-        let reader = FileBackedDreamDiary(dataRoot: dataRoot)
-        let listing = reader.listEntriesChecked(limit: limit)
-        guard !listing.storageUnreadable else {
-            throw DreamREMCycleError.underlying("The dream diary or an archive directory could not be read.")
-        }
-        return DreamDiary(
-            entries: listing.entries,
-            enabled: enabled,
-            totalEntries: listing.totalEntries,
-            unreadableEntries: listing.unreadableEntries
-        )
+    @concurrent nonisolated func readDreamDiary(limit: Int, enabled: Bool) async throws -> DreamDiary.Reading {
+        let listing = try await DreamDiary(dataRoot: dataRoot).listEntriesChecked(limit: limit)
+        return DreamDiary.Reading(entries: listing.entries, enabled: enabled, totalEntries: listing.totalEntries)
     }
 
     public nonisolated func dreamEntry(date: String) async throws -> DreamEntry {
-        guard let entry = try FileBackedDreamDiary(dataRoot: dataRoot).getEntry(date) else {
-            throw DreamREMCycleError.underlying("No dream entry for \(date) in \(dataRoot.appendingPathComponent("dream_diary").path)")
+        guard let entry = try await DreamDiary(dataRoot: dataRoot).getEntry(date) else {
+            throw DreamREMCycleError.underlying("No dream entry for \(date).")
         }
         return entry
     }

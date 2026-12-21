@@ -7,13 +7,14 @@ import CoreGraphics
 import AppKit
 import Carbon
 
-// Blueprint: | `MacInputEvents.swift` | Per-event driver and target Write checks; reading and held-input release remain available |
+// Blueprint: | `MacInputEvents.swift` | Per-event driver, target Write and person checks; a pointer move or press travels its reach first, passing over other windows without an event and posting moves only inside the window it lands in; reading and held-input release remain available; a stopped gesture lets its held button go where it was pressed, so a stopped drag drops nothing; an arrow or function key carries the Fn and keypad flags a keyboard sends, so system shortcuts such as Mission Control answer |
 
 public protocol MacEventSink: Sendable {
     var isAvailable: Bool { get }
     var secureKeyboardEntryActive: Bool { get }
     func post(key: MacKeyEvent, turn: Turn, context: MacOperationContext) -> Bool
     func post(mouse: MacMouseEvent, turn: Turn, context: MacOperationContext) -> Bool
+    func post(travel point: CGPoint, modifiers: MacKeyModifiers, turn: Turn, context: MacOperationContext) -> Bool
     func post(scroll: MacScrollEvent, turn: Turn, context: MacOperationContext) -> Bool
     func post(key: MacKeyEvent, toPid pid: Int32, turn: Turn, context: MacOperationContext) -> Bool
 }
@@ -30,26 +31,67 @@ public extension MacEventSink {
     }
 
     func send(mouse: MacMouseEvent, turn: Turn, context: MacOperationContext) async throws {
-        try await PersonOnlyWindows.withAgentPointer(at: CGPoint(x: mouse.x, y: mouse.y), driver: turn.windowDriver) { connections in
+        try await send(mouse: mouse, turn: turn, context: context, validate: { true })
+    }
+
+    internal func send(mouse: MacMouseEvent, turn: Turn, context: MacOperationContext,
+                       validate: () -> Bool) async throws {
+        let target = CGPoint(x: mouse.x, y: mouse.y)
+        if mouse.phase == .move || mouse.phase == .down {
+            guard let start = AgentPointerHold.reachStart(session: context.session) else {
+                throw PersonOnlyWindows.MotorFailure(detail: "The pointer position is unavailable; no event was posted.")
+            }
+            let reach = MacHandRepertoire.reach(from: start, to: target)
+            if !reach.points.isEmpty {
+                let windows = SystemMacVisualObstructionProbe.windows()
+                let landing = SystemMacVisualObstructionProbe.topmost(in: windows, x: target.x, y: target.y).flatMap {
+                    PersonOnlyWindows.isOwnProcess($0.ownerPID)
+                        || MacAppActGate.pointRefusal(x: target.x, y: target.y, context: context) != nil ? nil : $0.number
+                }
+                let path = mouse.phase == .down ? reach.points[...] : reach.points.dropLast()
+                for (index, point) in path.enumerated() {
+                    try await Task.sleep(for: reach.interval)
+                    let arrives = mouse.phase == .down && index == path.count - 1 && landing != nil
+                        && SystemMacVisualObstructionProbe.topmost(in: windows, x: point.x, y: point.y)?.number == landing
+                    guard arrives ? post(travel: point, modifiers: mouse.modifiers, turn: turn, context: context)
+                        : pass(over: point, context: context) else {
+                        throw PersonOnlyWindows.MotorFailure(detail: "Input emission was refused; the pointer stopped on its way to (\(Int(mouse.x)), \(Int(mouse.y))).")
+                    }
+                }
+                if mouse.phase == .move { try await Task.sleep(for: reach.interval) }
+            }
+        }
+        try await PersonOnlyWindows.withAgentPointer(at: target, driver: turn.windowDriver) { connections in
             try await MacInputRouting.post(connections: connections) {
-                self.post(mouse: mouse, turn: turn, context: context)
+                validate() && self.post(mouse: mouse, turn: turn, context: context)
             }
         }
     }
 
+    private func pass(over point: CGPoint, context: MacOperationContext) -> Bool {
+        guard let driver = context.driver, driver.allowsEmission(context: context), !driver.yieldsToPerson(context: context) else { return false }
+        AgentPointerHold.passed(over: point, session: context.session)
+        return true
+    }
+
     func send(scroll: MacScrollEvent, turn: Turn, context: MacOperationContext) async throws {
+        try await send(scroll: scroll, turn: turn, context: context, validate: { true })
+    }
+
+    internal func send(scroll: MacScrollEvent, turn: Turn, context: MacOperationContext,
+                       validate: () -> Bool) async throws {
         guard let point = AgentPointerHold.lastAgentPoint ?? SystemMacPointerPositionSource().currentPosition().map({ CGPoint(x: $0.x, y: $0.y) }) else {
             throw PersonOnlyWindows.MotorFailure(detail: "The pointer position is unavailable; no scroll was posted.")
         }
         try await PersonOnlyWindows.withAgentPointer(at: point, driver: turn.windowDriver) { connections in
             try await MacInputRouting.post(connections: connections) {
-                self.post(scroll: scroll, turn: turn, context: context)
+                validate() && self.post(scroll: scroll, turn: turn, context: context)
             }
         }
     }
 }
 
-private func requirePersonKeyboardFree() async throws {
+func requirePersonKeyboardFree() async throws {
     try await PersonOnlyWindows.requireKeyboardFree()
     try Task.checkCancellation()
 }
@@ -92,6 +134,7 @@ struct DriverCheckedMacEventSink: MacEventSink {
         let key = "mouse:\(event.button)"
         if event.phase == .up {
             guard binding.postHeldRelease(key, context: context, posting: { [base] in base.post(mouse: event, turn: turn, context: context) }) else {
+                AgentPointerHold.posted(phase: .up, button: event.button, at: .zero, emitted: false)
                 return false
             }
             binding.notePostedEvent(turn: turn)
@@ -101,11 +144,16 @@ struct DriverCheckedMacEventSink: MacEventSink {
         binding.notePostedEvent(turn: turn)
         if event.phase == .down {
             binding.held(key, context: context, release: { [base, context = context.with(\.driver, nil)] in
-                guard let point = SystemMacPointerPositionSource().currentPosition() else { return false }
-                return base.post(mouse: MacMouseEvent(phase: .up, button: event.button, x: point.x, y: point.y),
-                    turn: turn, context: context)
+                base.post(mouse: MacMouseEvent(phase: .up, button: event.button, x: event.x, y: event.y), turn: turn, context: context)
             })
         }
+        return true
+    }
+
+    func post(travel point: CGPoint, modifiers: MacKeyModifiers, turn: Turn, context: MacOperationContext) -> Bool {
+        guard let binding = context.driver, binding.allowsEmission(context: context),
+              base.post(travel: point, modifiers: modifiers, turn: turn, context: context) else { return false }
+        binding.noteTravelEvent()
         return true
     }
 
@@ -130,6 +178,14 @@ public struct CGEventSink: MacEventSink {
         CGEventSource(stateID: .hidSystemState)
     }
 
+    static func hardwareFlags(_ keyCode: UInt16) -> CGEventFlags {
+        switch keyCode {
+        case 123...126: [.maskSecondaryFn, .maskNumericPad]
+        case 64, 79, 80, 90, 96...101, 103, 105...107, 109, 111, 113...122: .maskSecondaryFn
+        default: []
+        }
+    }
+
     private func flags(_ modifiers: MacKeyModifiers) -> CGEventFlags {
         var out: CGEventFlags = []
         if modifiers.contains(.command) { out.insert(.maskCommand) }
@@ -144,15 +200,17 @@ public struct CGEventSink: MacEventSink {
         guard pid > 0, !PersonOnlyWindows.isOwnProcess(pid), let cg = keyEvent(event) else { return false }
         guard !event.down || MacAppActGate.admit(MacAppActGate.refusal(pid: pid, looking: context.looking, context: context),
             context: context) else { return false }
+        if event.down, context.driver?.yieldsToPerson(context: context) == true { return false }
         PersonOnlyWindows.noteAgentMotor()
         MacPersonInput.noteAgentPost(targeted: true)
         cg.postToPid(pid)
+        context.driver?.noteDelivered(to: pid)
         return true
     }
 
     public func post(key event: MacKeyEvent, turn: Turn, context: MacOperationContext) -> Bool {
         guard let cg = keyEvent(event) else { return false }
-        return emitNative(cg, context: context)
+        return emitNative(cg, release: !event.down, context: context)
     }
 
     private func keyEvent(_ event: MacKeyEvent) -> CGEvent? {
@@ -165,7 +223,7 @@ public struct CGEventSink: MacEventSink {
             .eventSourceUserData,
             value: NativeAgentMacEventIdentity.sourceUserData
         )
-        cg.flags = flags(event.modifiers)
+        cg.flags = flags(event.modifiers).union(Self.hardwareFlags(event.keyCode))
         if let text = event.unicodeText {
             let units = Array(text.utf16)
             units.withUnsafeBufferPointer { buffer in
@@ -176,31 +234,48 @@ public struct CGEventSink: MacEventSink {
         return cg
     }
 
-    @discardableResult private func emitNative(_ event: CGEvent, context: MacOperationContext) -> Bool {
-        switch event.type {
-        case .keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp: break
-        default: guard context.driver?.allowsEmission(context: context) == true else { return false }
+    @discardableResult private func emitNative(_ event: CGEvent, release: Bool, travel: Bool = false, context: MacOperationContext) -> Bool {
+        var receiver: pid_t?
+        if !release {
+            guard context.driver?.allowsEmission(context: context) == true else { return false }
+            let refusal: MacAppActRefusal?
+            switch event.type {
+            case _ where travel: refusal = nil
+            case .keyDown:
+                receiver = MacKeyFront.app()?.processIdentifier
+                refusal = MacAppActGate.frontRefusal(pid: receiver, context: context)
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                receiver = MacAppActGate.pointPID(x: event.location.x, y: event.location.y)
+                refusal = MacAppActGate.refusal(pid: receiver, looking: context.looking, context: context)
+            case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                refusal = MacAppActGate.pointRefusal(x: event.location.x, y: event.location.y, context: context)
+            default: refusal = nil
+            }
+            guard MacAppActGate.admit(refusal, context: context) else { return false }
+            if context.driver?.yieldsToPerson(context: context) == true { return false }
+        } else if event.type == .leftMouseUp || event.type == .rightMouseUp || event.type == .otherMouseUp {
+            receiver = MacAppActGate.pointPID(x: event.location.x, y: event.location.y)
         }
-        let refusal: MacAppActRefusal?
-        switch event.type {
-        case .keyDown: refusal = MacAppActGate.frontRefusal(context: context)
-        case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            refusal = MacAppActGate.pointRefusal(x: event.location.x, y: event.location.y, context: context)
-        default: refusal = nil
-        }
-        guard MacAppActGate.admit(refusal, context: context) else { return false }
         MacPersonInput.notePostedHIDEvent()
         event.post(tap: .cghidEventTap)
+        if let receiver { context.driver?.noteDelivered(to: receiver) }
         return true
     }
 
     public func post(mouse event: MacMouseEvent, turn: Turn, context: MacOperationContext) -> Bool {
+        pointer(event, travel: false, context: context)
+    }
+
+    public func post(travel point: CGPoint, modifiers: MacKeyModifiers, turn: Turn, context: MacOperationContext) -> Bool {
+        pointer(MacMouseEvent(phase: .move, button: .left, x: point.x, y: point.y, modifiers: modifiers), travel: true, context: context)
+    }
+
+    private func pointer(_ event: MacMouseEvent, travel: Bool, context: MacOperationContext) -> Bool {
         let point = CGPoint(x: event.x, y: event.y)
         guard let cg = mouseEvent(event) else { return false }
         AgentPointerHold.begin(warpTo: nil)
-        let posted = emitNative(cg, context: context)
-        AgentPointerHold.posted(phase: event.phase, button: event.button, at: point, emitted: posted)
+        let posted = emitNative(cg, release: event.phase == .up, travel: travel, context: context)
+        AgentPointerHold.posted(phase: event.phase, button: event.button, at: point, emitted: posted, session: context.session)
         return posted
     }
 
@@ -238,7 +313,7 @@ public struct CGEventSink: MacEventSink {
         let units: CGScrollEventUnit = event.unit == .pixel ? .pixel : .line
         let scrollPoint = AgentPointerHold.begin(warpTo: AgentPointerHold.lastAgentPoint)
         var posted = false
-        defer { scrollPoint.map { AgentPointerHold.posted(phase: nil, at: $0, emitted: posted) } }
+        defer { scrollPoint.map { AgentPointerHold.posted(phase: nil, at: $0, emitted: posted, session: context.session) } }
         guard let cg = CGEvent(
             scrollWheelEvent2Source: source(),
             units: units,
@@ -252,7 +327,7 @@ public struct CGEventSink: MacEventSink {
             value: NativeAgentMacEventIdentity.sourceUserData
         )
         cg.flags.formUnion(flags(event.modifiers))
-        posted = emitNative(cg, context: context)
+        posted = emitNative(cg, release: false, context: context)
         return posted
     }
 }

@@ -51,14 +51,8 @@ public struct MacPointerSight: Sendable {
             return .failure(Refusal(code: "app_unknown", notice: "I couldn't tell which app is under the pointer, so I didn't look."))
         }
         let running = NSRunningApplication(processIdentifier: pid)
-        if let bundle = running?.bundleIdentifier {
-            let policy: ActivityPolicy
-            do { policy = try ActivityPolicyStore(dataRoot: dataRoot).loadChecked() } catch {
-                return .failure(Refusal(code: "policy_unavailable", notice: "Your excluded-apps list couldn't be read, so I didn't look."))
-            }
-            if ActivityPolicy.defaultExcludedBundleIDs.contains(bundle) || policy.isExcluded(bundleID: bundle) {
-                return .failure(Refusal(code: "excluded_app", notice: "\(running?.localizedName ?? "That app") is excluded, so I didn't look."))
-            }
+        if let refusal = exclusionRefusal(for: running, dataRoot: dataRoot) {
+            return .failure(refusal)
         }
         guard !MacSecureEventInput.isEnabled() else {
             return .failure(Refusal(code: MacActClosedLoop.secureInputReason,
@@ -84,7 +78,22 @@ public struct MacPointerSight: Sendable {
             crop = nil
             gap = "The picture of that spot failed: \(failure.localizedDescription)"
         }
+        if let refusal = exclusionRefusal(for: running, dataRoot: dataRoot) {
+            return .failure(refusal)
+        }
         return .success(MacPointerSight(x: x, y: y, app: running?.localizedName, element: element, crop: crop, cropGap: gap))
+    }
+
+    private static func exclusionRefusal(for running: NSRunningApplication?, dataRoot: URL) -> Refusal? {
+        guard let bundle = running?.bundleIdentifier else { return nil }
+        let policy: ActivityPolicy
+        do { policy = try ActivityPolicyStore(dataRoot: dataRoot).loadChecked() } catch {
+            return Refusal(code: "policy_unavailable", notice: "Your excluded-apps list couldn't be read.")
+        }
+        if ActivityPolicy.defaultExcludedBundleIDs.contains(bundle) || policy.isExcluded(bundleID: bundle) {
+            return Refusal(code: "excluded_app", notice: "\(running?.localizedName ?? "That app") is excluded.")
+        }
+        return nil
     }
 
     static func element(x: Double, y: Double, pid: Int32, readingValue: Bool = true, context: MacOperationContext) -> Element? {

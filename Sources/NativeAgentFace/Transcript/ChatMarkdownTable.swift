@@ -13,20 +13,20 @@ struct ChatMarkdownTableView: View {
                 GridRow {
                     ForEach(Array(values.enumerated()), id: \.offset) { column, value in
                         cellText(value, column: column)
-                            .transcriptFont(row == 0 ? ShellType.captionSize : ShellType.bodySize, weight: row == 0 ? .medium : .regular)
-                            .foregroundStyle(row == 0 ? NativeAgentShell.secondary : NativeAgentShell.text)
-                            .textCase(row == 0 ? .uppercase : nil)
+                            .monospacedDigit()
+                            .transcriptFont(ShellType.bodySize, weight: row == 0 ? .semibold : .regular)
+                            .foregroundStyle(ShellInk.text)
                             .padding(.vertical, NativeAgentSpacing.xs)
                     }
                 }
                 if row < cells.count - 1 {
-                    Divider().opacity(row == 0 ? 0.4 : 0.15).gridCellUnsizedAxes(.horizontal)
+                    Divider().opacity(row == 0 ? 1 : 0.5).gridCellUnsizedAxes(.horizontal)
                 }
             }
         }
         .padding(.horizontal, NativeAgentSpacing.sm)
         .padding(.vertical, NativeAgentSpacing.xs)
-        .houseInset(in: RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous))
+        .quietCard(in: RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous))
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
     }

@@ -4,7 +4,7 @@ import NativeAgentShared
 import QuartzCore
 import SwiftUI
 
-// Blueprint: | `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, ticking only while its window is on screen |
+// Blueprint: | `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, its running row riding the visible bottom edge while the user reads above it, clear of hover controls, ticking only while its window is on screen or yielding to the agent's pointer |
 
 extension TranscriptDocumentController {
     func mountTurnLine(environment: EnvironmentValues) {
@@ -18,6 +18,7 @@ extension TranscriptDocumentController {
         }
         if turnLineHost == nil {
             box.report = { [weak self] report in self?.turnLineReported(report) }
+            box.goToLatest = { [weak self] in self?.goToLatest() }
             let host = TranscriptTurnLineHost(rootView: TranscriptTurnLineRoot(box: box, appModel: appModel))
             host.sizingOptions = []
             host.safeAreaRegions = []
@@ -36,6 +37,7 @@ extension TranscriptDocumentController {
         turnLineEase = nil
         turnLineLink?.invalidate()
         turnLineLink = nil
+        placeTurnLine()
         updateTurnLineActivity()
     }
 
@@ -92,16 +94,35 @@ extension TranscriptDocumentController {
     }
 
     func placeTurnLine() {
-        guard let host = turnLineHost, turnLineShown else { return }
+        guard let host = turnLineHost else { return }
         let origin = textView.textContainerOrigin
         let top = lastFragmentFrame(ensuringLayout: false).map { $0.maxY + origin.y } ?? origin.y
-        let frame = NSRect(x: origin.x, y: top, width: containerWidth, height: max(1, turnLineReport.height))
-        if host.frame != frame { host.frame = frame }
+        let row = turnLineReport.row
+        let edge = readingBottom - floatingLift
+        let rides = turnLineShown && turnLineReport.running && row > 0 && !following && !pendingOpen && top + row > edge
+        var ride: ClosedRange<CGFloat>?
+        if turnLineShown {
+            let frame = rides ? NSRect(x: origin.x, y: edge - row, width: containerWidth, height: row + NativeAgentSpacing.xs)
+                : NSRect(x: origin.x, y: top, width: containerWidth, height: max(1, turnLineReport.height))
+            if host.frame != frame { host.frame = frame }
+            if rides { ride = frame.minY...frame.maxY }
+        }
+        if turnLineBox.riding != (rides ? row : nil) { turnLineBox.riding = rides ? row : nil }
+        if model.ridingHeight != (rides ? row : 0) { model.ridingHeight = rides ? row : 0 }
+        if let handle, handle.controller === self, handle.turnLineRides != rides { handle.turnLineRides = rides }
+        guard ride != turnLineRide else { return }
+        turnLineRide = ride
+        if let ride, let reach = hoverReach, ride.overlaps(reach) { setHover(nil, code: model.codeCopy) }
+        if model.hover != nil || model.codeCopy != nil { rehover() }
+    }
+
+    func meetsTurnLine(_ reach: ClosedRange<CGFloat>) -> Bool {
+        turnLineRide?.overlaps(reach) ?? false
     }
 
     func updateTurnLineActivity() {
         let window = textView.window
-        let onScreen = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+        let onScreen = window.map { RendererProtection.shared.yields($0) || ($0.isVisible && $0.occlusionState.contains(.visible)) } ?? false
         let active = pageVisible && onScreen && turnLineShown
         if turnLineBox.active != active { turnLineBox.active = active }
     }

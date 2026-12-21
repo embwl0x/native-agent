@@ -44,6 +44,9 @@ extension ToolDispatcher {
         let reading = await mind.innerStateReading(windowHours: requested, detail: detail, request: request, audience: audience)
         let state = Self.innerStateJSON(reading, requestedWindowHours: input.windowHours)
         guard case .object(var fields) = state else { return state }
+        if detail == .full, reading.available, reading.detail != .full {
+            fields["full_detail"] = .string("outside this turn's view: felt_moments is not read here, so its empty list says nothing; a turn with the user reads it")
+        }
         if turn.untrustedSteering {
             fields["person_day"] = nil
             if !reading.available { fields["people"] = .array([]) }

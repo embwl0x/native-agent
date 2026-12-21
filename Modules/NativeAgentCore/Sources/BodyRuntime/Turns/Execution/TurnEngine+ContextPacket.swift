@@ -6,36 +6,41 @@ import PersistenceCore
 import SenseCore
 import DeskCore
 import MacNerves
-// Blueprint: | `TurnEngine+ContextPacket.swift` | Assemble context flow (the waking step's own resident atom suppressed), persona, tool catalog and reach |
+// Blueprint: | `TurnEngine+ContextPacket.swift` | Assemble context flow, persona and tool catalog, then rank app parts alongside packet rendering and recent life |
 
 extension TurnEngine {
     func prepareContextFlow(_ gathering: ContextGathering, surface: String, personaOverride: String?, sessionID: String?,
-        recentTurns: [String], recentExchanges: [[String]], attention: AttentionInputs, suppressActiveIntent: Bool,
+        recentTurns: [String], deliveryKey: String?, recentDeliveryKeys: [[String]], attention: AttentionInputs, suppressActiveIntent: Bool,
         contextFlowMode: ContextFlowMode, crossSessionRecall: Bool, readyQueryEmbedding: ContextQueryEmbeddingValue?,
-        semanticRecallEnabled: Bool, userMemoryCore: [String], turn: Turn) async throws -> ContextPreparedTurn? {
+        semanticRecallEnabled: Bool, userMemoryCore: [String], focusedAtomIDs: Set<ContextAtomID>, turn: Turn) async throws -> ContextPreparedTurn? {
         let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget, currentTurnClock = gathering.currentTurnClock
         let waking = turn.envelope?.workIdentity.flatMap { work in
             work.hasPrefix("carry.") ? ResidentWorkContext.atomID(handle: String(work.dropFirst("carry.".count))) : nil
         }
+        let livedRecall = try crossSessionRecall && semanticRecallEnabled
+            && Self.livedRecallAllowed(root: turn.dataRoot, sessionID: sessionID, turn: turn)
         let contextFlowRequest = ContextTurnRequest(
             surface: ContextSurface(rawValue: surface),
             origin: Self.contextOrigin(for: surface),
             userMessage: queryMessage,
+            recallSubject: semanticRecallEnabled ? gathering.recallSubject : nil,
             personaIDHint: personaOverride,
             sessionID: sessionID,
             recentTurns: recentTurns,
-            recentExchanges: recentExchanges,
+            deliveryKey: deliveryKey,
+            recentDeliveryKeys: recentDeliveryKeys,
             activeTask: suppressActiveIntent ? nil : attention.activeTask,
             unresolvedQuestion: attention.unresolvedQuestion,
             goal: suppressActiveIntent ? nil : attention.goal,
             cognitiveActivation: attention.cognitiveActivation,
-            suppressedAtomIDs: attention.suppressedAtomIDs.union([waking].compactMap { $0 }),
+            suppressedAtomIDs: attention.suppressedAtomIDs.union(focusedAtomIDs).union([waking].compactMap { $0 }),
             queryEmbedding: readyQueryEmbedding,
             characterBudget: turnBudget.packetChars,
             maximumCharacterBudget: turnBudget.packetExpandedChars,
             postMandatoryCharacterReserve: turnBudget.packetPostMandatoryReserve,
             userMemoryCore: userMemoryCore,
             memoryRecallEnabled: crossSessionRecall && semanticRecallEnabled,
+            livedRecallEnabled: livedRecall,
             packetAtomExpandThresholdChars:
                 ContextBudgetPolicy.packetAtomExpandThresholdChars,
             memoryAtomRowLimit: crossSessionRecall ? turnBudget.recallRowLimit : 0,
@@ -86,29 +91,37 @@ extension TurnEngine {
     }
     func compilePersona(_ gathering: ContextGathering, surface: String, personaOverride: String?, sessionID: String?,
         preparedContextTurn: ContextPreparedTurn?, userMemoryCore: [String], turn: Turn) async throws
-        -> (personaMap: [String: String], personaFingerprint: String, resolvedPersonaID: String?, compiledPersonaPrompt: String,
-            stableDocuments: StablePrefixPersonaDocuments, userDocument: String?) {
+        -> (personaMap: [String: String], personaFingerprint: String, resolvedPersonaID: String?, personaPrompt: String,
+            userDocument: String?) {
         let queryMessage = gathering.queryMessage
         var personaMap: [String: String]
         let personaFingerprint: String
         let resolvedPersonaID: String?
-        let compiledPersonaPrompt: String
+        let personaPrompt: String
         let personaStartNs = DispatchTime.now().uptimeNanoseconds
         let stableDocuments = Self.stablePrefixPersonaDocuments(preparedContextTurn)
         do {
             if let preparedContextTurn {
                 resolvedPersonaID = preparedContextTurn.mirror.personaID.rawValue
+                let identity = try PersonaCompiler.identityPrompt(dataRoot: await persona.dataRootURL)
                 var documents = Dictionary(preparedContextTurn.mirror.documents.map {
                     (String($0.id.rawValue.dropLast(3)), $0.text)
                 }, uniquingKeysWith: { first, _ in first })
-                documents["IDENTITY"] = try PersonaCompiler.identityPrompt(dataRoot: await persona.dataRootURL)
-                if !preparedContextTurn.kernel.surfaceGuidance.isEmpty {
-                    documents["surfaceGuidance"] = preparedContextTurn.kernel.surfaceGuidance
+                documents["IDENTITY"] = identity
+                let heldSurface = preparedContextTurn.kernel.key.surfaceVariant.rawValue
+                let surfaceID = "surface:\(heldSurface)"
+                if let guidance = preparedContextTurn.kernel.surfaceGuidance {
+                    documents["surfaceGuidance"] = PersonaCompiler.render([surfaceID: guidance], .init(documents: [surfaceID]))
                 }
                 personaFingerprint = PersonaCompiler.fingerprint(documents: documents, surface: surface)
                 personaMap = documents
-                compiledPersonaPrompt = PersonaCompiler.renderPrompt(documents: documents.filter { $0.key == "IDENTITY" })
-                    + "\n\n" + preparedContextTurn.kernel.renderedPrompt
+                let kernelIDs = Set(preparedContextTurn.kernel.includedDocumentIDs)
+                let spoken = preparedContextTurn.mirror.documents.filter { kernelIDs.contains($0.id) } + stableDocuments.included
+                var stable = Dictionary(spoken.map { (String($0.id.rawValue.dropLast(3)), $0.text) },
+                    uniquingKeysWith: { first, _ in first })
+                stable["IDENTITY"] = identity
+                stable[surfaceID] = preparedContextTurn.kernel.surfaceGuidance
+                personaPrompt = PersonaCompiler.render(stable, .prompt(surface: heldSurface))
                 gathering.trace.setCount(
                     "contextFlow.selectedAtoms",
                     preparedContextTurn.packet.selectedItems.count
@@ -152,14 +165,14 @@ extension TurnEngine {
                     )
                 }
             } else {
-                let compiler = PersonaCompiler(engine: persona)
-                let packet = try await compiler.compile(
-                    surface: surface, personaOverride: personaOverride
+                let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: await persona.dataRootURL).selfInMind())
+                let packet = try await PersonaCompiler(engine: persona).compile(
+                    surface: surface, personaOverride: personaOverride, held: held
                 )
                 resolvedPersonaID = packet.personaId
                 personaFingerprint = packet.fingerprint
                 personaMap = packet.activeDocs
-                compiledPersonaPrompt = packet.compiledSystemPrompt
+                personaPrompt = packet.compiledSystemPrompt
             }
             gathering.trace.recordMicroseconds(.personaCompile, since: personaStartNs, of: .contextBase)
         } catch {
@@ -171,11 +184,11 @@ extension TurnEngine {
         if let userDocument {
             personaMap["USER"] = UserMDAutogenMarkers.promptText(userDocument, userMemoryCore: userMemoryCore)
         }
-        return (personaMap, personaFingerprint, resolvedPersonaID, compiledPersonaPrompt, stableDocuments, userDocument)
+        return (personaMap, personaFingerprint, resolvedPersonaID, personaPrompt, userDocument)
     }
 
     func loadToolCatalog(_ gathering: ContextGathering, surface: String, offeredToolNames: Set<String>?, turn: Turn) async throws
-        -> (toolNames: [String], toolSchemas: [LLMToolSchema], intentionsStartNs: UInt64) {
+        -> (toolNames: [String], toolSchemas: [LLMToolSchema]) {
         let toolNames: [String]
         let toolSchemas: [LLMToolSchema]
         gathering.trace.setFlag("tools.fullCatalogRequested", offeredToolNames == nil)
@@ -205,42 +218,33 @@ extension TurnEngine {
             try Task.checkCancellation()
             throw TurnEngineError.toolCatalogLoadFailed(underlying: error)
         }
-        let intentionsStartNs = DispatchTime.now().uptimeNanoseconds
-        gathering.trace.record(.toolsCatalog, since: catalogStartNs, until: intentionsStartNs, of: .contextBase)
-        return (toolNames, toolSchemas, intentionsStartNs)
+        gathering.trace.record(.toolsCatalog, since: catalogStartNs, of: .contextBase)
+        return (toolNames, toolSchemas)
     }
-    func composeTurnReach(_ gathering: ContextGathering, intentionsStartNs: UInt64, surface: String, sessionID: String?,
+    func composeTurnReach(_ gathering: ContextGathering, intentions: IntentionsContext, sessionID: String?,
         crossSessionRecall: Bool, preparedContextTurn: ContextPreparedTurn?, userMemoryCore: [String], userEstablished: JSONValue,
-        compiledPersonaPrompt: String, stableDocuments: StablePrefixPersonaDocuments, userDocument: String?,
+        personaPrompt: String, userDocument: String?,
         remPins: [REMPin], recalled: [MemoryRecallHit], turn: Turn, work: ChatTurnWork) async throws
         -> (reach: TurnReach, deliveredRows: [(hit: MemoryRecallHit, line: String)],
-            episodic: (life: String, working: String, acts: Set<String>, shown: [JSONValue]), partsInMind: Set<String>) {
+            episodic: EpisodicContext, partsInMind: AppActions.PartsInMind, activeDeskWork: [String]) {
         let turnBudget = gathering.turnBudget, currentTurnClock = gathering.currentTurnClock
-        let intentions: (subject: String?, queue: String)
-        do {
-            intentions = try await intentionsContext(now: currentTurnClock, sessionID: sessionID, surface: surface, turn: turn, rehearsing: false)
-        } catch let unavailable as IntentionsContextUnavailable {
-            try Task.checkCancellation()
-            intentions = (nil, "MY QUEUE is unavailable; no queued step was admitted this turn.")
-            if (unavailable.underlying as? DeskError)?.needsJournalRepair == true {
-                gathering.noteRecallUnavailable(unavailable, input: "intentions", operation: unavailable.operation, owner: unavailable.owner,
-                    repairCall: DeskRepairAction.nextCall, repairLever: DeskError.repairAction)
-            } else {
-                gathering.noteRecallUnavailable(unavailable, input: "intentions", operation: unavailable.operation, owner: unavailable.owner)
-            }
-        }
         let renderStartNs = DispatchTime.now().uptimeNanoseconds
-        gathering.trace.record(.intentions, since: intentionsStartNs, until: renderStartNs, of: .contextBase)
+        let scope = try episodicScope(sessionID)
+        try Task.checkCancellation()
+        let ask = gathering.queryMessage, pages = self.pages
+        async let partsRead = AppActions.comesToMind(ask, pages: pages, dataRoot: turn.dataRoot, turn: turn)
         let deliveredRows = Self.deliveredRecalledMemoryRows(dataRoot: turn.dataRoot, recalled, budget: turnBudget)
-        let personaPrompt = Self.renderPersonaPrompt(
-            compiledPersonaPrompt: compiledPersonaPrompt,
-            requiredDocuments: stableDocuments.included,
-            surfaceGuidance: preparedContextTurn?.kernel.surfaceGuidance ?? ""
-        )
         let userPicture = userDocument.map {
             UserMDAutogenMarkers.userSection($0, userMemoryCore: userMemoryCore)
         } ?? ""
         let contextPacket = preparedContextTurn.map(Self.renderContextPacket) ?? ""
+        let selectedDeskWork = preparedContextTurn.map { prepared in
+            prepared.packet.selectedItems.filter { item in
+                prepared.generation.sources(id: item.pointer.sourceID).contains {
+                    $0.sourceHash == item.pointer.sourceHash && $0.descriptor.owner == ResidentWorkContext.owner
+                }
+            }.map { Self.renderPacketAtom($0, thresholdChars: prepared.need.packetAtomExpandThresholdChars, clock: prepared.renderClock) }
+        } ?? []
         let macContext = work.invocation.macContext(dataRoot: remPinsDataRoot ?? defaultDataRoot())
         let continuationContext = turn.macContinuation?.modelContext(context: macContext) ?? ""
         let unreadNotice = gathering.recallUnavailableReasons.isEmpty ? "" : "Recall was unavailable this turn (\(gathering.recallUnavailableReasons.joined(separator: "; ")))."
@@ -248,10 +252,11 @@ extension TurnEngine {
         let recallNotice = [unreadNotice, preparedContextTurn.flatMap(Self.withheldContextNotice) ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " ")
         let episodicStartNs = DispatchTime.now().uptimeNanoseconds
-        let episodic = try await episodicContext(sessionID: sessionID,
+        let episodic = try await episodicContext(scope: scope,
             crossSessionRecall: crossSessionRecall, now: currentTurnClock, turn: turn, rehearsing: false)
         gathering.trace.record(.episodic, since: episodicStartNs)
-        let parts = await AppActions.comesToMind(gathering.queryMessage, pages: pages, dataRoot: turn.dataRoot, turn: turn)
+        let parts = await partsRead
+        try Task.checkCancellation()
         let learned = try turn.workingHelper.flatMap { try BotChatContract.notebook(for: $0) } ?? ""
         let packetSections: [String] = [intentions.subject ?? "", userPicture, episodic.life, intentions.queue, parts.text, contextPacket,
             continuationContext, recallNotice, learned]
@@ -265,14 +270,14 @@ extension TurnEngine {
         )
         gathering.trace.record(.promptRender, since: renderStartNs, of: .contextBase)
         if let root = remPinsDataRoot { reach.body = await TurnBodyAccess.read(bodyField, root: root, turn: turn, session: sessionID) }
-        return (reach, deliveredRows, episodic, parts.named)
+        return (reach, deliveredRows, episodic, parts.parts, intentions.activeWork + selectedDeskWork)
     }
     func baseTurnContext(route: (admission: ModelAdmission, effort: String),
         surface: String, userMessage: String, imageBlocks: [LLMContentBlock],
         preparedContextTurn: ContextPreparedTurn?, resolvedPersonaID: String?,
         personaMap: [String: String], personaFingerprint: String, recalled: [MemoryRecallHit], toolNames: [String],
-        toolSchemas: [LLMToolSchema], reach: TurnReach, episodic: (life: String, working: String, acts: Set<String>, shown: [JSONValue]),
-        partsInMind: Set<String>) -> TurnContext {
+        toolSchemas: [LLMToolSchema], reach: TurnReach, episodic: EpisodicContext,
+        partsInMind: AppActions.PartsInMind, activeDeskWork: [String]) -> TurnContext {
         var baseContext = TurnContext(
             surface: surface,
             personaID: resolvedPersonaID,
@@ -292,8 +297,10 @@ extension TurnEngine {
         )
         baseContext.privateWorkingMemory = episodic.working
         baseContext.recentLifeActs = episodic.acts
+        baseContext.recentActsRead = AgentNowCursor(at: episodic.through, text: episodic.life)
         baseContext.lifeShown = episodic.shown
         baseContext.partsInMind = partsInMind
+        baseContext.activeDeskWork = activeDeskWork
         return baseContext
     }
 

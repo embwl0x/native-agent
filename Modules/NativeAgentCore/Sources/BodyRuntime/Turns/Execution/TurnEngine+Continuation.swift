@@ -21,6 +21,7 @@ extension TurnEngine {
                              ("correlationId", route?.correlationId), ("requesterUserId", route?.requesterUserId)] {
             if let value { reply[key] = .string(value) }
         }
+        if route == nil, MindStream.boundThoughtID(turn) != nil { reply["unrouted"] = .bool(true) }
         var record = DeskContinuation(runID: runId, sessionID: sessionId, surface: surface,
                 envelope: metadata, replyRoute: reply, remainingWork: userMessage, fileAccess: fileAccess,
                 peerSources: turn.peerSteering?.checkpointSources, capabilityProfile: capabilityProfile,
@@ -140,13 +141,14 @@ extension TurnEngine {
                             cancelFlagPath: cancelFlagPath, providerAdmission: providerAdmission, turn: turn, work: work, call: call)
                     }
                 }
-                let result: TurnEngineResult
+                var result: TurnEngineResult
                 if ChatCancelFlag.readFailure(cancelFlagPath) != nil {
                     result = TurnEngineResult(reply: returned.reply, modelUsed: returned.modelUsed, recalledIds: returned.recalledIds,
                         toolDispatches: returned.toolDispatches, elapsedMs: returned.elapsedMs, providerCallCount: returned.providerCallCount,
                         completionState: .incomplete, afterReply: returned.afterReply,
                         workingCommentaryCharacters: returned.workingCommentaryCharacters, terminalReason: .cancelled,
                         loopCounters: returned.loopCounters, cognitiveContextDelivered: returned.cognitiveContextDelivered)
+                    result.lifeReading = returned.lifeReading
                 } else { result = returned }
                 let reason = result.terminalReason ?? .incomplete
                 let state: DeskContinuation.State

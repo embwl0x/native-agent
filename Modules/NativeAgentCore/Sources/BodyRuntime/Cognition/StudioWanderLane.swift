@@ -74,10 +74,10 @@ public enum StudioWanderLane {
         public static let bulletLimit = 8
         public static let bulletCharacterLimit = 200
 
-        static func bullets(_ values: [String]) -> String {
+        static func bullets(_ values: [String], characters: Int = bulletCharacterLimit) -> String {
             values
                 .prefix(bulletLimit)
-                .map { "- " + String($0.prefix(bulletCharacterLimit)) }
+                .map { "- " + String($0.prefix(characters)) }
                 .joined(separator: "\n")
         }
     }
@@ -89,7 +89,7 @@ public enum StudioWanderLane {
             sections.append(try completionPolicy("wander-hour", section: "empty"))
         }
         if !material.cares.isEmpty {
-            sections.append(try completionPolicy("wander-hour", section: "cares") + Material.bullets(material.cares))
+            sections.append(try completionPolicy("wander-hour", section: "cares") + Material.bullets(material.cares, characters: .max))
         }
         if !material.invitations.isEmpty {
             sections.append(try completionPolicy("wander-hour", section: "invitations") + Material.bullets(material.invitations))

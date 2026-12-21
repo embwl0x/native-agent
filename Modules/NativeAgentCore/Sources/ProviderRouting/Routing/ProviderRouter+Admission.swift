@@ -42,7 +42,8 @@ extension ProviderRouter {
     }
 
     private nonisolated static func listed(_ id: String, provider: String, in models: [ProviderModelInfo]) -> ProviderModelInfo? {
-        models.first { provider == "openrouter" ? $0.id == id : $0.id.caseInsensitiveCompare(id) == .orderedSame }
+        let modelID = provider == "deepseek" ? FirstPartyModelCatalog.deepSeekModelID(id) : id
+        return models.first { provider == "openrouter" ? $0.id == modelID : $0.id.caseInsensitiveCompare(modelID) == .orderedSame }
     }
 
     private nonisolated static func binding(_ route: ModelAdmission, to model: ProviderModelInfo) -> ModelAdmission {
@@ -52,11 +53,9 @@ extension ProviderRouter {
         return route
     }
 
-    public func checkedRouteAdmission(for surface: String, requestedModel: String? = nil,
-        requestedReasoningEffort: String? = nil, suppliedModel: String = "", preview: Bool = false) async throws -> TurnRouteAdmission {
-        let admission = try await checkedRoutingSnapshot(preview: preview).routeAdmission(for: surface, requestedModel: requestedModel,
-            requestedReasoningEffort: requestedReasoningEffort, suppliedModel: suppliedModel)
-        try requireAdmittedRoute(admission.modelAdmission, preview: preview)
+    public func checkedRouteAdmission(for surface: String) async throws -> TurnRouteAdmission {
+        let admission = try await checkedRoutingSnapshot().routeAdmission(for: surface)
+        try requireAdmittedRoute(admission.modelAdmission)
         return admission
     }
 }

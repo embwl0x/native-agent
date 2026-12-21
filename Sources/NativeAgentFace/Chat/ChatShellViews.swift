@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `ChatShellViews.swift` | Shared header, conversation slot rows, title selections, row-local relative age, the empty room's greeting, the conversation's waiting line and `chatNotice`, the surface a transcript notice sits on (HUD glass inside the HUD) |
+// Blueprint: | `ChatShellViews.swift` | Shared header and the room column it and its notes sit in, conversation slot rows (a running one says so in place of its age, beside its origin; one whose pin could not be read marks it at rest), title selections, row-local relative age, the empty room's greeting and its chips, the conversation's waiting line, `chatNotice`, and the surface a transcript notice sits on (HUD glass inside the HUD) |
 
 
 struct ShellRoomHeader: View {
@@ -15,7 +15,7 @@ struct ShellRoomHeader: View {
         HStack(spacing: NativeAgentSpacing.sm) {
             Text(name)
                 .font(ShellType.columnTitle)
-                .foregroundStyle(NativeAgentShell.text)
+                .foregroundStyle(ShellInk.text)
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
 
@@ -54,11 +54,6 @@ struct ShellRoomHeader: View {
             }
         }
         .frame(minHeight: NativeAgentShellLayout.columnHeaderMinHeight)
-        .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-        .frame(maxWidth: NativeAgentShellLayout.roomColumn, alignment: .topLeading)
-        .padding(.leading, NativeAgentShellLayout.roomLeadingInset)
-        .padding(.trailing, NativeAgentShellLayout.roomTrailingInset)
-        .frame(maxWidth: .infinity, alignment: NativeAgentShellLayout.roomAlignment)
         .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
         .padding(.bottom, NativeAgentSpacing.xs)
     }
@@ -66,8 +61,25 @@ struct ShellRoomHeader: View {
     private var statusLabel: some View {
         HStack(spacing: NativeAgentSpacing.sm) {
             Circle().fill(status.color).frame(width: 8, height: 8).accessibilityHidden(true)
-            Text(status.text).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).lineLimit(1)
+            Text(status.text).font(ShellType.label).foregroundStyle(ShellInk.quiet).lineLimit(1)
         }
+    }
+}
+
+private struct ShellRoomColumn: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+            .frame(maxWidth: NativeAgentShellLayout.roomColumn, alignment: .topLeading)
+            .padding(.leading, NativeAgentShellLayout.roomLeadingInset)
+            .padding(.trailing, NativeAgentShellLayout.roomTrailingInset)
+            .frame(maxWidth: .infinity, alignment: NativeAgentShellLayout.roomAlignment)
+    }
+}
+
+extension View {
+    func shellRoomColumn() -> some View {
+        modifier(ShellRoomColumn())
     }
 }
 
@@ -87,24 +99,24 @@ struct ShellConversationRow: View {
         let pinsKnown = face.isPinned != nil
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(ShellType.bodySemibold)
-                .foregroundStyle(NativeAgentShell.text)
+                .font(ShellType.labelSemibold)
+                .foregroundStyle(ShellInk.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
             let preview = face.preview
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 if !preview.isEmpty {
                     Text(preview)
-                        .font(ShellType.labelMedium)
-                        .foregroundStyle(NativeAgentShell.secondary)
+                        .font(ShellType.label)
+                        .foregroundStyle(ShellInk.quiet)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: NativeAgentSpacing.sm)
                         .layoutPriority(-1)
                 }
-                SessionRowAge(date: face.date, surface: face.surface)
-                    .font(preview.isEmpty ? ShellType.labelMedium : ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                SessionRowAge(date: face.date, surface: face.surface, running: face.isRunning)
+                    .font(ShellType.caption)
+                    .foregroundStyle(ShellInk.quiet)
                     .lineLimit(1)
                     .layoutPriority(1)
             }
@@ -114,31 +126,40 @@ struct ShellConversationRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityValue(selected ? "Selected" : "Not selected")
+        .accessibilityValue((selected ? "Selected" : "Not selected") + (pinsKnown ? "" : ", pin state unknown"))
         .padding(.trailing, NativeAgentShellLayout.controlHeight + NativeAgentSpacing.xs)
         .frame(maxWidth: .infinity, minHeight: NativeAgentShellLayout.listRowHeight, alignment: .leading)
         .overlay(alignment: .trailing) {
-            Button(action: onTogglePin) {
-                if pinned {
-                    Image(systemName: "pin.fill")
-                        .font(ShellType.labelMedium)
-                        .foregroundStyle(NativeAgentShell.text)
-                } else {
-                    Image(systemName: pinsKnown ? "pin" : "questionmark.circle")
-                        .font(ShellType.labelMedium)
+            if pinsKnown {
+                Button(action: onTogglePin) {
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(ShellType.labelMedium)
+                            .foregroundStyle(ShellInk.text)
+                    } else {
+                        Image(systemName: "pin")
+                            .font(ShellType.labelMedium)
+                    }
                 }
+                .buttonStyle(.shellGlyph)
+                .focused($pinFocused)
+                .opacity(pinned || hovering || pinFocused ? 1 : 0)
+                .animation(
+                    Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion),
+                    value: pinned || hovering || pinFocused
+                )
+                .allowsHitTesting(pinned || hovering || pinFocused)
+                .help(pinned ? "Unpin" : "Pin to the top")
+                .accessibilityLabel(pinned ? "Unpin conversation" : "Pin conversation to the top")
+            } else {
+                Image(systemName: "questionmark.circle")
+                    .font(ShellType.labelMedium)
+                    .foregroundStyle(ShellInk.faint)
+                    .frame(width: NativeAgentShellLayout.controlHeight, height: NativeAgentShellLayout.controlHeight)
+                    .contentShape(Rectangle())
+                    .help("I couldn't read whether this conversation is pinned; see the list's read notice")
+                    .accessibilityLabel("Pin state unknown")
             }
-            .buttonStyle(.shellGlyph)
-            .focused($pinFocused)
-            .opacity(pinned || !pinsKnown || hovering || pinFocused ? 1 : 0)
-            .animation(
-                Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion),
-                value: pinned || !pinsKnown || hovering || pinFocused
-            )
-            .allowsHitTesting(pinsKnown && (pinned || hovering || pinFocused))
-            .disabled(!pinsKnown)
-            .help(pinsKnown ? (pinned ? "Unpin" : "Pin to the top") : "Pinned conversations have not been read; see the list's read notice")
-            .accessibilityLabel(pinsKnown ? (pinned ? "Unpin conversation" : "Pin conversation to the top") : "Pins unavailable")
         }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -168,22 +189,22 @@ struct ShellSessionFaceRow: View, Equatable {
             Group {
                 if renaming {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack {
+                        HStack(spacing: NativeAgentSpacing.sm) {
                             if face.isPinned == true {
                                 Button("Unpin", action: onUnpin)
                                     .buttonStyle(.shellPlain)
                                     .font(ShellType.labelMedium)
                                     .help("Unpin conversation")
                             } else if face.isPinned == nil {
-                                Text("Pins unread").font(ShellType.caption)
+                                Text("Pin state unknown").font(ShellType.caption)
                             }
                             SessionRenameRow(sessionID: sessionID, title: face.title, onRenameEnd: onRenameEnd)
                         }
-                        HStack {
+                        HStack(spacing: NativeAgentSpacing.sm) {
                             Text(face.preview)
-                            SessionRowAge(date: face.date, surface: face.surface)
+                            SessionRowAge(date: face.date, surface: face.surface, running: face.isRunning)
                         }
-                        .font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary).lineLimit(1)
+                        .font(ShellType.caption).foregroundStyle(ShellInk.quiet).lineLimit(1)
                     }
                 } else {
                     ShellConversationRow(face: face, selected: selected,
@@ -199,19 +220,12 @@ struct ShellSessionFaceRow: View, Equatable {
                         .accessibilityLabel("Unread messages")
                 }
             }
-            .overlay(alignment: .trailing) {
-                if face.isRunning {
-                    Image(systemName: "ellipsis").font(ShellType.caption)
-                        .foregroundStyle(NativeAgentShell.secondary).offset(x: 5)
-                        .accessibilityLabel("Running")
-                }
-            }
             .overlay {
                 if !renaming { SessionDragSource(sessionId: sessionID, sessionTitle: face.title) }
             }
             .contextMenu {
-                if face.isPinned == true { Button("Unpin tab", systemImage: "pin.slash", action: onUnpin) }
-                else if face.isPinned == false { Button("Pin as tab", systemImage: "pin", action: onPin) }
+                if face.isPinned == true { Button("Unpin", systemImage: "pin.slash", action: onUnpin) }
+                else if face.isPinned == false { Button("Pin conversation", systemImage: "pin", action: onPin) }
                 else { Text("Pinned conversations unavailable") }
                 Button("Rename chat", systemImage: "pencil", action: onRenameBegin)
                 Divider()
@@ -224,15 +238,17 @@ struct ShellSessionFaceRow: View, Equatable {
             .help("\(face.title)\n\nRight-click to rename, pin, or detach")
         } else {
             Text(face == nil ? "Waiting on this conversation…" : "Conversation removed")
-                .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                .font(ShellType.label).foregroundStyle(ShellInk.quiet)
         }
     }
 }
 
 private struct SessionRowAge: View {
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     let date: Date?
     let surface: String
+    var running = false
 
     @MainActor
     private static let formatter: RelativeDateTimeFormatter = {
@@ -242,12 +258,31 @@ private struct SessionRowAge: View {
     }()
 
     var body: some View {
-        if let date, chatPageIsVisible {
+        if running {
+            working
+        } else if let date, chatPageIsVisible {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 label(age(date, at: context.date))
             }
         } else {
             label(date.map { age($0, at: .now) } ?? "No time")
+        }
+    }
+
+    @ViewBuilder
+    private var working: some View {
+        if !surface.isEmpty, surface != "Mac" {
+            HStack(spacing: 0) {
+                Text(surface)
+                    .truncationMode(.tail)
+                Text(" · Working…")
+                    .fixedSize()
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(surface), working")
+        } else {
+            Text("Working…")
+                .fixedSize()
         }
     }
 
@@ -303,7 +338,7 @@ struct SessionListEmptyNotice: View {
                 Text("Waiting on the conversation list…")
             }
         }
-        .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+        .font(ShellType.label).foregroundStyle(ShellInk.quiet)
     }
 }
 
@@ -316,12 +351,12 @@ struct ShellEmptyRoom: View {
         VStack(spacing: NativeAgentSpacing.md) {
             Text(ChatShellCopy.greetingTitle(personaName))
                 .font(ShellType.display)
-                .foregroundStyle(NativeAgentShell.text)
+                .foregroundStyle(ShellInk.text)
             Text(ChatShellCopy.greetingDetail)
                 .font(ShellType.body)
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: NativeAgentShellLayout.blurbWidth)
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: NativeAgentSpacing.sm) { chips }
@@ -335,23 +370,43 @@ struct ShellEmptyRoom: View {
 
     @ViewBuilder
     private var chips: some View {
-        let shape = RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
         ForEach(ChatShellCopy.greetingChips, id: \.self) { chip in
             Button {
                 onSuggestion(chip)
             } label: {
                 Text(chip)
                     .font(ShellType.label)
-                    .foregroundStyle(NativeAgentShell.text)
+                    .foregroundStyle(ShellInk.text)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(NativeAgentShellLayout.plateInsets)
-                    .shellCard()
-                    .contentShape(shape)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GreetingChipStyle())
             .help("Start with: \(chip)")
         }
+    }
+}
+
+private struct GreetingChipStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GreetingChipBody(configuration: configuration)
+    }
+}
+
+private struct GreetingChipBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
+        let lift: Color = configuration.isPressed ? NativeAgentShell.pressedFill : hovering ? NativeAgentShell.quietFill : .clear
+        configuration.label
+            .padding(NativeAgentShellLayout.plateInsets)
+            .background(lift, in: shape)
+            .shellCard()
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: [hovering, configuration.isPressed])
     }
 }
 
@@ -359,15 +414,16 @@ struct ChatWaitingLine: View {
     let text: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.quietOffscreenRead) private var offscreen
+    @Environment(\.chatStage) private var chatStage
 
     var body: some View {
         HStack(alignment: .top, spacing: NativeAgentSpacing.sm) {
             if !reduceMotion, !offscreen {
-                ProgressView().controlSize(.small)
+                ProgressView(value: chatStage.shown ? nil : 0.0).progressViewStyle(.circular).controlSize(.small)
             }
             Text(text)
                 .font(ShellType.label)
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(minHeight: NativeAgentShellLayout.controlHeight)

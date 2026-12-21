@@ -5,7 +5,7 @@ import SenseCore
 import NativeAgentCore
 import DeskCore
 import PersistenceCore
-// Blueprint: | `NativeCognitionRuntime+QueueCausalRelease.swift` | Release exact causal and news waits |
+// Blueprint: | `NativeCognitionRuntime+QueueCausalRelease.swift` | Release exact causal and news waits with readiness checked against the current items |
 
 extension NativeCognitionRuntime {
     enum CausalEdge: Sendable {
@@ -45,7 +45,7 @@ extension NativeCognitionRuntime {
                 targets = [:]
                 archive = [:]
             }
-            var plan: DeskSequencing.Plan?
+            lazy var plan = DeskSequencing.compute(items: items, now: at)
             var checked = false
             for entry in candidates {
                 guard !isAdmissionClosed, !Task.isCancelled,
@@ -81,8 +81,7 @@ extension NativeCognitionRuntime {
                 default: continue
                 }
                 checked = true
-                if plan == nil { plan = DeskSequencing.compute(DeskState(items: items, generatedTs: ""), now: at) }
-                guard plan?.byHandle[entry.item.handle]?.isReady == true else { continue }
+                guard plan.byHandle[entry.item.handle]?.isReady == true else { continue }
                 let root = dataRoot, item = entry.item
                 let prefix = MyQueue.causalPrefix(item.handle, wait)
                 let key = "queue:" + item.handle
@@ -90,7 +89,8 @@ extension NativeCognitionRuntime {
                 let evidence = source.map { " Record: " + $0 + "." } ?? ""
                 let moment = Happening(.moment, subject: key, door: key, who: "self", words: line.head,
                     once: prefix + SHA256Hex.of(utf8: cause), peers: Array(Set(sources)).sorted(),
-                    shows: "What you waited for came: \(wait.trigger.words)." + evidence + " " + line.rest)
+                    shows: "What you waited for came: \(wait.trigger.words)." + evidence + " " + line.rest,
+                    taskRange: line.taskRange, taskAccess: item.step?.fileAccessCeiling)
                 await Attention.postCausalMoment(moment, prefix: prefix, result: result, baseline: wait.baseline,
                                                  source: source, dataRoot: root).value
             }
@@ -102,12 +102,43 @@ extension NativeCognitionRuntime {
         }
     }
 
+    func offerPursuitReturn(_ decision: MyQueue.PursuitReturn, admission: MomentAdmission) async -> Bool {
+        let store = ExperienceStore.at(dataRoot)
+        let item = admission.moment.item
+        let id = Happening.id(once: decision.once)
+        do {
+            if let existing = try await store.experience(id) {
+                if existing.isOpen, await admits(admission) { open([existing]) }
+                return true
+            }
+            var sources = decision.authority.peers + decision.authority.elevated
+            if let closing = decision.closingSources {
+                sources += closing
+            } else {
+                sources += try await store.deskClosingSources(handle: decision.lane.handle, operation: decision.opID,
+                    since: DeskClock.parseISO(decision.lane.openedAt) ?? decision.occurrence)
+            }
+            guard await admits(admission) else { return true }
+            let key = "queue:" + item.handle
+            let moment = Happening(.moment, subject: key, door: key, who: "self",
+                words: "The last step of your pursuit desk.\(item.alias) ended. desk.\(decision.lane.alias) is \(decision.lane.status.rawValue).",
+                once: decision.once, peers: Array(Set(sources)).sorted(),
+                shows: "Decide whether to continue with a new step (lane_of desk.\(item.alias)), name a wait, finish the pursuit, let it go or tell the user.")
+            await Attention.postCausalMoment(moment, prefix: decision.prefix, result: decision.opID, baseline: nil,
+                                             source: nil, dataRoot: dataRoot).value
+            return try await store.experience(id) != nil
+        } catch {
+            owe("causal", MyQueueReady.owner, "The pursuit's last step could not be checked: " + error.localizedDescription, underlying: error)
+            return false
+        }
+    }
+
     func releaseNewsIntentions(touchedBy line: String, watch: String) async {
         let store = DeskStore(dataRoot: dataRoot)
         let entries: [MyQueue.Entry]
         do {
             entries = MyQueue.entries(try await store.liveState()).filter {
-                if case .news? = MyQueue.when($0) { return $0.step.canRun && !MyQueue.isOver($0, at: now()) }
+                if case .news? = $0.item.nextMove.when { return $0.step.canRun && !MyQueue.isOver($0, at: now()) }
                 return false
             }
         } catch {
@@ -115,7 +146,7 @@ extension NativeCognitionRuntime {
             return
         }
         let words = entries.compactMap { entry -> (id: String, words: String)? in
-            guard case .news(let words)? = MyQueue.when(entry) else { return nil }
+            guard case .news(let words)? = entry.item.nextMove.when else { return nil }
             return (entry.item.handle, words)
         }
         guard !words.isEmpty, let touched = await substrate.newsIntentionsTouched(by: line, among: words) else { return }

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `SystemToastBar.swift` | Phone toast presentation and dismissal |
+// Blueprint: | `SystemToastBar.swift` | Phone toast presentation and dismissal, and the Mac connection chip with its detail popover |
 
 public struct iOSSystemToastBar: View {
     private static let maxVisible = 3
@@ -16,22 +16,22 @@ public struct iOSSystemToastBar: View {
     public var body: some View {
         let visibleToasts = Array(center.queue.suffix(Self.maxVisible))
 
-        GlassEffectContainer(spacing: 8) {
+        GlassEffectContainer(spacing: NativeAgentSpacing.sm) {
             pillStack(visibleToasts)
         }
     }
 
     private func pillStack(_ visibleToasts: [SystemToast]) -> some View {
-        VStack(spacing: 8) {
+        VStack(spacing: NativeAgentSpacing.sm) {
             ForEach(visibleToasts) { toast in
                 iOSSystemToastPill(toast: toast) {
                     center.dismiss(toast.id)
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
+        .padding(.horizontal, NativeAgentSpacing.lg)
+        .padding(.top, NativeAgentSpacing.xs)
         .frame(maxWidth: .infinity, alignment: .center)
         .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: center.queue.map(\.id))
         .allowsHitTesting(!center.queue.isEmpty)
@@ -52,10 +52,11 @@ private struct iOSSystemToastPill: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 12) {
+        HStack(spacing: NativeAgentSpacing.md) {
+            HStack(spacing: NativeAgentSpacing.md) {
                 Image(systemName: icon)
-                    .foregroundStyle(toast.kind == .error ? Color.red : AlivePalette.secondary)
+                    .foregroundStyle(toast.kind == .error || toast.kind == .warn ? AlivePalette.trouble : AlivePalette.secondary)
+                    .accessibilityHidden(true)
                 Text(toast.text)
                     .font(.subheadline)
                     .foregroundStyle(AlivePalette.text)
@@ -65,7 +66,7 @@ private struct iOSSystemToastPill: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("\(toast.kind.rawValue.capitalized): \(toast.text)")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: NativeAgentSpacing.sm)
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
@@ -77,8 +78,8 @@ private struct iOSSystemToastPill: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, NativeAgentSpacing.lg)
+        .padding(.vertical, NativeAgentSpacing.sm)
         .frame(maxWidth: 520)
         .aliveGlass(in: RoundedRectangle(cornerRadius: NativeAgentMobileTheme.Radius.composer, style: .continuous),
                     interactive: true, tint: AlivePalette.room.opacity(0.5))
@@ -110,7 +111,7 @@ struct MacStatusChip: View {
                 } else {
                     Label(AliveConnection.line(connection), systemImage: connection.holds ? "checkmark.icloud" : "icloud.slash")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AlivePalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -133,132 +134,32 @@ private struct MacStatusDetail: View {
     let lastSnapshotReadAt: Date?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Circle().fill(connection.headline.state == .holds ? Color.green
-                              : connection.headline.state == .waiting ? Color.orange : Color.red)
-                    .frame(width: 9, height: 9)
-                    .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+            HStack(spacing: NativeAgentSpacing.sm) {
+                AliveFactDot(state: connection.headline.state, size: 10)
                 Text(AliveConnection.line(connection))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(AlivePalette.text)
             }
             ForEach(connection.facts, id: \.label) { item in
                 AliveConnectionFactLine(label: item.label, fact: item.fact)
             }
             if let lastSeenAt {
                 LabeledContent("Mac last seen") {
-                    Text(lastSeenAt, style: .relative).foregroundStyle(.secondary)
+                    Text(lastSeenAt, style: .relative).foregroundStyle(AlivePalette.secondary)
                 }
                 .font(.footnote)
             }
             if let lastSnapshotReadAt {
                 LabeledContent("Last snapshot read") {
-                    Text(lastSnapshotReadAt, style: .relative).foregroundStyle(.secondary)
+                    Text(lastSnapshotReadAt, style: .relative).foregroundStyle(AlivePalette.secondary)
                 }
                 .font(.footnote)
             }
         }
-        .padding(16)
+        .padding(NativeAgentSpacing.lg)
         .frame(minWidth: 240, maxWidth: 300, alignment: .leading)
+        .foregroundStyle(AlivePalette.text, AlivePalette.secondary, AlivePalette.tertiary)
     }
 
-}
-
-
-struct MacSyncErrorBanner: View {
-    private let sync = iCloudSyncEngine.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dismissedMessage: String?
-    @State private var showsConnection = false
-
-    private var message: String? {
-        MacSyncErrorBannerPresentation.visibleMessage(
-            syncError: sync.syncError,
-            dismissedMessage: dismissedMessage
-        )
-    }
-
-    var body: some View {
-        Group {
-            if let message {
-                let split = MacSyncErrorBannerPresentation.headline(message)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "exclamationmark.icloud")
-                            .foregroundStyle(AlivePalette.secondary)
-                            .accessibilityHidden(true)
-                        Text(split.headline)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(AlivePalette.text)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button {
-                            dismissedMessage = message
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(AlivePalette.secondary)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss sync warning")
-                    }
-                    if let detail = split.detail {
-                        Text(detail)
-                            .font(.footnote)
-                            .foregroundStyle(AlivePalette.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Button { showsConnection = true } label: {
-                        Text("Connection")
-                            .font(.footnote.weight(.semibold))
-                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(14)
-                .aliveGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-                .accessibilityLabel("Sync warning: \(message)")
-                .contentShape(Rectangle())
-                .accessibilityElement(children: .contain)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: sync.syncError)
-        .sheet(isPresented: $showsConnection) {
-            NavigationStack { SettingsViewFull(presentation: .sheet, opensConnection: true) }
-                .macSyncErrorBanner()
-        }
-        .onChange(of: sync.syncError) { _, newValue in
-            if newValue.trimmedNonEmpty == nil {
-                dismissedMessage = nil
-            }
-        }
-    }
-}
-
-enum MacSyncErrorBannerPresentation {
-    static func headline(_ message: String) -> (headline: String, detail: String?) {
-        guard let end = message.range(of: ". ") else { return (message, nil) }
-        let detail = message[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return (String(message[..<end.upperBound]).trimmingCharacters(in: .whitespaces), detail.isEmpty ? nil : detail)
-    }
-
-    static func visibleMessage(syncError: String?, dismissedMessage: String?) -> String? {
-        guard let message = syncError.trimmedNonEmpty, message != dismissedMessage else {
-            return nil
-        }
-        return message
-    }
-}
-
-extension View {
-    func macSyncErrorBanner() -> some View {
-        safeAreaInset(edge: .top, spacing: 0) { MacSyncErrorBanner() }
-    }
 }

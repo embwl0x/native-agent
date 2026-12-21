@@ -6,7 +6,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import os
-// Blueprint: | `LLMCallTelemetry.swift` | One receipt per upstream attempt, with provider usage for spend and run accounting |
+// Blueprint: | `LLMCallTelemetry.swift` | One trace per upstream attempt, with provider usage for spend, run accounting and eligible session receipts |
 
 public final class LLMCallTraceRecorder: Sendable {
     public struct SessionUsageDidChange: NotificationCenter.MainActorMessage {
@@ -31,6 +31,7 @@ public final class LLMCallTraceRecorder: Sendable {
         public init() {}
     }
     enum SpendPart: LLMCallPart { static let unset: Tally<Spend>? = nil }
+    package enum CacheReadPart: LLMCallPart { package static let unset: Tally<Int?>? = nil }
 
     public struct Receipt: Sendable {
         fileprivate var publish: (@Sendable (Error?) async -> Void)?
@@ -43,7 +44,7 @@ public final class LLMCallTraceRecorder: Sendable {
         var cacheScopeFingerprint: String?
         var requestPrefixFingerprint: String?
         public var requestCharacters: Int?
-        public var requestPlan: Data?
+        var recordsSessionUsage = false
         public init() {}
     }
 
@@ -78,10 +79,10 @@ public final class LLMCallTraceRecorder: Sendable {
         fileprivate let model: String
         package let lastRequestInputTokens: Int
         package let requestCharacters: Int?
-        package let requestPlan: Data?
         package let previousTurnInputTokens: Int?
         package let turnInputDeltaTokens: Int?
         package let historyContextWindow: String?
+        package let recordedAtEpochMicros: Int64?
     }
 
     private static func sessionUsagePath(sessionId: String, dataRoot: URL) -> URL {
@@ -313,9 +314,12 @@ public final class LLMCallTraceRecorder: Sendable {
         if let ttftMs { payload["ttftMs"] = .int(Int64(ttftMs)) }
         if accountingOverflow { payload["tokenAccountingOverflow"] = .bool(true) }
         payload["tokenAccounting"] = .string(usageComplete && !accountingOverflow ? "complete" : "unavailable")
-        if let bytes = Self.requestRecorded?.withLock({ $0.requestBytes }) { payload["requestBytes"] = .int(Int64(bytes)) }
-        if let front = Self.requestRecorded?.withLock({ $0.requestFront }) { payload["requestFront"] = .string(front) }
-        let requestCharacters = Self.requestRecorded?.withLock { $0.requestCharacters.map { $0 + replayCharacters } }
+        let request = Self.requestRecorded?.withLock {
+            (bytes: $0.requestBytes, front: $0.requestFront, characters: $0.requestCharacters, recordsSessionUsage: $0.recordsSessionUsage)
+        }
+        if let bytes = request?.bytes { payload["requestBytes"] = .int(Int64(bytes)) }
+        if let front = request?.front { payload["requestFront"] = .string(front) }
+        let requestCharacters = (request?.characters).map { $0 + replayCharacters }
         if let requestCharacters { payload["requestCharacters"] = .int(Int64(requestCharacters)) }
         if let streamKind = LLMMessagesStreamKind.current {
             payload["streamKind"] = .string(streamKind.rawValue)
@@ -356,6 +360,7 @@ public final class LLMCallTraceRecorder: Sendable {
             if let v = usage.outputTokens { payload["outputTokens"] = .int(Int64(v)) }
             if let v = usage.cacheReadInputTokens {
                 payload["cacheReadInputTokens"] = .int(Int64(v))
+                if status == "ok" { call[CacheReadPart.self]?.withLock { $0 = v } }
             }
             if let v = usage.cacheCreationInputTokens {
                 payload["cacheCreationInputTokens"] = .int(Int64(v))
@@ -374,9 +379,8 @@ public final class LLMCallTraceRecorder: Sendable {
         let usageReceipt: SessionUsageReceiptWrite? = {
             guard status == "ok",
                   !call.requestShapeUnmeasured,
-                  let request = Self.requestRecorded?.withLock({ $0 }),
+                  request?.recordsSessionUsage == true,
                   let requestCharacters,
-                  let requestPlan = request.requestPlan,
                   let usage,
                   let logicalInputTokens = usage.logicalInputTokens(),
                   let rawSessionID = call.session,
@@ -395,7 +399,6 @@ public final class LLMCallTraceRecorder: Sendable {
                 "additiveInputCounters": .bool(usage.additiveInputCounters),
                 "lastRequestInputTokens": .int(Int64(logicalInputTokens)),
                 "requestCharacters": .int(Int64(requestCharacters)),
-                "requestPlan": .string(requestPlan.base64EncodedString()),
                 "recordedAt": .string(recordedAtISO),
                 "recordedAtEpochMicros": .int(receiptOrder),
             ]

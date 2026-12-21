@@ -34,7 +34,7 @@ struct ComposerContextReceiptBody: View {
 
     private func summary(_ receipt: ContextReceiptFace) -> some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
-            Text("Last request").font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+            Text("Last request").font(ShellType.caption).foregroundStyle(ShellInk.quiet)
             HStack(alignment: .firstTextBaseline) {
                 if let total = receipt.totalTokens {
                     (Text(exact(total)).font(ShellType.title) + Text(" tokens").font(ShellType.label))
@@ -49,9 +49,9 @@ struct ComposerContextReceiptBody: View {
             }
             if let window = receipt.windowTokens, window > 0 {
                 Text("of \(exact(window)) tokens in the selected model's window")
-                    .font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                    .font(ShellType.caption).foregroundStyle(ShellInk.quiet)
             } else {
-                Text("Window size unknown").font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                Text("Window size unknown").font(ShellType.caption).foregroundStyle(ShellInk.quiet)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -91,11 +91,11 @@ struct ComposerContextReceiptBody: View {
                 Text(complete ? "≈ Part sizes estimated from the opening request; tool-round growth is measured."
                               : "Part token sizes unavailable; the bar shows the provider total.")
                     .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
                     .fixedSize(horizontal: false, vertical: true)
                 if total > window {
                     Text("The marker shows the model window; this request exceeds it.")
-                        .font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                        .font(ShellType.caption).foregroundStyle(ShellInk.quiet)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -111,7 +111,7 @@ struct ComposerContextReceiptBody: View {
                     Text("Share").gridColumnAlignment(.trailing).help("Share of the last request")
                 }
                 .font(ShellType.caption)
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 ForEach(tokenParts(receipt)) { part in
                     GridRow(alignment: .firstTextBaseline) {
                         HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.xs) {
@@ -122,7 +122,7 @@ struct ComposerContextReceiptBody: View {
                         Text(tokenLabel(part))
                             .monospacedDigit().fixedSize()
                         Text(partShare(part, total: receipt.totalTokens))
-                            .monospacedDigit().fixedSize().foregroundStyle(NativeAgentShell.secondary)
+                            .monospacedDigit().fixedSize().foregroundStyle(ShellInk.quiet)
                     }
                     .help(part.detail ?? part.name)
                     .accessibilityElement(children: .ignore)
@@ -137,7 +137,7 @@ struct ComposerContextReceiptBody: View {
                     if let count = part.count {
                         Text(count == 1 ? "1 memory" : "\(exact(count)) memories").monospacedDigit()
                     } else {
-                        Text(part.detail ?? "Count unknown").foregroundStyle(NativeAgentShell.secondary)
+                        Text(part.detail ?? "Count unknown").foregroundStyle(ShellInk.quiet)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -153,7 +153,7 @@ struct ComposerContextReceiptBody: View {
             if let ranAt = receipt.ranAt { Text(ranAt, format: .relative(presentation: .named)) }
         }
         .font(ShellType.caption)
-        .foregroundStyle(NativeAgentShell.secondary)
+        .foregroundStyle(ShellInk.quiet)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -182,17 +182,17 @@ struct ComposerContextReceiptBody: View {
     }
 
     private func color(_ id: ContextReceiptFace.Part.ID) -> Color {
-        let color: Color = switch id {
-        case .system: .indigo
-        case .fed: .purple
-        case .memory: .green
-        case .tools: .brown
-        case .history: .blue
-        case .message: .orange
-        case .images: .pink
-        case .toolRounds: .gray
+        let series = switch id {
+        case .system: 0
+        case .fed: 1
+        case .memory: 2
+        case .tools: 3
+        case .history: 4
+        case .message: 5
+        case .images: 6
+        case .toolRounds: 7
         }
-        return color.opacity(0.75)
+        return FaceStyle.Inks.palette[series]
     }
 }
 

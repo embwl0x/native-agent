@@ -222,7 +222,8 @@ extension SystemMacAXElementSource {
 
     @concurrent package static func prepareRenderer(pid: Int32, context: MacOperationContext) async throws {
         guard context.observationMode != .passive else { return }
-        try await context.holding(\.readDeadline, context.readDeadline ?? Date().addingTimeInterval(MacAXLimits.readSeconds)) { context in
+        try await context.holding(\.readDeadline, min(context.readDeadline ?? Date().addingTimeInterval(MacAXLimits.readSeconds),
+            context.wallDate ?? .distantFuture)) { context in
             var events: MacRendererEvents?
             defer { events?.stop() }
             let waiting = try rendererPreparation(pid: pid, refresh: true, context: context) {

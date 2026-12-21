@@ -119,13 +119,16 @@ extension AnthropicTransport {
         guard event == "message_stop" else { return false }
         let boundary = LLMToolBoundaryReason(stopReason: stopReason)
         let silentCompletion = call.allowsSilentCompletion && stopReason == "end_turn"
-        let emptyError = boundary != .outputLimit && !semanticOutput && !silentCompletion
+        let mismatch: (any Error)? = stopReason == "schema_enforcement_failed"
+            ? ProviderFailure.Diagnostic(cause: .malformedResponse,
+                detail: "\(provider): a tool call did not match its schema (stop_reason=schema_enforcement_failed)") : nil
+        let terminalError = mismatch ?? (boundary != .outputLimit && !semanticOutput && !silentCompletion
             ? FirstPartyExecutionControls.anthropicEmptyStreamError(
-                providerID: provider, stopReason: stopReason, boundary: boundary, expectedOutput: "answer text or tool call") : nil
+                providerID: provider, stopReason: stopReason, boundary: boundary, expectedOutput: "answer text or tool call") : nil)
         let status = switch boundary {
         case .outputLimit: "incomplete"
         case .refusal: "failed"
-        default: emptyError == nil ? "ok" : "failed"
+        default: terminalError == nil ? "ok" : "failed"
         }
         await telemetry.record(call: call, requestBody: requestBody, provider: provider, model: model,
             streaming: true, usage: usage.isEmpty ? nil : usage, ttftMs: ttftMs,
@@ -133,7 +136,7 @@ extension AnthropicTransport {
             status: status,
             substitutedFrom: substitutedFrom, cacheMarkers: cacheMarkers,
             stopReason: stopReason)
-        if let emptyError { throw emptyError }
+        if let terminalError { throw terminalError }
         if let boundary {
             continuation.yield(.toolBoundary(boundary))
         }

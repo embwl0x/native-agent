@@ -147,7 +147,8 @@ public final class ProviderLLMClient: LLMClient {
         let modelName: String?
         if FirstPartyModelDiscovery.isLiveRoute(activeProvider) {
             let list = FirstPartyModelDiscovery.currentList(route: activeProvider, dataRoot: moonshotCatalogDataRoot)
-            model = list.isLive ? (list.row(for: admission.modelId)?.id ?? admission.modelId) : admission.modelId
+            let requested = activeProvider == "deepseek" ? FirstPartyModelCatalog.deepSeekModelID(admission.modelId) : admission.modelId
+            model = list.isLive ? (list.row(for: requested)?.id ?? requested) : requested
             let row = list.models.first { $0.id.caseInsensitiveCompare(model) == .orderedSame }
             listedModel = row != nil
             modelName = row?.name
@@ -311,7 +312,7 @@ public final class ProviderLLMClient: LLMClient {
                 let prefixFingerprint = [front.prefix(2_000), front.prefix(8_000)]
                     .map(LLMCallTraceRecorder.fingerprint).joined(separator: ":")
                 recorded.withLock {
-                    $0.cacheScopeFingerprint = LLMCallTraceRecorder.fingerprint(Data((call.session ?? "").utf8))
+                    $0.cacheScopeFingerprint = LLMCallTraceRecorder.fingerprint(Data((call.cacheScope ?? call.session ?? "").utf8))
                     $0.requestPrefixFingerprint = prefixFingerprint
                 }
                 do {
@@ -319,7 +320,7 @@ public final class ProviderLLMClient: LLMClient {
                         recorded.withLock {
                             $0.requestCharacters = LLMMessage.inputCharacters(messages, system: system, tools: tools ?? [],
                                 toolResultContent: providerToolResultContent)
-                            $0.requestPlan = call.requestPlan
+                            $0.recordsSessionUsage = call.recordsSessionUsage
                         }
                     }
                     let admission = try await self.routeAdmission(model: model, call: call)

@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `AgentScreen+TextRooms.swift` | Render generic room text and bind stable named actions |
+// Blueprint: | `AgentScreen+TextRooms.swift` | Render generic room text and bind stable action names for the visible page |
 
 extension AgentScreen {
     static func textRoomName(_ location: AgentWorkspaceLocation) -> String? {
@@ -86,17 +86,18 @@ extension AgentScreen {
             let fine = reply.hasReadEvidence()
             let content = JSONValue.objectOrEmpty(projection.content)
 
-            var items: [(item: AgentWorkspaceItem, times: Int)] = []
+            var items: [(item: AgentWorkspaceItem, times: Int, key: String?)] = []
             for item in projection.items.dropFirst(projection.page * 8).prefix(8) {
                 let row = JSONValue.objectOrEmpty(item.content)
                 let showCompletedReminder = room == "reminders" && (content["includeCompleted"] == .bool(true) || content["reminder"] != nil)
                 if row["completed"] == .bool(true) && !showCompletedReminder { continue }
+                let key = item.actions.first.map { identity($0.action, label: $0.label) }
                 if let last = items.last, let first = item.actions.first, let prior = last.item.actions.first,
                    case .open(.record) = first.action, case .open(.record) = prior.action,
-                   identity(first.action, label: first.label) == identity(prior.action, label: prior.label) {
+                   key == last.key {
                     items[items.count - 1].times += 1
                 }
-                else { items.append((item, 1)) }
+                else { items.append((item, 1, key)) }
             }
             let roomVerbs = projection.actions.map(\.label)
             var names: [String: AgentWorkspaceAction] = [:], pages: [String: String] = [:]
@@ -107,13 +108,14 @@ extension AgentScreen {
                 return agent
             }, dataRoot: dataRoot, now: now)
             let lines: [(String, String)] = try withNames(workspace: workspace, dataRoot) { book in
-                let present = Set(items.compactMap { $0.item.actions.first.map { identity($0.action, label: $0.label) } })
+                var numbers = try book.itemNumbers(items.compactMap { entry in
+                    entry.key.map { ("item." + room, $0, entry.item.title) }
+                }).makeIterator()
                 return try items.map { entry in
                     let item = entry.item
                     var name = "·"
                     let opens = item.actions.first.map { opening($0.action) } ?? true
-                    if let first = item.actions.first {
-                        let number = try book.number("item." + room, id: identity(first.action, label: first.label), title: item.title) { present }
+                    if let first = item.actions.first, let number = numbers.next() {
                         name = room + ".\(number)"
                         if opens { names[name] = first.action }
                     }

@@ -71,22 +71,39 @@ final class PointerAsk {
 
     func ask() {
         guard let appModel, !asking else { return }
+        let engine = appModel.engine
+        let session = engine.selectedConversationID
+        let unsentTitle = "What is this? was not sent"
+        guard !session.isEmpty else {
+            notice(appModel, title: unsentTitle, "Choose a conversation before asking.")
+            return
+        }
         asking = true
         Task { @MainActor in
             defer { self.asking = false }
-            switch await MacPointerSight.read(dataRoot: appModel.engine.dataRoot) {
+            switch await MacPointerSight.read(dataRoot: engine.dataRoot) {
             case .failure(let refusal):
-                self.notice(appModel, title: "What is this? didn't look", refusal.notice)
+                self.notice(appModel, title: unsentTitle, refusal.notice)
             case .success(let sight):
                 let attachments = sight.crop.map { crop in
-                    [MultimodalAttachment(type: "image", base64: crop.data.base64EncodedString(), mime: crop.mime,
-                                          name: crop.name, byteSize: crop.data.count)]
+                    [FaceAttachment(id: UUID().uuidString, name: crop.name, mimeType: crop.mime,
+                                    byteCount: crop.data.count, resource: nil, bytes: crop.data)]
                 } ?? []
-                switch await appModel.startActiveChatTurn(Self.words(sight), attachments: attachments) {
-                case .accepted:
-                    if let gap = sight.cropGap { self.notice(appModel, title: "Asked without a picture", gap) }
-                case .rejected(let message):
-                    self.notice(appModel, title: "What is this? was not sent", message)
+                do {
+                    let reply = try await engine.faceActs.handle(.send(.init(session: session, text: Self.words(sight),
+                        attachments: attachments, expectedSelection: session, options: .init(hideUserBubble: false))))
+                    switch reply {
+                    case .accepted, .committed:
+                        if let gap = sight.cropGap { self.notice(appModel, title: "Asked without a picture", gap) }
+                        if case .committed(let result) = reply, let failure = result.publicationFailure {
+                            self.notice(appModel, title: "What is this? was sent", failure.message)
+                        }
+                    case .refused(let failure), .failed(let failure): throw failure
+                    default:
+                        self.notice(appModel, title: unsentTitle, "The question was not accepted.")
+                    }
+                } catch {
+                    self.notice(appModel, title: unsentTitle, error.localizedDescription)
                 }
             }
         }

@@ -33,7 +33,7 @@ public struct Parts: Sendable {
         return try rows.map { try JSONRow($0).fields }
     }
 
-    private static func readRow(_ value: JSONValue) throws -> [String: JSONValue] {
+    static func readRow(_ value: JSONValue) throws -> [String: JSONValue] {
         let checked = try JSONRow(value)
         let id = try checked.string("id")
         var row = checked.fields

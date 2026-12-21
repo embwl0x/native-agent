@@ -150,7 +150,7 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
             sessionId: sessionId,
             contentRect: initialFrame
         )
-        let view = DetachedChatPanelView(sessionId: sessionId).environment(appModel).macFaceStyle()
+        let view = DetachedChatPanelView(sessionId: sessionId, transcriptHandle: .init()).environment(appModel).macFaceStyle()
         if let title { panel.title = title }
         panel.appearance = AppearanceController.shared.appearance
         panel.contentViewController = NSHostingController(rootView: AnyView(view))

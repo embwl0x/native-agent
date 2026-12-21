@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import Observation
 import NativeAgentShared
-// Blueprint: | `ManagedEmbeddingProvider.swift` | Serving backend selection, model attachment and embedding observation |
+// Blueprint: | `ManagedEmbeddingProvider.swift` | Serving backend selection, model attachment announced to derived readers once resident, and embedding observation |
 
 @Observable
 public final class ManagedEmbeddingProvider: EmbeddingProvider {
@@ -94,6 +94,23 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
         guard config != Self.mockBackend, !texts.isEmpty else { return nil }
         guard let provider = state.withLock({ $0.coreMLProvider }) else { return nil }
         return try await provider.embedWithEpoch(texts)
+    }
+
+    @concurrent public func embedItemsIfResidentWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch? {
+        let config = try Self.readBackendChecked(dataRoot: dataRoot)
+        guard config != Self.mockBackend, !texts.isEmpty else { return nil }
+        guard let provider = state.withLock({ $0.coreMLProvider }) else { return nil }
+        let sliceSize = 8
+        var items: [MemoryEmbeddingItem] = []
+        items.reserveCapacity(texts.count)
+        try Task.checkCancellation()
+        for start in stride(from: 0, to: texts.count, by: sliceSize) {
+            let slice = Array(texts[start...].prefix(sliceSize))
+            let batch = try await provider.embedItemsWithEpoch(slice)
+            try Task.checkCancellation()
+            items.append(contentsOf: batch.items)
+        }
+        return MemoryEmbeddingItemBatch(epoch: provider.embeddingEpoch, items: items)
     }
 
     public func embedWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch {
@@ -263,6 +280,11 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
                 }
             }
             guard try installed.get() else { throw CancellationError() }
+            let root = dataRoot.standardizedFileURL.path
+            Task {
+                await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
+                    namespace: "embedder", stableID: "resident", operation: .changed, canonicalLocator: root, reason: "embedder_warmed"))
+            }
             return provider
         }
     }

@@ -134,7 +134,7 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
         do {
             let ids = atoms.compactMap(\.1)
             let byID = try await memory.uniqueContextRecords(ids: ids)
-            let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, atoms.compactMap { $0.1.flatMap { byID[$0] }?.extras })
+            let trust = PeerDataTaint.readTrust(dataRoot, ids.flatMap { byID[$0]?.principals ?? [] })
             let staleProvenance = atoms.filter { atom, id in
                 guard let id, let record = byID[id] else { return false }
                 return !Self.provenanceMatches(record, atom: atom, trust: trust)
@@ -148,13 +148,14 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
             let staleIDs = Set(staleProvenance.map(\.0.draft.id))
             let dropped = atoms.filter { atom, recordID in
                 staleIDs.contains(atom.draft.id)
-                    || !Self.speakable(recordID.flatMap { byID[$0] }, compiledAt: atom.draft.freshness.updatedAt, on: surface)
+                    || Self.admittedDisclosure(recordID.flatMap { byID[$0]?.record },
+                                               compiledAt: atom.draft.freshness.updatedAt, on: surface) == nil
             }
             let invalidDates = dropped.filter { _, id in
-                guard let id, let record = byID[id] else { return false }
+                guard let id, let record = byID[id]?.record else { return false }
                 return NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(record.updatedAt) == nil || NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(record.createdAt) == nil
             }
-            let pending = dropped.filter { $0.1.flatMap { byID[$0] }.map(Self.pendingAdmission) == true }
+            let pending = dropped.filter { $0.1.flatMap { byID[$0]?.record }.map(Self.pendingAdmission) == true }
             return ContextTurnExclusion(atomIDs: Set(dropped.map(\.0.draft.id)), unverified: pending.map {
                 ContextDegradedSourceNotice(sourceID: $0.0.draft.sourceID, reason: "just saved; its check is still pending")
             } + invalidDates.map {
@@ -169,24 +170,25 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
         }
     }
 
-    static func provenanceMatches(_ record: MindCore.MemoryRecord, atom: ContextStoredAtom,
-                                          trust: MemoryDataProvenance.TrustRead) -> Bool {
-        guard case .held(let roots) = MemoryRoot.reading(record.extras) else { return false }
-        let presented = MemoryRoot.ordered(roots.map { MemoryDataProvenance.presented($0, trust: trust) })
-        let sources = Set(MemoryDataProvenance.sources(in: record.extras, trust: trust))
+    static func provenanceMatches(_ row: MemoryStore.ContextRecord, atom: ContextStoredAtom,
+                                  trust: MemoryDataProvenance.TrustRead) -> Bool {
+        let presented = MemoryRoot.ordered(row.roots.map { MemoryDataProvenance.presented($0, trust: trust) })
+        let sources = Set(MemoryDataProvenance.steering(row.principals, trust: trust))
         return atom.draft.memoryRoots == presented
             && Set(atom.draft.entities.filter { $0.kind == "untrusted_source" }.map(\.label)) == sources
     }
 
-    static func speakable(_ record: MindCore.MemoryRecord?, compiledAt: Date, on surface: ContextSurface) -> Bool {
+    static func admittedDisclosure(_ record: MindCore.MemoryRecord?, compiledAt: Date,
+                                   on surface: ContextSurface) -> MemoryDisclosureClassification? {
         let now = Date()
         guard let record, MemoryRecallScoring.hasStarted(validFrom: record.validFrom, at: now),
               NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(record.createdAt) != nil, isActive(record), !pendingAdmission(record), MemoryLifecycle.isRecallEligible(record.lifecycle),
               let version = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(record.updatedAt),
               version.timeIntervalSince(compiledAt) <= 0.001,
-              MemoryRecordDisclosurePolicy.classify(record, at: now)?.permits(surface: surface.rawValue, personaID: nil) == true
-        else { return false }
-        return true
+              let disclosure = MemoryRecordDisclosurePolicy.classify(record, at: now),
+              disclosure.permits(surface: surface.rawValue, personaID: nil)
+        else { return nil }
+        return disclosure
     }
 
     static func pendingAdmission(_ record: MindCore.MemoryRecord) -> Bool {

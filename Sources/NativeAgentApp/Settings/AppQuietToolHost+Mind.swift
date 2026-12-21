@@ -17,10 +17,11 @@ extension AppQuietToolHost {
         }
         if verb == "misses" { return await AppToolExecutor.quietMindMisses(dataRoot: appModel.engine.dataRoot, turn: turn) }
         if verb == "sleep" {
-            switch await NativeAgentEngine.sleep(dataRoot: appModel.engine.dataRoot, parent: turn) {
+            switch await NativeAgentEngine.sleep(dataRoot: appModel.engine.dataRoot) {
             case .started(let began):
                 return (true, "The night started. It runs the available dream and REM work, then reads your parts; "
-                    + "a thought follows if that reading asks for one. mind.night shows the reading once it settles.",
+                    + "a thought follows if that reading or a dream asks for one. It is your own night, whoever asked for it. "
+                    + "mind.night shows the reading once it settles.",
                     ["admission": .string("started"), "beganAt": .double(began.timeIntervalSince1970)])
             case .stopped(let began):
                 return (false, "The night was admitted and stopped before its dream and part reading ran.",
@@ -59,7 +60,7 @@ extension AppQuietToolHost {
             dataRoot: appModel.engine.dataRoot, remPolicy: trustPolicy, turn: turn,
             dreamEnabled: { try await dreamEnabled() },
             runDream: {
-                let run = await appModel.runDreamPassForDreams(parent: turn)
+                let run = await appModel.runDreamPassForDreams()
                 return (run.ok, appModel.statusForAgent, appModel.dreamError, run.busy, run.stopped)
             }, previewDream: {
                 do {

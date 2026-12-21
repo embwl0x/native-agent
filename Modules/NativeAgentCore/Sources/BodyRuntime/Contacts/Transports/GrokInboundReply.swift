@@ -247,6 +247,10 @@ public struct GrokInboundReply: Sendable {
                 \(asker) what is worth telling, or end the turn without words if nothing is. Anything for \(answerer) goes in a message to \(answerer).]\n
                 """ + text
         return TurnRequest(message: message, sessionID: pending.conversationID, surface: peer.surface, envelope: envelope,
-                           replyRoute: route.chatToolReplyRoute, origin: origin, pinnedRunID: runID, codexCompletion: binding)
+                           replyRoute: route.chatToolReplyRoute, origin: origin,
+                           attribution: .contact(credential: peer.id, via: contact.transport.rawValue,
+                               conversationID: GrokBotRoute.conversation(peer: peer.id), replyTo: pending.messageID,
+                               identity: AgentContactIdentity(contacts: contacts)),
+                           pinnedRunID: runID, codexCompletion: binding)
     }
 }

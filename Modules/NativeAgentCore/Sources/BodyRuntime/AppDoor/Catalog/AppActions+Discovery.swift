@@ -65,8 +65,9 @@ extension AppActions {
 
     public static func about(_ action: AppAction) throws -> String {
         let warn = action.warn.isEmpty ? "" : "\nBefore running: " + action.warn
+        let answers = action.answers.map { "\nAnswers: " + $0 } ?? ""
         let declared = action.args.isEmpty ? "" : "\nArgs: " + action.args.joined(separator: ", ")
-        guard let schema = schema(action) else { return action.label + declared + warn }
+        guard let schema = schema(action) else { return action.label + declared + warn + answers }
         guard action.isFold, action.input.isEmpty || action.args.isEmpty else {
             let doorNames = Set(action.args.flatMap { arg in
                 String(arg.prefix { $0 != ":" && $0 != "?" }).split(separator: "|").map(String.init)
@@ -79,11 +80,11 @@ extension AppActions {
                 return name + line.dropFirst(host.count)
             }
             let args = lines.isEmpty ? declared : "\nArgs:\n" + lines.joined(separator: "\n")
-            return ToolNameAliases.foldedProse(argumentProse(action.label + args, tool: action.tool)) + warn
+            return ToolNameAliases.foldedProse(argumentProse(action.label + args, tool: action.tool)) + warn + answers
         }
         let lines = try argumentGuide(action, schema: schema)
         let args = lines.isEmpty ? "" : "\nArgs:\n" + lines.joined(separator: "\n")
-        return ToolNameAliases.foldedProse(argumentProse(schema.description + args, tool: action.tool))
+        return ToolNameAliases.foldedProse(argumentProse(schema.description + args, tool: action.tool)) + answers
     }
 
     static func schema(_ action: AppAction) -> LLMToolSchema? {
@@ -445,7 +446,7 @@ extension AppActions {
             return callAdvice(action, input: input, discovery: try discovery(action).objectValue ?? [:])
         }
         let intent = words(id).joined(separator: " ")
-        let ranking = try await ranked(intent, pages: pages, dataRoot: dataRoot, memory: memory, intentOnly: true, turn: turn)
+        let ranking = try await ranked(intent, pages: pages, dataRoot: dataRoot, memory: memory, purpose: .advice, turn: turn)
         let close = Array(matchedActions(ranking.actions).prefix(6))
         let nearest = close.filter(\.read) + close.filter { !$0.read }
         var suggestions: [JSONValue] = [], gaps: [JSONValue] = []

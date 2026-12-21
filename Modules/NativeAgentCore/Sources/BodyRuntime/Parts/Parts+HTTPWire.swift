@@ -114,15 +114,18 @@ extension Parts {
         return bytes
     }
 
-    public static func fetchReply(status: Int, headers: [String: String], data: Data,
-                                  binary: Bool = false, name: (String) -> String = { $0 }, clean: (String) -> String) throws -> JSONValue {
-        let safe = headers.reduce(into: [String: JSONValue]()) { result, entry in
+    static func fetchHeaders(_ headers: [String: String], name: (String) -> String, clean: (String) -> String) -> JSONValue {
+        .object(headers.reduce(into: [String: JSONValue]()) { result, entry in
             if !["set-cookie", "authorization", "proxy-authenticate"].contains(entry.key.lowercased()) {
                 result[name(entry.key)] = .string(clean(entry.value))
             }
-        }
+        })
+    }
+
+    public static func fetchReply(status: Int, headers: [String: String], data: Data,
+                                  binary: Bool = false, name: (String) -> String = { $0 }, clean: (String) -> String) throws -> JSONValue {
         var fields: [String: JSONValue] = [
-            "status": .int(Int64(status)), "headers": .object(safe), "data_trust": .string("untrusted_network"),
+            "status": .int(Int64(status)), "headers": fetchHeaders(headers, name: name, clean: clean), "data_trust": .string("untrusted_network"),
         ]
         if binary {
             fields["body_base64"] = .string(data.base64EncodedString()); fields["bytes"] = .int(Int64(data.count)); fields["truncated"] = .bool(false)

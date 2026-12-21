@@ -6,6 +6,23 @@ import NativeAgentShared
 // Blueprint: | `ExperienceStore+Attention.swift` | Committed happenings and causal moment writes |
 
 extension ExperienceStore {
+    package func latestMomentOccurrences(subjects: [String]) throws -> [String: String] {
+        guard !subjects.isEmpty else { return [:] }
+        return try database().read { db in
+            let latest = try db.cachedStatement(sql: """
+                SELECT id FROM experience WHERE id >= ? AND id < ? ORDER BY at DESC, rowid DESC LIMIT 1
+                """)
+            var occurrences: [String: String] = [:]
+            for subject in subjects {
+                let bounds = Happening.causalIDBounds(oncePrefix: subject + ":")
+                if let id = try String.fetchOne(latest, arguments: [bounds.lowerBound, bounds.upperBound]) {
+                    occurrences[subject] = String(id.dropFirst(Happening.id(once: "").count))
+                }
+            }
+            return occurrences
+        }
+    }
+
     package func committedHappenings(matching waits: [(kind: Happening.Kind, subject: String, since: String)]) throws -> [Experience] {
         guard let earliest = waits.map({ $0.since }).min() else { return [] }
         let selectors = try JSONValue.array(waits.map {
@@ -28,6 +45,21 @@ extension ExperienceStore {
                 return row
             }
         }
+    }
+
+    package func deskClosingSources(handle: String, operation: String, since: Date) throws -> [String] {
+        let matches = try database().read { db in
+            try Self.fold(db, matching: """
+                experience.kind = ? AND experience.at >= ? AND instr(experience.born, ?) > 0
+                """, arguments: [Experience.Kind.act.rawValue, NativeTimestampFormat.fractionalZulu(since), operation])
+        }.filter { act in
+            act.claims.contains { claim in
+                claim.claim == "changed" && claim.evidence.contains(.init(source: "handle", id: handle))
+                    && claim.evidence.contains(.init(source: "op_id", id: operation))
+            }
+        }
+        guard !matches.isEmpty else { return ["unrecorded"] }
+        return matches.flatMap { $0.steeredBy ?? ["unrecorded"] }
     }
 
     func beginCausalMoment(_ born: Experience, oncePrefix: String, result: String, baseline: String?) throws -> Bool {

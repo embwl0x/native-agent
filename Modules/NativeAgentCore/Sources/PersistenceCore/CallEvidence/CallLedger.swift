@@ -8,8 +8,14 @@ public enum CallLedger {
         "status", "reason", "detail", "expected", "execution", "effects", "changed", "side_effects",
         "try_instead", "remedy", "argument_path", "argument_form", "understood", "next_call",
         "read_only", "irreversible", "effect", "captured", "would_card", "approver", "would_hand_back",
-        "result_bytes", "result_digest", "artifacts",
+        "result_bytes", "result_digest", "artifacts", "exact_read",
     ]
+
+    public static func replayed(_ row: JSONValue) -> JSONValue {
+        guard case .object(var fields) = row else { return row }
+        fields["exact_read"] = nil
+        return .object(fields)
+    }
 
     public static func published(_ row: JSONValue) -> JSONValue {
         guard case .object(let fields) = row else { return .null }
@@ -40,7 +46,7 @@ public enum CallLedger {
         return ["result_bytes": .int(Int64(bytes.count)), "result_digest": .string(digest)]
     }
 
-    public static func shape(_ value: JSONValue) -> JSONValue {
+    public static func shape(_ value: JSONValue, compact: Bool = false) -> JSONValue {
         func named(_ key: String) -> Bool {
             (1...32).contains(key.utf8.count) && key.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 }
         }
@@ -56,6 +62,7 @@ public enum CallLedger {
                     ? ": " + fields.keys.filter(named).sorted().prefix(8).joined(separator: ", ") : "")
             }
         }
+        if compact { return .string(summary(value)) }
         let shape: JSONValue
         switch value {
         case .array(let items):

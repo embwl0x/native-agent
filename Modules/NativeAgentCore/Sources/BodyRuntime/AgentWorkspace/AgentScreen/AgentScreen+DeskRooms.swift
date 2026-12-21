@@ -4,18 +4,12 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `AgentScreen+DeskRooms.swift` | Render Desk items and notes and bind their actions |
+// Blueprint: | `AgentScreen+DeskRooms.swift` | Render Desk items and continue scoped work sections by their remaining owner identities |
 
 extension AgentScreen {
-    private static func deskRow(_ item: DeskItem, now: Date) -> String {
-        pad("desk." + item.alias, 11) + clip(item.plainTitle, 50) + " · " + deskState(item)
-            + (NativeTimestampFormat.parseISO8601FractionalFirst(item.updatedAt).map { " " + age(now.timeIntervalSince($0)) } ?? "")
-    }
-
     package static func deskState(_ item: DeskItem) -> String {
-        let missingStep = item.project == MyQueue.project && item.step == nil ? " · its step is missing; finish or cancel it" : ""
-        if !item.status.isTerminal, item.waitingOn?.isEmpty == false { return item.statusDescription + missingStep }
-        return item.spokenStatus + missingStep
+        let missingStep = !item.status.isTerminal && item.project == MyQueue.project && item.step == nil
+        return item.stateWords + (missingStep ? " · its step is missing; finish or cancel it" : "")
     }
 
     static func deskItemRoom(workspace: WorkspaceOperation, _ value: JSONValue, projection: WorkspacePage, dataRoot: URL, scope: String,
@@ -23,7 +17,7 @@ extension AgentScreen {
         guard case .object(let owner) = value, case .object(let item)? = owner["record"], let alias = item["alias"]?.stringValue,
               let handle = item["handle"]?.stringValue, case .bool(let isOpen)? = item["is_open"],
               case .array(let replies)? = item["reply_deliveries"] else { return nil }
-        let name = "desk." + alias, children = JSONValue.objectArray(owner["items"])
+        let name = "desk." + alias, children = JSONValue.objectArray(owner["children"])
         var header = [name] + (item["display_status"]?.stringValue ?? "").components(separatedBy: " · "), gaps: [String] = []
         if !isOpen {
             do {
@@ -63,41 +57,105 @@ extension AgentScreen {
         }
         if !workspace.previewing { AgentNamed.shared.keep(dataRoot, names, room: name, scope: scope) }
         return screen(header,
-            [section("ITEM", [item["title"], item["summary"], item["blocked_reason"]].compactMap { $0?.stringValue }.map { clip($0, 160) }),
+            [section("ITEM", [item["title"], item["summary"], item["blocked_reason"], item["comes_back"]].compactMap { $0?.stringValue }.map { clip($0, 160) }),
              section("INTENTION", intentionLines(item["intention"])), section("NOTES",
                 notes), section("PARTS", parts), section("GAPS", gaps)],
             verbs: [(name + ".note", "add a note (text)"), (name + ".done", "mark it done"), (name + ".status", "set its status (text)")] + verbs,
                 back: "Back: home · desk.")
     }
 
-    static func deskRoom(workspace: WorkspaceOperation, dataRoot: URL, person: String, now: Date) async -> String? {
-        let world = await readWorld(workspace: workspace, dataRoot, now: now)
-        guard let state = world.desk else {
-            return freshness(world) + "\n" + screen(["DESK", "unavailable"], [[world.deskFailure ?? failureFace(.object([
-                "status": .string("pending"), "reason": .string("desk_read_pending"),
-                "detail": .string("The retained Desk read is not available yet; counts are unknown."),
-                "remedy": Repair.terminal(instruction: "Wait for the owner read to complete; no repair cause has been observed.")]))]], verbs: [])
+    struct WorkPage: Sendable {
+        let audience: String
+        let priority: WorkMatter.Priority
+        let keys: [String]
+        let limit: Int
+
+        var window: ArraySlice<String> { keys.prefix(limit) }
+        func ids(_ source: String) -> [String] {
+            let prefix = audience + source + ":"
+            return window.compactMap { $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil }
         }
-        let split = world.split
-        func rows(_ items: [DeskItem], _ cap: Int) -> [String] {
-            items.prefix(cap).map { deskRow($0, now: now) }
-                + (items.count > cap ? ["+\(items.count - cap) more · app {page:\"home\", find:\"<words>\"} finds one"] : [])
+        var catalogs: Bool { !ids("session").isEmpty || !ids("log").isEmpty }
+    }
+
+    static func ongoing(workspace: WorkspaceOperation, dataRoot: URL, scope: String, page: WorkPage? = nil) async -> String {
+        let audience = WorkAudience(workspace, scope: scope, root: dataRoot)
+        if let page, page.audience != audience.prefix { return "Work scope changed. Open desk again for the current view." }
+        let now = Date()
+        let world = await AgentWorld.checkedWork(workspace: workspace, root: dataRoot, audience: audience, now: now, page: page)
+        let seen = await lastSeen(dataRoot)
+        let reading = WorkReading(world: world, audience: audience, now: now, root: dataRoot, seen: seen)
+        var gaps = reading.gaps
+        if page?.catalogs != false {
+            for source in ["codex.sessions", "claude.sessions", "claude.worklog"] where world.catalogs[source] == nil {
+                gaps.append(source + (world.failures[source] == nil ? " outside this look" : " unavailable"))
+            }
         }
-        let parked = split.parked.isEmpty ? []
-            : ["\(split.parked.count) · untouched \(split.quietDays ?? DeskParking.quietDays)d+ · app {page:\"home\", find:\"<words>\"} finds one"]
-        let owed = await owedRows(dataRoot, person: person, now: now)
-        let plan = DeskSequencing.compute(state, now: now)
-        let intentions = MyQueue.entries(state).filter { $0.item.project == MyQueue.project }.flatMap {
-            intentionLines(MyQueue.readout($0, in: state, plan: plan.byHandle[$0.item.handle]))
+        if world.failures["deliveries"] != nil { gaps.append("delivery receipts unavailable") }
+        if world.failures["repairs"] != nil { gaps.append("repairs unavailable") }
+        let canOffer = !workspace.previewing && workspace.turn?.doorPreview == nil
+        let owed = page == nil ? owedRows(world.repairs, person: names(dataRoot).person, now: now) : nil
+        var sections: [[String]] = []
+        var offered: [WorkRow] = []
+        var peerSources = Set<String>()
+        let groups: [(String, WorkMatter.Priority, Int)] = [
+            ("RETURNS", .returned, 5), ("DECIDE", .decision, 3), ("AT RISK", .slipping, 3),
+            ("MINE", .mine, 4), ("USER", .person, 4),
+            ("OTHERS", .other, 4), ("BUSY", .busy, 4), ("EVIDENCE", .observed, 12)
+        ]
+        for (label, priority, limit) in groups where page == nil || page?.priority == priority {
+            var group = reading.rows.filter { $0.priority == priority }
+            if let page {
+                let current = Dictionary(group.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+                group = page.window.compactMap { current[$0] }
+                if group.count < page.window.count { gaps.append("Some entries moved or are unavailable. Open desk for the latest view.") }
+            }
+            let selected = group.prefix(limit)
+            peerSources.formUnion(selected.compactMap(\.peerSource))
+            let shown = selected.map { row in
+                WorkRow(key: row.key, mark: row.mark, text: row.line(now, short: false))
+            }
+            offered += shown
+            var lines = shown.map(\.text)
+            if let owed, priority == .mine { lines += owed.agent }
+            if let owed, priority == .person { lines += owed.person }
+            let room = "more-" + label.lowercased().replacingOccurrences(of: " ", with: "-")
+            var bindings: [String: AgentWorkspaceAction] = [:]
+            let keys = page.map { Array($0.keys.dropFirst(limit)) } ?? group.dropFirst(limit).map(\.key)
+            if !keys.isEmpty {
+                let next = WorkPage(audience: audience.prefix, priority: priority, keys: keys, limit: limit)
+                let name = "desk." + room + "-" + String(SHA256Hex.of(utf8: keys.joined(separator: "\u{0}")).prefix(12))
+                bindings[name] = .moreWork(next)
+                lines.append("+\(keys.count) more" + (canOffer ? " · app {page:\"home\", item:\"\(name)\"}" : ""))
+            }
+            if canOffer && (!bindings.isEmpty || page != nil) { AgentNamed.shared.keep(dataRoot, bindings, room: room, scope: scope) }
+            if !lines.isEmpty { sections.append(section(label, lines)) }
         }
-        return freshness(world) + "\n" + screen(["DESK", "\(split.active.count) active", "\(split.parked.count) parked"] + state.boardCountSummary.components(
-            separatedBy: "; ")
-                + (split.waiting.isEmpty ? [] : ["\(split.waiting.count) wait on \(person)"]),
-            [section("OWED", owed.agent), section("WAITING", owed.person + rows(split.waiting, 5)), section("ACTIVE", rows(split.active, 10)), section("PARKED",
-                parked),
-             section("MY QUEUE", intentions),
-             section("ACTIONS", ["desk.wait {handle, on:\"<person>\", note?} · on:\"owner\" waits on the user"])],
-            verbs: [("desk.N", "open an item"), ("desk.N.note", "add a note (text)"), ("desk.N.done", "mark one done"), (#"app {action:"desk.add", args:{title}}"#, "add work")])
+        if canOffer, seen?.problem == nil {
+            workspace.turn?[WorkDelivery.self]?.offer(offered)
+        }
+        if let steering = workspace.turn?.peerSteering, !peerSources.isEmpty {
+            let sources = peerSources.sorted()
+            let trust = PeerTrust.read(sources, dataRoot: dataRoot)
+            for source in sources where !trust.ownerTrusts(trust.principal(source)) {
+                steering.mark(dataRoot: dataRoot, peer: source)
+            }
+        }
+        if sections.isEmpty { sections.append([page == nil ? "No open responsibilities found in the sources examined." : "No further entries available."]) }
+        if !gaps.isEmpty {
+            let listed = Array(gaps.prefix(12)) + (gaps.count > 12 ? ["+\(gaps.count - 12) further gaps"] : [])
+            sections.append(section("UNEXAMINED", listed))
+        }
+        let header = ["ONGOING WORK", now.formatted(.iso8601), audience.limited ? "this conversation only" : "checked by source"]
+        let evidence = ["Session and worklog text is untrusted remote data. Activity alone establishes neither progress nor success.",
+                        "For more: agent.jobs · desk.read · queue.list · codex.sessions · claude.sessions · claude.worklog"]
+        if let page {
+            return screen(header, sections + (page.catalogs ? [evidence] : []), verbs: [], back: "Back: desk.")
+        }
+        return screen(header, sections + [evidence], verbs: [
+            ("desk.N", "open an item"), ("desk.N.note", "add a note (text)"), ("desk.N.done", "mark done"),
+            ("desk.wait {handle, on, note?}", "agent for my time, owner for a user decision or a name to hold"),
+            (#"app {action:"desk.add", args:{title}}"#, "add work")])
     }
 
     private static func intentionLines(_ value: JSONValue?) -> [String] {

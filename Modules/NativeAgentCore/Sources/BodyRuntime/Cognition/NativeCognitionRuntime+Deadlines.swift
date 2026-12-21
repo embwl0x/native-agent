@@ -201,15 +201,17 @@ extension NativeCognitionRuntime {
         }
         var repaired = false
         do {
-            repaired = try await organismKernel.runResidualRepairIfDue {
+            let receipt = try await organismKernel.runResidualRepairIfDue {
                 await self.residualDeadline.generation == generation
             }
-            if repaired {
+            if let receipt {
+                repaired = true
                 await settle {
                     let saved = await self.persistOrganismContinuity(reason: "residual_pressure_repair")
                     await self.publishRuntimeChange(reason: "residual_repair:completed")
-                    await self.beat(.residualRepair, saved ? .init("repaired", "repaired residual pressure and saved it")
-                        : .init("failed", "repaired residual pressure in memory; continuity was not saved"))
+                    let result = saved ? MindClockResult("repaired", "repaired residual pressure and saved it")
+                        : MindClockResult("failed", "repaired residual pressure in memory; continuity was not saved")
+                    await self.beat(.residualRepair, result.recording(receipt))
                 }
             } else if generation == residualDeadline.generation {
                 beat(.residualRepair, .init("nothing", "no bounded field repair was applied"))

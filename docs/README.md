@@ -11,7 +11,7 @@ record changes.
 | [README](../README.md) | What the app is, install, first run |
 | [Project Status](../PROJECT_STATUS.md) | Current source contracts and limits |
 | [North Star](NORTHSTAR.md) | Product intent: one mind, no theater, flows like a body, the agent is the app; each clause's Reach, the line above what is built |
-| [The agent is the app](AGENT_IS_THE_APP.md) | The current part, turn-program, wake and Face owners |
+| [The agent is the app](AGENT_IS_THE_APP.md) | The current part, turn-program, wake and Face owners, and the self the agent holds in mind |
 | [AGENTS.md](../AGENTS.md) | Rules for agents (and people) working on this repository |
 | [Architecture Blueprint](ARCHITECTURE_BLUEPRINT.md) | The path from a behavior to its owner, with source-owned tables |
 
@@ -74,7 +74,7 @@ record changes.
 | [Organism](ORGANISM.md), [Cognition wiring](COGNITION_WIRING.md) and [Continuous cognitive substrate](CONTINUOUS_COGNITIVE_SUBSTRATE.md) | `OrganismKernel` for the body's state and `CognitiveSubstrate` for substrate state |
 | [Intentions](INTENTIONS.md), [Habits](HABITS.md), [Rhythm](RHYTHM.md) and [Automated Systems](AUTOMATED_SYSTEMS.md) | `MyQueue` for intentions, `OneClock` for declared times and `PartWakeCoordinator` for watched signals |
 | [Face Link](../Modules/NativeAgentCore/FACE_LINK.md) | `FaceFeedSource`, `FaceActRouter` and `BodyFaceConnection` for the Mac body and window boundary |
-| [Memory system map](MEMORY_SYSTEM_MAP.md), [Memory quality](memory-quality.md) and [Personality ablation](personality-ablation.md) | `MemoryStore` for durable memory and `PersonaEngine` for persona assembly |
+| [Memory system map](MEMORY_SYSTEM_MAP.md), [Memory quality](memory-quality.md) and [Personality ablation](personality-ablation.md) | `MemoryStore` for durable memory and the self the agent holds in mind |
 | [Canonical data paths](canonical_data_paths.md) and [Runtime storage limits](runtime-storage-limits.md) | `PersistenceCore.defaultDataRoot` for data-root resolution and the named domain stores for retention |
 | [Image generation](IMAGE_GENERATION.md) | `SwiftCodexImageGenerationClient` for the Codex image route |
 | [Project Direction](PROJECT_DIRECTION.md) | Links from product principles to their owning contracts |

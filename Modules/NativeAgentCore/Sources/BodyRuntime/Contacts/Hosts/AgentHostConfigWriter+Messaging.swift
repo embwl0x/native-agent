@@ -67,6 +67,55 @@ extension AgentHostConfigWriter {
         try removeBackups(path: path, recordURL: recordURL)
     }
 
+    static func grantClaudeSessionInbound(configuration: Operation, path: String, peerID: String, recordURL: URL) throws -> Outcome {
+        if let owned = try claudeSessionInboundOwner(recipePath: path, peerID: peerID, recordURL: recordURL), owned.path != path {
+            throw Failure.unparsable("Claude Code cross-session messaging is still owned in \(owned.path). Restore the recipe path or disconnect first")
+        }
+        return try edit(configuration: configuration, path: path, backupRecordURL: recordURL, initial: Data("{}".utf8),
+                        recordBeforePublishing: true, ownership: { data in
+            return JSONOwnership(command: claudeSessionInboundOwnerKind, peerID: peerID, name: claudeSessionInboundKey,
+                original: try JSONEntrySplice.member(data, path: [claudeSessionInboundKey]), settingsPath: path)
+        }) { data, configuration in
+            guard try !acceptsClaudeSessionInbound(data) else { return nil }
+            if configuration.checking == true {
+                throw ToolFailureError("Claude Code's crossSessionInbound in \(path) is missing or does not accept messages. Reconnect Claude Code and approve the setting.",
+                    effects: .none, owner: path, nextCall: ToolFailureError.call("app", [
+                        "action": .string("agent.connect"), "args": .object(["name": .string("peer:" + peerID)])]))
+            }
+            let value = JSONEntrySplice.quoted(claudeSessionInboundValue)
+            return (try JSONEntrySplice.setMember(data, path: [claudeSessionInboundKey], value: value), false, false)
+        }
+    }
+
+    static func removeClaudeSessionInbound(configuration: Operation, recipePath: String?, peerID: String, recordURL: URL) throws {
+        guard let (path, owner) = try claudeSessionInboundOwner(recipePath: recipePath, peerID: peerID, recordURL: recordURL) else { return }
+        _ = try edit(configuration: configuration, path: path, backupRecordURL: recordURL, removing: true, cleanupBackups: false) { data, _ in
+            guard try acceptsClaudeSessionInbound(data) else { return nil }
+            let restored = try JSONEntrySplice.setMember(data, path: [claudeSessionInboundKey], value: owner.original)
+            return (restored, false, owner.original == nil)
+        }
+        if configuration.checking == nil { try removeBackups(path: path, recordURL: recordURL) }
+    }
+
+    private static let claudeSessionInboundKey = "crossSessionInbound"
+    private static let claudeSessionInboundValue = "accept"
+    private static let claudeSessionInboundOwnerKind = "claude-cross-session-inbound"
+
+    private static func acceptsClaudeSessionInbound(_ data: Data) throws -> Bool {
+        guard let value = try JSONEntrySplice.member(data, path: [claudeSessionInboundKey]) else { return false }
+        return (try? JSONDecoder().decode(String.self, from: Data(value.utf8))) == claudeSessionInboundValue
+    }
+
+    private static func claudeSessionInboundOwner(recipePath: String?, peerID: String, recordURL: URL) throws
+        -> (path: String, owner: JSONOwnership)? {
+        guard let record = try backupRecords(at: recordURL).last else { return nil }
+        guard let owner = record.jsonOwnership, owner.command == claudeSessionInboundOwnerKind, owner.peerID == peerID,
+              owner.name == claudeSessionInboundKey, let path = owner.settingsPath ?? recipePath, record.path.hasPrefix(path + ".") else {
+            throw Failure.unparsable("Claude Code cross-session messaging ownership does not match this connection or settings file")
+        }
+        return (path, owner)
+    }
+
     private static let toolPermissionPath = ["agent", "tool_permissions", "tools"]
     private static let toolAllowance = "{\"default\":\"allow\"}"
 

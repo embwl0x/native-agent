@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import NativeAgentShared
 import Observation
-// Blueprint: | `RendererProtection.swift` | Whole-renderer protected windows, lifecycle notifications and ordered acknowledged publication |
+// Blueprint: | `RendererProtection.swift` | Whole-renderer protected windows, lifecycle notifications, ordered acknowledged publication and the HUD panels yielding to the agent's pointer until it is done or the panel folds or closes |
 
 @MainActor
 @Observable
@@ -27,7 +27,17 @@ final class RendererProtection {
     var isConnected: Bool { connected }
     private var pointerPasses: Set<UUID> = []
     private var passing = false
-    private var passedHUD: [NSWindow] = []
+    private var yielding: [NSWindow] = []
+
+    static let released = Notification.Name("RendererProtection.released")
+
+    func yields(_ window: NSWindow) -> Bool { yielding.contains { $0 === window } }
+
+    func release(_ window: NSWindow) {
+        guard yields(window) else { return }
+        yielding.removeAll { $0 === window }
+        NotificationCenter.default.post(name: Self.released, object: window)
+    }
 
     private static var hudWindows: [NSWindow] {
         NSApp.windows.filter { ($0 is HUDPanel || $0 === HUDGhost.window) && $0.isVisible }
@@ -74,8 +84,8 @@ final class RendererProtection {
         if passing, let primary = NSScreen.screens.first {
             let cocoa = NSPoint(x: point.x, y: primary.frame.height - point.y)
             for panel in hud where panel is HUDPanel && panel.frame.contains(cocoa) {
+                yielding.append(panel)
                 panel.orderOut(nil)
-                passedHUD.append(panel)
             }
         }
     }
@@ -85,12 +95,12 @@ final class RendererProtection {
         guard pointerPasses.remove(operation) != nil else { throw FaceWireError.invalidFeedOrder }
         if pointerPasses.isEmpty { passing = false }
         shotgun?.ignoresMouseEvents = passing
-        if !passing { returnPassedHUD() }
+        if !passing { endYield() }
     }
 
-    private func returnPassedHUD() {
-        let passed = passedHUD
-        passedHUD.removeAll()
+    private func endYield() {
+        let passed = yielding
+        yielding.removeAll()
         for panel in passed where HUDController.shared.isOn { panel.orderFrontRegardless() }
         HUDTouch.shared.follow()
     }
@@ -165,7 +175,7 @@ final class RendererProtection {
         shotgun?.ignoresMouseEvents = false
         pointerPasses.removeAll()
         passing = false
-        returnPassedHUD()
+        endYield()
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
         publication = nil

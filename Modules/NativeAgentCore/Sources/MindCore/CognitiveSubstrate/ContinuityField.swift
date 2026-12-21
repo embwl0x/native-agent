@@ -101,7 +101,7 @@ struct ContinuityField: Sendable {
         if contributesToLivedState {
             spreadActivation(from: key, event: event, input: input, configuration: configuration)
         }
-        enforceCapacity(configuration.maximumActiveNodes)
+        enforceCapacity(configuration.maximumActiveNodes, at: now, retaining: key)
         guard nodesByKey[key] != nil else { return nil }
         return IngestOutcome(key: key, isNewNode: isNewNode)
     }
@@ -142,7 +142,7 @@ struct ContinuityField: Sendable {
         decayAnchorsByKey[key] = now
         nonLiveNodeKeys.remove(key)
         associationTokensByKey[key] = associationTokens(for: node)
-        enforceCapacity(configuration.maximumActiveNodes, retaining: key)
+        enforceCapacity(configuration.maximumActiveNodes, at: now, retaining: key)
         return (key, drive)
     }
 
@@ -261,7 +261,7 @@ struct ContinuityField: Sendable {
         for key in Array(nodesByKey.keys) {
             guard var node = nodesByKey[key] else { continue }
             let age = now.timeIntervalSince(node.lastActivatedAt)
-            if age >= 0, age <= Self.overnightRecurredWindow,
+            if age >= 0, age <= Self.overnightRecurredWindow, node.lastActivatedAt > node.createdAt,
                node.emotionalArousal > 0, node.feltDirection != nil {
                 node.emotionalArousal = node.emotionalArousal
                     + Self.overnightReinforceRate * (1 - node.emotionalArousal)
@@ -279,7 +279,7 @@ struct ContinuityField: Sendable {
 
     mutating func snapshot(at now: Date, configuration: CognitiveConfiguration) -> [CognitiveNode] {
         applyDecay(at: now)
-        enforceCapacity(configuration.maximumActiveNodes)
+        enforceCapacity(configuration.maximumActiveNodes, at: now)
         return nodesByKey.values.sorted(by: Self.snapshotSort)
     }
 
@@ -324,6 +324,7 @@ struct ContinuityField: Sendable {
     mutating func replaceNodes(
         _ nodes: [CognitiveNode],
         decayAnchorsByID: [UUID: Date] = [:],
+        at now: Date,
         configuration: CognitiveConfiguration
     ) {
         nodesByKey.removeAll(keepingCapacity: true)
@@ -350,16 +351,17 @@ struct ContinuityField: Sendable {
             associationTokensByKey[key] = associationTokens(for: node)
         }
         associationWeights.removeAll(keepingCapacity: true)
-        enforceCapacity(configuration.maximumActiveNodes)
+        enforceCapacity(configuration.maximumActiveNodes, at: now)
     }
 
     mutating func mergeRestoredNodes(
         _ nodes: [CognitiveNode],
         decayAnchorsByID: [UUID: Date],
+        at now: Date,
         configuration: CognitiveConfiguration
     ) {
         let resident = self
-        replaceNodes(nodes, decayAnchorsByID: decayAnchorsByID, configuration: configuration)
+        replaceNodes(nodes, decayAnchorsByID: decayAnchorsByID, at: now, configuration: configuration)
         nodesByKey.merge(resident.nodesByKey) { _, live in live }
         decayAnchorsByKey.merge(resident.decayAnchorsByKey) { _, live in live }
         associationTokensByKey.merge(resident.associationTokensByKey) { _, live in live }
@@ -369,7 +371,7 @@ struct ContinuityField: Sendable {
         seenEventKeys = resident.seenEventKeys
         seenEventKeyOrder = resident.seenEventKeyOrder
         associationWeights = resident.associationWeights
-        enforceCapacity(configuration.maximumActiveNodes)
+        enforceCapacity(configuration.maximumActiveNodes, at: now)
     }
 
     mutating func clear() {
@@ -386,7 +388,7 @@ struct ContinuityField: Sendable {
     mutating func associationEdges(at now: Date, configuration: CognitiveConfiguration)
         -> (edges: [CognitiveAssociationEdge], missingEndpointCount: Int) {
         applyDecay(at: now)
-        enforceCapacity(configuration.maximumActiveNodes)
+        enforceCapacity(configuration.maximumActiveNodes, at: now)
         var edges: [CognitiveAssociationEdge] = []
         var missingEndpointCount = 0
         for fromKey in associationWeights.keys.sorted() {
@@ -454,12 +456,20 @@ struct ContinuityField: Sendable {
         }
     }
 
-    private mutating func enforceCapacity(_ maximumActiveNodes: Int, retaining retainedKey: String? = nil) {
+    static func handPainWindow(at now: Date) -> ClosedRange<Date> {
+        now.addingTimeInterval(-30 * 60)...now
+    }
+
+    private mutating func enforceCapacity(_ maximumActiveNodes: Int, at now: Date, retaining retainedKey: String? = nil) {
         let cap = max(1, maximumActiveNodes)
         guard nodesByKey.count > cap else { return }
         let hasNonLiveNodes = !nonLiveNodeKeys.isEmpty
+        let painWindow = Self.handPainWindow(at: now)
         let victims = nodesByKey
-            .filter { $0.key != retainedKey && $0.value.drive == 0 && !claimedAttentionNodes.contains($0.key) && !Self.holdsToolFailure($0.value) }
+            .filter { key, node in
+                key != retainedKey && projected(node, key, at: now).drive < Self.spentDrive && !claimedAttentionNodes.contains(key)
+                    && !(painWindow.contains(node.lastActivatedAt) && Self.holdsToolFailure(node))
+            }
             .sorted { lhs, rhs in
                 if hasNonLiveNodes {
                     let lhsLived = !nonLiveNodeKeys.contains(lhs.key)
@@ -468,8 +478,9 @@ struct ContinuityField: Sendable {
                         return !lhsLived
                     }
                 }
-                if lhs.value.salience != rhs.value.salience {
-                    return lhs.value.salience < rhs.value.salience
+                let lhsStanding = projected(lhs.value, lhs.key, at: now).salience, rhsStanding = projected(rhs.value, rhs.key, at: now).salience
+                if lhsStanding != rhsStanding {
+                    return lhsStanding < rhsStanding
                 }
                 if lhs.value.activation != rhs.value.activation {
                     return lhs.value.activation < rhs.value.activation
@@ -484,6 +495,12 @@ struct ContinuityField: Sendable {
         for key in victims {
             removeNode(forKey: key)
         }
+    }
+
+    private static let spentDrive = 0.001
+
+    private func projected(_ node: CognitiveNode, _ key: String, at now: Date) -> CognitiveNode {
+        decayedNode(node, forKey: key, at: now) ?? node
     }
 
     private static func holdsToolFailure(_ node: CognitiveNode) -> Bool {

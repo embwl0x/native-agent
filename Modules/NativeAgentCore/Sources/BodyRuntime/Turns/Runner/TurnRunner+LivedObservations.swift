@@ -21,7 +21,8 @@ extension TurnRunner {
                 at = NativeTimestampFormat.parseISO8601FractionalFirst(timestamp)
             } else { at = nil }
             return AfterTurnOrigin(sessionId: sessionId, runId: runId,
-                messageId: id, occurredAt: at, userMessage: content)
+                messageId: id, occurredAt: at, userMessage: content,
+                attribution: .recorded(in: JSONValue.objectOrEmpty(row["metadata"])))
         }
         guard matches.count <= 1 else {
             throw ChatOrchestrationError.underlying("incoming turn identity is ambiguous")
@@ -38,13 +39,14 @@ extension TurnRunner {
         createdAt: String,
         messageId: String,
         origin: ChatMessageOrigin? = nil,
+        sender: String? = nil,
         recalledMemoryIds: [String] = [],
         mechanicalRow: CognitiveMechanicalRowKind? = nil
     ) async {
         guard let cognitiveRuntime, let event = Self.cognitiveMessageEvent(
             sessionId: sessionId, role: role, content: content, runId: runId, source: source,
             occurredAt: NativeTimestampFormat.parseISO8601FractionalFirst(createdAt) ?? clock(),
-            messageId: messageId, origin: origin, recalledMemoryIds: recalledMemoryIds,
+            messageId: messageId, origin: origin, sender: sender, recalledMemoryIds: recalledMemoryIds,
             mechanicalRow: mechanicalRow, providerLifecycleObserverInstalled: providerLifecycleObserverInstalled
         ) else { return }
         await cognitiveRuntime.observe(event)
@@ -72,10 +74,12 @@ extension TurnRunner {
         default: return nil
         }
         var origin: ChatMessageOrigin?
+        var sender: String?
         var mechanicalRow: CognitiveMechanicalRowKind?
         switch row["metadata"] {
         case nil, .null?: break
         case .object(let metadata)?:
+            sender = TurnEnvelope.fromPersistedMetadata(metadata["envelope"])?.otherSender
             if let recorded = metadata["origin"] {
                 guard let read = try? JSONDecoder().decode(ChatMessageOriginMetadata.self, from: recorded.serializedData(pretty: false)),
                       let surface = read.surface else { return nil }
@@ -94,7 +98,7 @@ extension TurnRunner {
         }
         return cognitiveMessageEvent(
             sessionId: sessionId, role: "user", content: content, runId: runId, source: source,
-            occurredAt: occurredAt, messageId: messageId, origin: origin,
+            occurredAt: occurredAt, messageId: messageId, origin: origin, sender: sender,
             mechanicalRow: mechanicalRow, providerLifecycleObserverInstalled: false)
     }
 
@@ -107,6 +111,7 @@ extension TurnRunner {
         occurredAt: Date,
         messageId: String,
         origin: ChatMessageOrigin?,
+        sender: String? = nil,
         recalledMemoryIds: [String] = [],
         mechanicalRow: CognitiveMechanicalRowKind?,
         providerLifecycleObserverInstalled: Bool
@@ -118,7 +123,7 @@ extension TurnRunner {
         switch normalizedRole {
         case "user":
             kind = .userMessageReceived
-            sourceClass = origin == nil ? .userStated : .imported
+            sourceClass = origin == nil && sender == nil ? .userStated : .imported
             importance = 0.65
         case "assistant":
             if mechanicalRow == .systemRow {
@@ -156,6 +161,7 @@ extension TurnRunner {
             metadata["origin"] = .object(cognitiveOrigin)
         }
         if let runId { metadata["runId"] = .string(runId) }
+        if normalizedRole == "user", origin == nil, let sender { metadata[CognitiveCareProvenance.senderMetadataKey] = .string(sender) }
         if kind == .providerFailure, providerLifecycleObserverInstalled {
             metadata[CognitiveSomaticSignals.somaticOwnerMetadataKey] = .string(
                 CognitiveSomaticSignals.providerLifecycleSomaticOwner

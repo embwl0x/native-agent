@@ -71,21 +71,20 @@ public final class ChatShellOpeningLine {
         while rows < rowBudget, read < byteCeiling {
             let chunk = try handle.read(upToCount: min(chunkSize, byteCeiling - read))
             let reachedEnd = chunk?.isEmpty != false
+            var scan = buffer.endIndex
             if let chunk {
                 read += chunk.count
                 buffer.append(chunk)
             }
-            let whole: Data
-            if reachedEnd {
-                whole = buffer
-            } else {
-                guard let lastBreak = buffer.lastIndex(of: newline) else { continue }
-                whole = buffer[..<lastBreak]
-                buffer = Data(buffer[buffer.index(after: lastBreak)...])
-            }
-            for line in whole.split(separator: newline) {
+            var start = buffer.startIndex
+            while start < buffer.endIndex, rows < rowBudget {
+                let end = buffer[scan...].firstIndex(of: newline) ?? buffer.endIndex
+                guard end < buffer.endIndex || reachedEnd else { break }
+                let line = buffer[start..<end]
+                start = end == buffer.endIndex ? end : buffer.index(after: end)
+                scan = start
+                guard !line.isEmpty else { continue }
                 rows += 1
-                if rows > rowBudget { break }
                 guard let message = try checkedMessage(line) else { continue }
                 hasMessage = true
                 guard let spoken = spokenLine(message) else { continue }
@@ -97,6 +96,7 @@ public final class ChatShellOpeningLine {
                 }
             }
             if reachedEnd { break }
+            if start != buffer.startIndex { buffer = Data(buffer[start...]) }
         }
         projection.line = firstBridge
         if rows >= rowBudget || read >= byteCeiling {
@@ -108,12 +108,12 @@ public final class ChatShellOpeningLine {
     }
 
     nonisolated private static func spokenLine(_ message: HistoryChatMessage) -> String? {
-        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
         let role = message.role
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard role == "user" else { return nil }
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), !trimmed.contains("\n") {
             return nil
         }

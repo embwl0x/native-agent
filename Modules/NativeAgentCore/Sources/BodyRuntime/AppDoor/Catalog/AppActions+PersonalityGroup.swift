@@ -16,6 +16,7 @@ extension AppActions {
         .fold("persona_read", "personality", read: true, resultSchema: personaReadResultSchema),
         .fold("persona_write", "personality"),
         .fold("persona_append_section", "personality"),
+        .fold("persona_rest", "personality"),
         .fold("studio_journal", "personality"),
         .fold("studio_journal_amend", "personality"),
         .fold("studio_recall", "personality", "Read what's already in the Studio creative notebook and journal", read: true),

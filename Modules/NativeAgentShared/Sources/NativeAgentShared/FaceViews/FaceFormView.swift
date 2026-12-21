@@ -1,6 +1,6 @@
 import SwiftUI
 import Foundation
-// Blueprint: | `FaceFormView.swift` | Shared public and protected field drawing (a required choice of four or fewer flat options as segments), validation and retained form settlement, and whether a form holds edits not yet submitted |
+// Blueprint: | `FaceFormView.swift` | Shared public and protected field drawing (each field's control drawn by `FaceControlLook`, a protected form always in the system's look; a protected form whose host draws its actions draws its secret field as the sheet's hero, full width and 36 pt tall with a visible focus ring, puts focus in it, leaves Return to the host's default button, and draws nothing while it has no field and nothing to report), validation and retained form settlement (main's drawing where the form is not in the house look: a protected or secret form, the phone, and every section `FaceFence.keepsMain` keeps; in the house look, `look`, the outcome said once as a row's is (`FaceActOutcome.said`), its words only when they say something else, a reason a field error already gives drawn only at the field, and refusals, field errors and an unresolved act in the trouble ink), and whether a form holds edits not yet submitted |
 
 public enum FaceSwitchTint {
     public static let on = Color.primary.opacity(0.5)
@@ -8,7 +8,7 @@ public enum FaceSwitchTint {
 
 @MainActor enum FaceFieldInput {
     static func line(_ label: String, placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text).textFieldStyle(.roundedBorder).accessibilityLabel(label)
+        TextField(placeholder, text: text).modifier(FaceFieldLook()).accessibilityLabel(label).faceInput()
     }
     static func lines(_ label: String, text: Binding<String>) -> some View {
         let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.control, style: .continuous)
@@ -18,40 +18,14 @@ public enum FaceSwitchTint {
             .background(Color.primary.opacity(0.04), in: shape)
             .overlay { shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 1).allowsHitTesting(false) }
             .accessibilityLabel(label)
+            .faceInput()
     }
     static func toggle(_ label: String, value: Binding<Bool>) -> some View {
-        Toggle(label, isOn: value).labelsHidden().toggleStyle(.switch)
-        #if os(macOS)
-            .tint(FaceSwitchTint.on)
-        #endif
+        FaceToggleInput(label: label, value: value)
     }
-    @ViewBuilder static func choice(_ label: String, options: [PartFace.Control.Option], value: Binding<String>, allowsEmpty: Bool) -> some View {
-        let nested = options.contains(where: { ($0.path?.count ?? 0) > 1 })
-        #if os(macOS)
-        let usesMenu = true
-        #else
-        let usesMenu = nested
-        #endif
-        if !allowsEmpty, !nested, options.count <= 4 {
-            Picker(label, selection: value) {
-                ForEach(options) { Text($0.label).tag($0.id) }
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
-        } else if usesMenu {
-            let selectedLabel = options.first { $0.id == value.wrappedValue }?.label ?? "Choose…"
-            Menu {
-                if allowsEmpty { Button("Choose…") { value.wrappedValue = "" } }
-                FaceChoiceMenu(options: options, depth: 0, value: value)
-            } label: {
-                Text(selectedLabel).lineLimit(1).truncationMode(.tail)
-            }
-            .accessibilityLabel(label)
-            .accessibilityValue(selectedLabel)
-        } else {
-            Picker(label, selection: value) {
-                if allowsEmpty { Text("Choose…").tag("") }
-                ForEach(options) { Text($0.label).tag($0.id) }
-            }.labelsHidden().pickerStyle(.menu)
-        }
+    static func choice(_ label: String, options: [PartFace.Control.Option], value: Binding<String>, allowsEmpty: Bool,
+                       narrows: Bool = false) -> some View {
+        FaceChoiceInput(label: label, options: options, value: value, allowsEmpty: allowsEmpty, narrows: narrows)
     }
     static func date(_ label: String, value: Binding<Date>) -> some View {
         DatePicker(label, selection: value, displayedComponents: .date).labelsHidden()
@@ -138,15 +112,26 @@ struct FaceFormBlock: View {
     @Environment(\.faceStyle) private var style
     @Environment(\.faceSecretForm) private var secretForm
     @Environment(\.faceProtectedEntry) private var protectedEntry
+    @Environment(\.facePageKit) private var pageKit
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
     @State private var confirming: (action: PartFace.Action, block: PartFace.Block?)?
+    @FocusState private var focusedSecret: String?
     private var item: FaceItemID { .init(section: section, row: block.key, block: true) }
     private var protected: Bool { block.protected == true || block.fields?.contains(where: { $0.kind == "secret" }) == true }
+    private var look: Bool { pageKit && !protected }
     private var unsupported: Bool {
         block.fields?.contains(where: { !["line", "lines", "choice", "switch", "number", "date", "secret"].contains($0.kind) }) == true
     }
     private var admitted: Bool { FaceView.door == "mac" && secretForm?.admits(block) == true }
     private var plain: PartFace.Block { protected ? block.withoutSecrets : block }
     private var confirmationBlock: PartFace.Block? { protected ? nil : block }
+    private var hosted: Bool { admitted && secretForm?.hostsActions == true }
+    private var hostedWithNothingToShow: Bool {
+        guard hosted, (block.fields ?? []).isEmpty else { return false }
+        let state = session[row: block.key]
+        return state?.operation == nil && state?.refusal == nil && state?.formErrors.isEmpty != false
+    }
 
     private func submit(_ action: PartFace.Action, from block: PartFace.Block) {
         if protected, admitted { secretForm?.submit(block, section: section, action: action, session: session) }
@@ -158,27 +143,36 @@ struct FaceFormBlock: View {
             note("This opens on your Mac.")
         } else if protected, !admitted {
             if let receiver = block.receiver, receiver.hasPrefix("keyring:"), let protectedEntry {
-                protectedEntry(block)
+                if pageShown { protectedEntry(block) }
             } else { note("This form requires its protected entry owner.") }
         } else if unsupported {
             note(PartFace.Block.updateNote)
         } else if let doors = block.doors, !doors.contains(FaceView.door) {
-            note("This form opens on " + doors.joined(separator: " or ") + ".")
+            note("This form opens on " + doors.map { $0 == "mac" ? "your Mac" : $0 == "phone" ? "your phone" : $0 }.joined(separator: " or ") + ".")
+        } else if hostedWithNothingToShow {
+            EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(block.fields ?? []) { field in
-                    if field.kind == "secret", let secretForm, admitted {
+                    if field.kind == "secret", let secretForm, admitted, secretForm.hostsActions {
+                        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+                            Text(field.label).font(style.title)
+                            FaceHeroSecretField(id: field.id, label: field.label, placeholder: field.placeholder ?? field.label,
+                                text: secretForm.entry.binding(field.id), focus: $focusedSecret)
+                            if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.callout).foregroundStyle(style.inks.bad) }
+                        }
+                    } else if field.kind == "secret", let secretForm, admitted {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(field.label).font(.callout)
                             SecureField(field.placeholder ?? field.label, text: secretForm.entry.binding(field.id))
-                                .textFieldStyle(.roundedBorder).privacySensitive().accessibilityLabel(field.label)
-                            if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.caption).foregroundStyle(.red) }
+                                .textFieldStyle(.roundedBorder).privacySensitive().accessibilityLabel(field.label).faceInput()
+                            if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.caption).foregroundStyle(style.inks.bad) }
                         }
                     } else {
                         FaceFormField(field: field, block: plain, section: section, session: session, commit: commit)
                     }
                 }
-                FaceFlow(spacing: 12) {
+                if !hosted { FaceFlow(spacing: 12) {
                     ForEach((block.submit ?? []).filter { $0.runs(from: FaceView.door) }) { action in
                         Button(action.label) {
                             if action.role == .destructive { confirming = (action, confirmationBlock) }
@@ -191,13 +185,19 @@ struct FaceFormBlock: View {
                 }
                 ForEach((block.submit ?? []).filter { $0.runs(from: FaceView.door) && $0.unavailable != nil }) { action in
                     if let reason = action.unavailable { Text(action.label + ": " + reason).font(.caption).foregroundStyle(.secondary) }
-                }
+                } }
                 outcome
             }
-            .padding(style.insets)
+            .padding(hosted ? EdgeInsets() : style.insets)
+            .transformEnvironment(\.facePageKit) { if protected { $0 = false } }
+            .task {
+                guard hosted else { return }
+                focusedSecret = block.fields?.first { $0.kind == "secret" }?.id
+            }
             .onChange(of: secretForm?.entry.generation) { session.discardCheckResult(block.key) }
             .onChange(of: session.formValues(plain, section: section)) { session.discardCheckResult(block.key) }
-            .confirmationDialog(confirming?.action.label ?? "", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+            .onChange(of: pageShown) { _, shown in if !shown { confirming = nil } }
+            .confirmationDialog(confirming?.action.label ?? "", isPresented: Binding(get: { confirming != nil && pageShown }, set: { if !$0 { confirming = nil } }),
                                 titleVisibility: .visible) {
                 if let pending = confirming {
                     Button(pending.action.label, role: .destructive) {
@@ -223,25 +223,32 @@ struct FaceFormBlock: View {
     }
 
     @ViewBuilder private var outcome: some View {
-        if let refusal = session[row: block.key]?.refusal { Text(refusal.localizedDescription).foregroundStyle(.red).textSelection(.enabled) }
+        if let refusal = session[row: block.key]?.refusal {
+            Text(refusal.localizedDescription).foregroundStyle(look ? style.inks.outcome(refusal.effects) : style.inks.bad).textSelection(.enabled)
+        }
         let fields = Set((block.fields ?? []).map(\.id))
         ForEach((session[row: block.key]?.formErrors ?? [:]).keys.filter { !fields.contains($0) }.sorted(), id: \.self) { key in
-            if let words = session[row: block.key]?.formErrors[key] { Text(key + ": " + words).foregroundStyle(.red) }
+            if let words = session[row: block.key]?.formErrors[key] { Text(key + ": " + words).foregroundStyle(look ? style.inks.trouble : style.inks.bad) }
         }
         if let operation = session.operation(for: block.key) {
-            if let outcome = operation.outcome, !operation.checking {
-                if let failure = outcome.failure { Text(failure.localizedDescription).foregroundStyle(.red).textSelection(.enabled) }
+            if let outcome = operation.outcome, !operation.checking, look {
+                let line = outcome.said(besides: Array((session[row: block.key]?.formErrors ?? [:]).values))
+                if let line {
+                    Text(line).foregroundStyle(outcome.unresolved ? style.inks.trouble : style.inks.outcome(outcome.failure?.effects ?? .known))
+                        .textSelection(.enabled)
+                }
+                if let words = outcome.words, outcome.adds(words, to: line) { Text(words).textSelection(.enabled) }
+                if outcome.unresolved { Button("Check") { session.check(item, door: door) }.buttonStyle(FaceActionButtonStyle(fill: nil)) }
+            } else if let outcome = operation.outcome, !operation.checking {
+                if let failure = outcome.failure { Text(failure.localizedDescription).foregroundStyle(style.inks.bad).textSelection(.enabled) }
                 if let words = outcome.words { Text(words).textSelection(.enabled) }
                 if outcome.unresolved {
                     Text("Not sure that went through. Check before sending again.").foregroundStyle(.secondary)
                     Button("Check") { session.check(item, door: door) }.buttonStyle(FaceActionButtonStyle(fill: nil))
                 }
             } else {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text(operation.cancelling ? "Waiting on cancellation…" : "Waiting on " + door.waitingOn + "…")
-                    Button(door.cancellationLabel) { session.cancel(item) }.disabled(operation.cancelling)
-                }
+                FaceWaitingLine(words: operation.cancelling ? "Waiting on cancellation…" : "Waiting on " + door.waitingOn + "…",
+                                cancel: { session.cancel(item) }, cancelLabel: door.cancellationLabel, cancelling: operation.cancelling)
             }
         }
     }
@@ -253,6 +260,8 @@ private struct FaceFormField: View {
     let section: String
     let session: FacePageSession
     let commit: () -> Void
+    @Environment(\.faceStyle) private var style
+    @Environment(\.facePageKit) private var pageKit
     private var value: PartFace.Value { session.formValue(field, block: block, section: section) }
     private func set(_ value: PartFace.Value) { session.setFormValue(value, field: field.id, block: block, section: section) }
     private var text: Binding<String> {
@@ -270,7 +279,9 @@ private struct FaceFormField: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(field.label).font(.callout)
             control
-            if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error = session[row: block.key]?.formErrors[field.id] {
+                Text(error).font(.caption).foregroundStyle(pageKit ? style.inks.trouble : style.inks.bad)
+            }
         }
         .accessibilityElement(children: .contain)
     }
@@ -348,5 +359,35 @@ struct FaceChoiceMenu: View {
                 FaceChoiceMenu(options: nested.filter { $0.path?[depth] == group }, depth: depth + 1, value: value)
             }
         }
+    }
+}
+
+private struct FaceHeroSecretField: View {
+    let id: String
+    let label: String
+    let placeholder: String
+    let text: Binding<String>
+    let focus: FocusState<String?>.Binding
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous)
+        let focused = focus.wrappedValue == id
+        SecureField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(.body)
+            .privacySensitive()
+            .accessibilityLabel(label)
+            .faceInput()
+            .focused(focus, equals: id)
+            .padding(.horizontal, NativeAgentSpacing.md)
+            .frame(maxWidth: .infinity, minHeight: NativeAgentSpacing.xl + NativeAgentSpacing.md, alignment: .leading)
+            .background(Color.primary.opacity(0.05), in: shape)
+            .overlay {
+                shape.strokeBorder(Color.primary.opacity(focused ? 0.85 : contrast == .increased ? 0.4 : 0.18), lineWidth: focused ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
+            .simultaneousGesture(TapGesture().onEnded { focus.wrappedValue = id })
     }
 }

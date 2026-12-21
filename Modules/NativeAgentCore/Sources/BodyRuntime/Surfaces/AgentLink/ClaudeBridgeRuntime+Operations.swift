@@ -9,7 +9,7 @@ import MacNerves
 import DeskCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ClaudeBridgeRuntime+Operations.swift` | Bridge endpoint admission and actual-exit settlement preserve turn steering on repair births |
+// Blueprint: | `ClaudeBridgeRuntime+Operations.swift` | Bridge admission records the direct tool request as the origin of its acts and preserves steering through settlement |
 
 extension ClaudeBridgeRuntime {
     public func messageRuntime() -> ClaudeBridgeMessageRuntime {
@@ -118,6 +118,12 @@ extension ClaudeBridgeRuntime {
                 let result = try await self.runToolOperation(id) {
                     let result: JSONValue
                     do {
+                        var evidence = [Experience.Ref(source: "door", id: turn.arrivalSurface(authorizing: surface))]
+                        if let session { evidence.append(.init(source: "conversation", id: session)) }
+                        else { evidence.append(.init(source: "bridge.tool", id: turn.id)) }
+                        let heard = Experience(id: turn.id, kind: .heard, evidence: evidence, addressedTo: ["self"],
+                                               steeredBy: turn.steeringStamp())
+                        await ExperienceStore.record(turn.dataRoot, turn.id, [.begin(heard)]).value
                         result = try await tools.dispatch(tool: name, input: inputJV, surface: requestTurn.surface, turn: turn,
                             invocation: ChatToolInvocation())
                     } catch {

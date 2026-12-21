@@ -44,6 +44,11 @@ public struct CognitiveCareNight: Sendable, Equatable {
         self.story = story
         self.people = people
     }
+
+    public func clusterMarks() throws -> [String] {
+        let shown = Dictionary(keys.values.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return try clusters.map { ids in try CognitiveSubstrate.careClusterMark(ids.compactMap { shown[$0] }) }
+    }
 }
 
 public enum CognitiveCareNightPreview: Sendable {
@@ -82,7 +87,17 @@ extension CognitiveSubstrate {
     }
 
 
-    public func careNightMaterial(replacingSelfReading: Bool = false) async throws -> CognitiveCareNight? {
+    static func careClusterMark(_ cluster: [CognitiveCare]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let members = try cluster.sorted { $0.id.uuidString < $1.id.uuidString }.reduce(into: Data()) { encoded, care in
+            encoded.append(try encoder.encode(care))
+            encoded.append(0x0a)
+        }
+        return SHA256Hex.of(members)
+    }
+
+    public func careNightMaterial(replacingSelfReading: Bool = false, presented: Set<String> = []) async throws -> CognitiveCareNight? {
         guard configuration.enabled else { return nil }
         await waitForMaintenanceTransition()
         guard persistenceRestored, configuration.persistenceEnabled, !persistenceHealth.writesBlocked else {
@@ -93,7 +108,8 @@ extension CognitiveSubstrate {
         if selfKnowledgeReadFailure != nil { await restoreSelfKnowledge() }
         if carePeopleReadFailure != nil { await refreshCarePeople() }
         let generation = caringAppraisalGeneration
-        let candidates = cares.values.filter { $0.fadedAt == nil }
+        let captured = cares
+        let candidates = captured.values.filter { $0.fadedAt == nil }
         let vectors: [UUID: [Float]]
         do {
             if let first = candidates.first {
@@ -113,11 +129,11 @@ extension CognitiveSubstrate {
         let now = dependencies.now()
         let live = cares.values.filter { $0.fadedAt == nil }
         let currentVectors = vectors.filter { id, _ in
-            candidates.first { $0.id == id }.map { captured in
-                cares[id].map { Self.careEmbeddingText($0) == Self.careEmbeddingText(captured) } == true
-            } == true
+            guard let earlier = captured[id], let current = cares[id] else { return false }
+            return Self.careEmbeddingSource(earlier).matches(Self.careEmbeddingSource(current))
         }
         let clusters = Self.careMergeClusters(among: Array(live), vectors: currentVectors)
+        let shownClusters = try clusters.filter { try !presented.contains(Self.careClusterMark($0)) }
         let moved = live.compactMap { care -> (care: CognitiveCare, today: [CognitiveCare.Moment], magnitude: Double)? in
             let today = care.story.filter { $0.moved != 0 && now.timeIntervalSince($0.at) < 86_400 }
             return today.isEmpty ? nil : (care, today, today.reduce(0) { $0 + abs($1.moved) })
@@ -144,7 +160,10 @@ extension CognitiveSubstrate {
         if !moved.isEmpty {
             lines.append("--- WHAT MOVED YOU TODAY (your cares; dream about what actually mattered) ---")
             for (care, today, _) in moved {
-                let felt = today.suffix(Self.dreamMomentsPerCare).map { "\($0.felt) (\($0.note))" }
+                let earlier = today.dropLast(Self.dreamMomentsPerCare - 1)
+                let turning = earlier.indices.max { abs(today[$0].moved) < abs(today[$1].moved) }
+                let shown = (turning.map { [today[$0]] } ?? []) + today.suffix(Self.dreamMomentsPerCare - 1)
+                let felt = shown.suffix(Self.dreamMomentsPerCare).map { "\($0.felt) (\($0.note))" }
                 lines.append("\(key(care)). \(care.about): " + felt.joined(separator: "; ")
                     + (care.open.map { " | open: \($0)" } ?? ""))
             }
@@ -158,12 +177,12 @@ extension CognitiveSubstrate {
                 + "let it go, add one more key to the JSON, \"cares\": an array of lines, each "
                 + "\"settled: <key>: <how, in a few words>\" or \"let go: <key>\". Leave it out otherwise.")
         }
-        if !clusters.isEmpty {
+        if !shownClusters.isEmpty {
             lines.append("--- MAY BE ONE CARE (meaning nominations, not decisions) ---")
             lines.append("A care is one thing you care about; the sides of it live in its story. Merging keeps every story entry, "
                 + "movement and phrasing of the merged cares and lets the thing deepen as one. Merge cares that are one thing "
                 + "seen from different sides; keep apart cares that are about different things.")
-            for (index, cluster) in clusters.enumerated() {
+            for (index, cluster) in shownClusters.enumerated() {
                 lines.append("Cluster \(index + 1):")
                 for care in cluster {
                     _ = key(care)
@@ -175,6 +194,7 @@ extension CognitiveSubstrate {
                 cluster. Omit keep to retain its oldest care. Leave merge out when they are different things.
                 """)
         }
+        for care in clusters.joined() { _ = key(care) }
         let pressured = live.filter { !Self.careStancePressure($0).isEmpty }
             .sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id.uuidString < $1.id.uuidString }
         for care in pressured {
@@ -196,7 +216,7 @@ extension CognitiveSubstrate {
         let selfMaterial = selfNightMaterial(keys: &keys, live: Array(live))
         lines += selfMaterial.lines
         return CognitiveCareNight(block: lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n\n", readAt: now, keys: keys,
-            clusters: clusters.map { $0.map(\.id) }, mindEpoch: mindEpoch,
+            clusters: shownClusters.map { $0.map(\.id) }, mindEpoch: mindEpoch,
             selfStoryRefs: selfMaterial.storyRefs, selfChangeRefs: selfMaterial.changeRefs, selfPeople: selfMaterial.people)
     }
 

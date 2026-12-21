@@ -50,8 +50,8 @@ enum ImageGenerationToolError: Error, Equatable, Sendable, LocalizedError {
                 """
         case .authRejected:
             return """
-                [image_generation_auth_error] OpenAI rejected the API key. Open Providers → Accounts → OpenAI → Add key, and save \
-                the replacement in the protected connection card, then try again.
+                [image_generation_auth_error] OpenAI rejected the API key. On the Mac, open Providers → Accounts or Add a provider → \
+                OpenAI API → Add key. Save the replacement in protected entry, then try again.
                 """
         case .apiError(let status, let message):
             if let message, !message.isEmpty {

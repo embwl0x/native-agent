@@ -54,6 +54,10 @@ door request. Define act(request) and call sense.act(existingActionID, address, 
 only during that request. Never act in read, watch or changed. Acts
 return the door's actual receipt; an authored act return value cannot replace
 it, and an act that makes no door request has no success receipt.
+A sense made with sense.make is read on call: its `read` and `act` run, its
+`watch` and `changed` never do, and `sense.source.watch()` is refused for it,
+so do not subscribe in `read()`. A sense runs live only when its saved mode
+is live, and sense.make never saves that.
 In a live app or file sense, `watch()` must finish with a live subscription.
 Call `sense.source.watch()` in `watch()` if `read()` has not already subscribed.
 Use `changed(material)` to report changes with `sense.notify({address, summary})`.
@@ -96,7 +100,9 @@ actions under Trust. The runtime supplies the captured tab, snapshot,
 user sequence and node proof; do not override them. Do not acquire a tab,
 navigate to a supplied URL, open a tab, or reach desktop actions.
 
-A site sense uses live mode. Subscribe in `watch()` with
+A site sense made with sense.make reads on call and follows no changes. Keeping one for a
+host makes it that host's reader, and Chrome's own change news for that
+host's tabs stops while it is on. A live site reader subscribes in `watch()` with
 `sense.source.watch()`. DOM change events arrive in `changed(material)`;
 compare its actual text and control state with the
 read baseline, and notify its page address and actual text only for a

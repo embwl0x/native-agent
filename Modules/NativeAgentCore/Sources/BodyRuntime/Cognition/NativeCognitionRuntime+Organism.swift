@@ -116,10 +116,14 @@ extension NativeCognitionRuntime {
                 "resolutionKind": .string(felt.kind.rawValue),
             ]
             if let scope = felt.semanticScope {
-                metadata[OrganismSemanticExpectation.mintMetadataKey] = .object([
+                var expectation: [String: JSONValue] = [
                     OrganismSemanticExpectation.sessionField: .string(scope.sessionID),
                     OrganismSemanticExpectation.turnField: .string(scope.turnID),
-                ])
+                ]
+                if let care = felt.semanticCare {
+                    expectation[OrganismSemanticExpectation.concernField] = .string("care:" + care.id.uuidString)
+                }
+                metadata[OrganismSemanticExpectation.mintMetadataKey] = .object(expectation)
             }
             let feltEvent = CognitiveEvent(
                 id: UUID().uuidString,
@@ -137,7 +141,7 @@ extension NativeCognitionRuntime {
                 importance: 0.65,
                 metadata: metadata
             )
-            if await substrate.ingestResident(feltEvent, expectedEpoch: mindEpoch).accepted {
+            if await substrate.ingestResident(feltEvent, expectedEpoch: felt.semanticCare?.mindEpoch ?? mindEpoch).accepted {
                 scheduleDirtyMicrocycle(
                     reason: "felt_resolution:\(felt.kind.rawValue)"
                 )
@@ -268,7 +272,7 @@ extension NativeCognitionRuntime {
         preferenceDefaults.set(enabled, forKey: Self.organismKernelEnabledKey)
         await refreshConfiguration()
         if enabled {
-            await refreshOrganismBodySchema(reason: "enabled")
+            await refreshOrganismBodySchema()
             await persistOrganismContinuity(reason: "enabled")
         }
         await rescheduleResidualRepairDeadline()
@@ -332,7 +336,7 @@ extension NativeCognitionRuntime {
     }
 
     public func organismSnapshot() async -> OrganismSnapshot {
-        await refreshOrganismBodySchema(reason: "snapshot")
+        await refreshOrganismBodySchema()
         return await organismKernel.snapshot()
     }
 
@@ -411,7 +415,7 @@ extension NativeCognitionRuntime {
         await organismKernel.configureDiurnalClock(knownRhythm()?.nightCenterHour.flatMap { OrganismDiurnalClock(troughHour: $0) })
     }
 
-    func refreshOrganismBodySchema(reason _: String) async {
+    func refreshOrganismBodySchema() async {
         let (read, fixedAt, sample) = await organismBodySample()
         let canonicalAffect = await substrate.canonicalAffectProjection(at: fixedAt)
         await organismKernel.refreshBodySchema(

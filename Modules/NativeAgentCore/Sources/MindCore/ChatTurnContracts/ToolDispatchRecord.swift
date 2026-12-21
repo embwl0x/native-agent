@@ -1,6 +1,6 @@
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolDispatchRecord.swift` | `ToolDispatchRecord`; Pre-execution call identity |
+// Blueprint: | `ToolDispatchRecord.swift` | Pre-execution call identity, result and whether a thought can read it back |
 
 public struct ToolDispatchRecord: Sendable {
     public let id: String?
@@ -8,18 +8,21 @@ public struct ToolDispatchRecord: Sendable {
     public let input: [String: JSONValue]
     public let ranCall: (tool: String, input: [String: JSONValue])
     public let result: JSONValue
+    package let allowsReadBack: Bool
 
     public init(
         id: String? = nil,
         name: String,
         input: [String: JSONValue],
         ranCall: (tool: String, input: [String: JSONValue]),
-        result: JSONValue
+        result: JSONValue,
+        allowsReadBack: Bool = false
     ) {
         self.id = id
         self.name = name
         self.input = input
         self.ranCall = ranCall
         self.result = result
+        self.allowsReadBack = allowsReadBack
     }
 }

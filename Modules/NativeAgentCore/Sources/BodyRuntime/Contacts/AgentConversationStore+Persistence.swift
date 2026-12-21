@@ -7,7 +7,7 @@ import PersistenceCore
 import MacNerves
 import MindCore
 import SenseCore
-// Blueprint: | `AgentConversationStore+Persistence.swift` | Conversation persistence passes each new send's steering to its experience birth |
+// Blueprint: | `AgentConversationStore+Persistence.swift` | Atomic conversation saves, indexed queue and release transitions, changed sends and birth steering |
 
 extension AgentConversationStore {
     func reconcileDeniedApprovals(_ rows: inout [AgentConversationRecord]) throws -> Bool {
@@ -146,10 +146,25 @@ extension AgentConversationStore {
     }
     func save(_ rows: [AgentConversationRecord], committed: [AgentConversationRecord],
               birth: (id: String, sources: [String])? = nil) throws {
+        guard rows != committed else { return }
         let previous = try normalizing(committed)
+        let byID = Dictionary(uniqueKeysWithValues: committed.indices.map { (committed[$0].id, $0) })
         var rows = rows
+        var changes = ConversationChanges(previous: SnapshotTailOpLog.fileStamp(fileURL))
+        var released = false
         for index in rows.indices {
-            guard let old = previous.first(where: { $0.id == rows[index].id }) else { continue }
+            let row = rows[index]
+            let prior = byID[row.id]
+            let original = prior.map { committed[$0] }
+            guard original != row else { continue }
+            changes.rows.insert(row.id)
+            for (send, obligations) in row.settledObligations ?? [:] where obligations["accept"] != nil
+                && (original?.agent != row.agent || original?.settledObligations?[send]?["accept"] != obligations["accept"]) {
+                changes.deliveries.insert(send)
+            }
+            if original?.exchanges != row.exchanges { try AgentConversationExchange.validate(row.exchanges, file: fileURL) }
+            guard let prior else { continue }
+            let old = previous[prior]
             func settle(_ id: String, key: String, accepted: Bool, reason: ObligationPhase.LetGo) {
                 var obligation = Experience.Obligation(to: "conversation:" + old.id)
                 obligation.phase = accepted ? .accepted : .letGo
@@ -166,11 +181,7 @@ extension AgentConversationStore {
                     for key in ["accept", "answer"] { settle(item.id, key: key, accepted: false, reason: .cancelled) }
                 }
             }
-        }
-        for row in rows { try AgentConversationExchange.validate(row.exchanges, file: fileURL) }
-        var released = false
-        for index in rows.indices where rows[index].agent.hasPrefix("peer:") {
-            guard let old = previous.first(where: { $0.id == rows[index].id }) else { continue }
+            guard rows[index].agent.hasPrefix("peer:") else { continue }
             let kept = Set((rows[index].exchanges ?? []).map(\.id) + (rows[index].releasing ?? []).map(\.id))
             let letGo = (old.exchanges ?? []).filter { !kept.contains($0.id) }
             if !letGo.isEmpty { rows[index].releasing = (rows[index].releasing ?? []) + letGo; released = true }
@@ -182,9 +193,8 @@ extension AgentConversationStore {
         guard data.count <= 50 * 1024 * 1024 else {
             throw Failure(message: "Saved conversations exceed their storage limit; existing records were preserved.")
         }
-        guard data != (try encoder.encode(committed)) else { return }
-        try DurableFiles.writeDataAtomicDurable(data, to: fileURL)
-        recordExperiences(rows, birth: birth)
+        let revision = try DurableFiles.writeDataAtomicDurable(data, to: fileURL, trackingRevision: true)
+        recordExperiences(rows, changes: changes, revision: revision, birth: birth)
         do { try AgentConversationLiveStore(dataRoot: root).merge([], records: rows) }
         catch {
             RepairOwed.owe(root, id: "conversation-live", kind: .act,

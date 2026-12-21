@@ -36,8 +36,4 @@ public final class BrowserActiveRunRegistry {
         entry.cancel()
         return true
     }
-
-    public func contains(runID: String) -> Bool {
-        entries[runID] != nil
-    }
 }

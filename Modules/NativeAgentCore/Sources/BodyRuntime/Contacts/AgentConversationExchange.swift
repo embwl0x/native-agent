@@ -26,6 +26,7 @@ public struct AgentConversationExchange: Codable, Sendable, Equatable {
     var replyEvidenceID: String?
     public var firstActivityAt: Date?
     public var approvalId: String?
+    var replaces: String?
 
     package init(id: String,
                  sentAt: Date,

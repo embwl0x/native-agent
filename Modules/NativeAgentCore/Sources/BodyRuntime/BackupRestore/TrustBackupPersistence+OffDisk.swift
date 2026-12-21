@@ -9,10 +9,10 @@ import MindCore
 import SenseCore
 import NativeAgentCore
 import Synchronization
-// Blueprint: | `TrustBackupPersistence+OffDisk.swift` | Credential-filtered coherent copies, experiences and cognition from snapshots taken at one instant; a settled commit writes the completion record, and freshness and retention count verified copies by capture time and keep unreadable ones. |
+// Blueprint: | `TrustBackupPersistence+OffDisk.swift` | Credential-filtered snapshots, checked archive publication and retention, and read-only recognition of existing folder backups |
 
 public struct OffDiskCopyReading: Sendable {
-    public let newest: (url: URL, capturedAt: Date)?
+    public let newest: (url: URL, capturedAt: Date, identity: String?)?
     public let unreadable: [String]
 
     public var words: String {
@@ -27,12 +27,6 @@ public struct OffDiskCopyReading: Sendable {
     }
 }
 
-enum OffDiskEvidence: Sendable {
-    case verified(Date)
-    case invalid
-    case unreadable(String)
-}
-
 struct OffDiskRetentionFailure: LocalizedError {
     let copy: String
     let capturedAt: String
@@ -45,17 +39,16 @@ struct OffDiskRetentionFailure: LocalizedError {
 extension TrustBackupPersistence {
     private static let offDiskBackupKeepCount = 14
     private static let offDiskCompletionRecord = "completion.json"
-    private static let offDiskManifestByteLimit = 64 * 1024 * 1024
-    private static let offDiskEvidenceMemory = Mutex<[String: OffDiskEvidence]>([:])
+    static let offDiskManifestByteLimit = 64 * 1024 * 1024
     private static let offDiskExperienceRecord = "experiences/experiences.sqlite"
     private static let offDiskOwedExperienceWrites = "experiences/owed_writes.jsonl"
     private static let offDiskCognitionRecord = "cognition/cognition.sqlite"
 
-    private static func offDiskBackupFolderFormatter() -> DateFormatter {
+    private static func offDiskBackupFolderFormatter(archived: Bool = false) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        formatter.dateFormat = archived ? "yyyy-MM-dd-HHmmss-SSS" : "yyyy-MM-dd-HHmmss"
         return formatter
     }
 
@@ -65,62 +58,161 @@ extension TrustBackupPersistence {
             .appendingPathComponent("NativeAgent-Backups", isDirectory: true)
     }
 
+    private struct OffDiskFolder {
+        let url: URL
+        let date: Date
+        let archived: Bool
+    }
+
     public static func offDiskCopies(in parent: URL) throws -> OffDiskCopyReading {
-        var newest: (url: URL, capturedAt: Date)?
         var unreadable: [String] = []
         for folder in try Self.offDiskFolders(in: parent) {
-            switch Self.offDiskEvidence(folder.url) {
-            case .verified(let capturedAt):
-                if newest.map({ capturedAt > $0.capturedAt }) ?? true { newest = (folder.url, capturedAt) }
-            case .unreadable(let reason): unreadable.append("\(folder.url.lastPathComponent) (\(reason))")
-            case .invalid: break
+            do {
+                if folder.archived {
+                    if let record = try Self.archiveEvidence(folder) {
+                        return OffDiskCopyReading(newest: (folder.url, folder.date, record.identitySHA256), unreadable: unreadable)
+                    }
+                } else if try Self.legacyEvidence(folder) {
+                    return OffDiskCopyReading(newest: (folder.url, folder.date, nil), unreadable: unreadable)
+                }
+                unreadable.append("\(folder.url.lastPathComponent) (invalid evidence)")
+            } catch {
+                unreadable.append("\(folder.url.lastPathComponent) (\(error.localizedDescription))")
             }
         }
-        return OffDiskCopyReading(newest: newest, unreadable: unreadable)
+        return OffDiskCopyReading(newest: nil, unreadable: unreadable)
     }
 
-    static func offDiskEvidence(_ folder: URL) -> OffDiskEvidence {
-        if let known = Self.offDiskEvidenceMemory.withLock({ $0[folder.path] }) { return known }
-        let evidence: OffDiskEvidence
-        do { evidence = try Self.readOffDiskEvidence(folder) }
-        catch { return .unreadable(error.localizedDescription) }
-        Self.offDiskEvidenceMemory.withLock { $0[folder.path] = evidence }
-        return evidence
+    private struct CheckedArchive: Sendable {
+        let generation: PhysiologySelfWriteRegistry.FileGeneration
+        let record: OffDiskArchive
     }
 
-    private static func readOffDiskEvidence(_ folder: URL) throws -> OffDiskEvidence {
+    private static let checkedArchives = Mutex<[String: CheckedArchive]>([:])
+    private static let verifiedLegacy = Mutex<[String: Date]>([:])
+
+    static func lastVerifiedOffDisk(in parent: URL) -> (url: URL, capturedAt: Date, identity: String?)? {
+        let archives = checkedArchives.withLock { $0 }
+        let folders = verifiedLegacy.withLock { $0 }
+        let candidates = archives.compactMap { path, item -> (URL, Date, String?)? in
+            let folder = URL(fileURLWithPath: path, isDirectory: false).deletingLastPathComponent()
+            guard folder.deletingLastPathComponent().path == parent.path,
+                  let at = NativeTimestampFormat.parseISO8601FractionalFirst(item.record.capturedAt) else { return nil }
+            return (folder, at, item.record.identitySHA256)
+        }
+        var latest = candidates.max { $0.1 < $1.1 }
+        for (path, at) in folders where at > (latest?.1 ?? .distantPast) {
+            let folder = URL(fileURLWithPath: path, isDirectory: true)
+            if folder.deletingLastPathComponent().path == parent.path { latest = (folder, at, nil) }
+        }
+        return latest
+    }
+
+    static func cloudStatus(of folder: URL, archived: Bool) -> String {
+        do {
+            try requireRegularDirectory(folder)
+            let urls = archived ? [folder, folder.appendingPathComponent(OffDiskArchive.filename),
+                                   folder.appendingPathComponent(offDiskCompletionRecord)] : [folder]
+            let flags = try urls.map { url in
+                try url.resourceValues(forKeys: [.isHiddenKey, .ubiquitousItemIsUploadingKey,
+                    .ubiquitousItemIsUploadedKey, .ubiquitousItemUploadingErrorKey])
+            }
+            let visibility = flags.contains { $0.isHidden == true } ? ", hidden in Finder" : ""
+            let scope = archived ? "iCloud" : "iCloud folder only"
+            if flags.contains(where: { $0.ubiquitousItemUploadingError != nil }) { return scope + " upload error" + visibility }
+            if flags.contains(where: { $0.ubiquitousItemIsUploading == true }) { return scope + " uploading" + visibility }
+            if flags.allSatisfy({ $0.ubiquitousItemIsUploaded == true }) { return scope + " uploaded" + visibility }
+            return scope + " upload unconfirmed" + visibility
+        } catch {
+            return "iCloud status unavailable"
+        }
+    }
+
+    private static func archiveReceipt(_ folder: OffDiskFolder) throws -> OffDiskArchive? {
+        guard let bytes = try Self.offDiskEvidenceBytes(folder.url.appendingPathComponent(Self.offDiskCompletionRecord), limit: 4_096),
+              let record = try? JSONDecoder().decode(OffDiskArchive.self, from: bytes),
+              UUID(uuidString: record.snapshot) != nil,
+              let date = NativeTimestampFormat.parseISO8601FractionalFirst(record.capturedAt),
+              abs(date.timeIntervalSince(folder.date)) < 0.0005,
+              Self.isValidSHA256(record.manifestSHA256), Self.isValidSHA256(record.identitySHA256),
+              Self.isValidSHA256(record.archiveSHA256), record.sizeBytes > 0,
+              let info = try VerifiedPath.entryMetadata(folder.url.appendingPathComponent(OffDiskArchive.filename)),
+              info.st_mode & S_IFMT == S_IFREG, info.st_size == record.sizeBytes else { return nil }
+        return record
+    }
+
+    private static func archiveEvidence(_ folder: OffDiskFolder) throws -> OffDiskArchive? {
+        let url = folder.url.appendingPathComponent(OffDiskArchive.filename)
+        guard let record = try Self.archiveReceipt(folder),
+              let checked = try Self.checkedArchive(url, record: record) else { return nil }
+        checkedArchives.withLock { $0[url.path] = checked }
+        return record
+    }
+
+    private static func checkedArchive(_ url: URL, record: OffDiskArchive) throws -> CheckedArchive? {
+        guard let info = try VerifiedPath.entryMetadata(url), info.st_mode & S_IFMT == S_IFREG,
+              info.st_size == record.sizeBytes else { return nil }
+        try VolumeIO.requireReadyForReading(url)
+        let generation = PhysiologySelfWriteRegistry.FileGeneration.from(info)
+        if let known = checkedArchives.withLock({ $0[url.path] }), known.generation == generation, known.record == record {
+            return known
+        }
+        let handle = try DurableFiles.openRegularFeed(url)
+        defer { try? handle.close() }
+        func sameFile(_ other: stat) -> Bool {
+            other.st_mode & S_IFMT == S_IFREG && info.st_dev == other.st_dev
+                && info.st_ino == other.st_ino && info.st_gen == other.st_gen && info.st_size == other.st_size
+                && info.st_mtimespec.tv_sec == other.st_mtimespec.tv_sec
+                && info.st_mtimespec.tv_nsec == other.st_mtimespec.tv_nsec
+        }
+        var opened = stat()
+        guard unsafe fstat(handle.fileDescriptor, &opened) == 0, sameFile(opened) else {
+            throw backupError(code: 409, "The off-disk archive changed as it opened.")
+        }
+        guard try fileDigest(handle) == (record.sizeBytes, record.archiveSHA256) else { return nil }
+        guard let after = try VerifiedPath.entryMetadata(url), sameFile(after) else {
+            throw backupError(code: 409, "The off-disk archive changed while checking its bytes.")
+        }
+        return CheckedArchive(generation: PhysiologySelfWriteRegistry.FileGeneration.from(after), record: record)
+    }
+
+    private static func legacyEvidence(_ entry: OffDiskFolder) throws -> Bool {
+        let folder = entry.url
+        if verifiedLegacy.withLock({ $0[folder.path] != nil }) { return true }
         guard let recordData = try Self.offDiskEvidenceBytes(folder.appendingPathComponent(Self.offDiskCompletionRecord), limit: 4_096),
               case .object(let record)? = try? JSONValue.parse(recordData),
               case .string(let snapshot)? = record["snapshot"],
               case .string(let digest)? = record["manifestSHA256"],
               case .string(let capturedAt)? = record["capturedAt"],
-              let date = ISO8601DateFormatter().date(from: capturedAt),
+              ISO8601DateFormatter().date(from: capturedAt) == entry.date,
               let manifestData = try Self.offDiskEvidenceBytes(folder.appendingPathComponent("manifest.json"),
                                                                limit: Self.offDiskManifestByteLimit),
               SHA256Hex.of(manifestData) == digest,
               case .object(let manifest)? = try? JSONValue.parse(manifestData),
               manifest["kind"] == .string("offdisk_backup"), manifest["id"] == .string(snapshot),
               manifest["createdAt"] == .string(capturedAt),
-              case .array(let listed)? = manifest["files"] else { return .invalid }
+              case .array(let listed)? = manifest["files"] else { return false }
         var expected: [String: Int64] = [:]
         for value in listed {
             guard case .object(let file) = value, case .string(let path)? = file["path"],
-                  case .int(let size)? = file["sizeBytes"] else { return .invalid }
+                  case .int(let size)? = file["sizeBytes"] else { return false }
             expected[path] = size
         }
         let dataDir = folder.appendingPathComponent("data", isDirectory: true)
-        guard try Self.offDiskEntryMode(dataDir) == S_IFDIR else { return .invalid }
+        guard try Self.offDiskEntryMode(dataDir) == S_IFDIR else { return false }
         let root = dataDir.standardizedFileURL.path
         var found: [String: Int64] = [:]
         for item in try Self.backupEntries(in: dataDir) where !item.lastPathComponent.hasSuffix(".lock") {
             let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
             if values.isDirectory == true, values.isSymbolicLink != true { continue }
-            guard let relative = NativeAgentWorkspaceRoot.relativePath(item.standardizedFileURL.path, under: root) else { return .invalid }
+            guard let relative = NativeAgentWorkspaceRoot.relativePath(item.standardizedFileURL.path, under: root) else { return false }
             if item.lastPathComponent == ".DS_Store", expected[relative] == nil { continue }
-            guard values.isRegularFile == true, values.isSymbolicLink != true, let size = values.fileSize else { return .invalid }
+            guard values.isRegularFile == true, values.isSymbolicLink != true, let size = values.fileSize else { return false }
             found[relative] = Int64(size)
         }
-        return found == expected ? .verified(date) : .invalid
+        guard found == expected else { return false }
+        verifiedLegacy.withLock { $0[folder.path] = entry.date }
+        return true
     }
 
     private static func offDiskEntryMode(_ url: URL) throws -> mode_t? {
@@ -147,21 +239,22 @@ extension TrustBackupPersistence {
         return try VolumeIO.contents(of: url, options: [.mappedIfSafe])
     }
 
-    private static func offDiskFolders(in parent: URL) throws -> [(url: URL, date: Date)] {
+    private static func offDiskFolders(in parent: URL) throws -> [OffDiskFolder] {
         guard try Self.pathEntryExists(parent) else { return [] }
-        let formatter = Self.offDiskBackupFolderFormatter()
+        try Self.requireRegularDirectory(parent)
+        let legacy = Self.offDiskBackupFolderFormatter()
+        let archive = Self.offDiskBackupFolderFormatter(archived: true)
         return try FileManager.default.contentsOfDirectory(
-            at: parent,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        ).compactMap { url -> (url: URL, date: Date)? in
+            at: parent, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: []
+        ).compactMap { url -> OffDiskFolder? in
             let name = url.lastPathComponent
-            guard name.hasPrefix("auto-"),
-                  name.count == "auto-yyyy-MM-dd-HHmmss".count,
-                  let date = formatter.date(from: String(name.dropFirst("auto-".count))),
+            let archived = name.count == "auto-yyyy-MM-dd-HHmmss-SSS".count
+            let formatter = archived ? archive : legacy
+            let stamp = String(name.dropFirst("auto-".count))
+            guard name.hasPrefix("auto-"), let date = formatter.date(from: stamp), formatter.string(from: date) == stamp,
                   let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
                   values.isDirectory == true, values.isSymbolicLink != true else { return nil }
-            return (url, date)
+            return OffDiskFolder(url: url, date: date, archived: archived)
         }.sorted { $0.date > $1.date }
     }
 
@@ -172,68 +265,53 @@ extension TrustBackupPersistence {
         now: Date = Date()
     ) async throws -> URL {
         let fm = FileManager.default
-        let iCloudDrive = parent.deletingLastPathComponent()
-        let name = "auto-" + Self.offDiskBackupFolderFormatter().string(from: now)
-        let destination = parent.appendingPathComponent(name, isDirectory: true)
-        try await VolumeIO.run {
-            guard try Self.pathEntryExists(iCloudDrive) else {
-                throw Self.backupError(code: 503, "iCloud Drive is not available at \(iCloudDrive.path); no off-disk backup was written.")
-            }
-            if try !Self.pathEntryExists(parent) {
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
-            }
-            guard try !Self.pathEntryExists(destination) else {
-                throw Self.backupError(code: 409, "Off-disk backup \(name) already exists.")
-            }
+        let capturedAt = NativeTimestampFormat.fractionalZulu(now)
+        guard let capture = NativeTimestampFormat.parseISO8601FractionalFirst(capturedAt) else {
+            throw Self.backupError(code: 500, "Invalid backup time.")
         }
-        let staging = fm.temporaryDirectory
-            .appendingPathComponent("NativeAgent-offdisk-\(UUID().uuidString.lowercased())", isDirectory: true)
-        let partial = parent.appendingPathComponent(".\(name).partial", isDirectory: true)
-        var copyQueued = false
-        defer { if !copyQueued { try? fm.removeItem(at: staging) } }
+        let name = "auto-" + Self.offDiskBackupFolderFormatter(archived: true).string(from: capture)
+        let destination = parent.appendingPathComponent(name, isDirectory: true)
         let snapshot = UUID().uuidString.lowercased()
-        let capturedAt = ISO8601DateFormatter().string(from: now)
+        let work = fm.temporaryDirectory.appendingPathComponent("NativeAgent-offdisk-\(snapshot)", isDirectory: true)
+        let staging = work.appendingPathComponent("stage", isDirectory: true)
+        let publication = work.appendingPathComponent(name, isDirectory: true)
+        let archive = publication.appendingPathComponent(OffDiskArchive.filename)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var publishing = false
+        defer { if !publishing { try? fm.removeItem(at: work) } }
         let files = try await Self.writeBackupSnapshot(
-            id: snapshot,
-            reason: reason,
-            createdAt: capturedAt,
-            dataRoot: root,
-            into: staging,
-            offDisk: true
+            id: snapshot, reason: reason, createdAt: capturedAt, dataRoot: root, into: staging, offDisk: true
         ).files
         try Task.checkCancellation()
-        copyQueued = true
+        try fm.createDirectory(at: publication, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let record = try Self.packOffDiskArchive(from: staging, to: archive, files: files, snapshot: snapshot, capturedAt: capturedAt)
+        try Task.checkCancellation()
+        publishing = true
         let retentionFailure = try await settle { () async throws -> String? in
-            try await VolumeIO.run(onFinish: {
-                do { try FileManager.default.removeItem(at: staging) }
+            try await VolumeIO.run(on: .archives, onFinish: {
+                do { try FileManager.default.removeItem(at: work) }
                 catch { NSLog("[OffDiskBackup] staging cleanup unavailable: %@", error.localizedDescription) }
             }) {
-                var committed = false
-                defer {
-                    if !committed, (try? Self.pathEntryExists(partial)) != false {
-                        do { try FileManager.default.removeItem(at: partial) }
-                        catch { NSLog("[OffDiskBackup] partial copy retained: %@", error.localizedDescription) }
-                    }
+                let fm = FileManager.default
+                try Self.requireRegularDirectory(parent.deletingLastPathComponent())
+                if try !Self.pathEntryExists(parent) {
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: false)
                 }
-                try FileManager.default.copyItem(at: staging, to: partial)
-                guard try Self.backupIntegrityFiles(in: partial.appendingPathComponent("data", isDirectory: true)) == files else {
-                    throw Self.backupError(code: 500, "Off-disk backup copy does not match its manifest.")
+                try Self.requireRegularDirectory(parent)
+                guard let checked = try Self.checkedArchive(archive, record: record) else {
+                    throw Self.backupError(code: 500, "The off-disk archive does not match the bytes that were checked.")
                 }
-                let manifest = try Data(contentsOf: partial.appendingPathComponent("manifest.json"))
-                guard manifest.count <= Self.offDiskManifestByteLimit else {
-                    throw Self.backupError(code: 413, "Off-disk manifest is \(manifest.count) bytes, over the \(Self.offDiskManifestByteLimit)-byte evidence limit; no copy was committed.")
+                let completion = publication.appendingPathComponent(Self.offDiskCompletionRecord)
+                try Self.writeCodableJSON(record, to: completion)
+                guard let bytes = try Self.offDiskEvidenceBytes(completion, limit: 4_096),
+                      try JSONDecoder().decode(OffDiskArchive.self, from: bytes) == record else {
+                    throw Self.backupError(code: 500, "The off-disk completion record could not be verified.")
                 }
-                guard SHA256Hex.of(manifest) == SHA256Hex.of(try Data(contentsOf: staging.appendingPathComponent("manifest.json"))) else {
-                    throw Self.backupError(code: 500, "Off-disk backup manifest copy does not match the staged manifest.")
-                }
-                try Self.writeJSONValue(.object([
-                    "snapshot": .string(snapshot), "manifestSHA256": .string(SHA256Hex.of(manifest)), "capturedAt": .string(capturedAt),
-                ]), to: partial.appendingPathComponent(Self.offDiskCompletionRecord))
-                try FileManager.default.moveItem(at: partial, to: destination)
-                committed = true
+                try fm.moveItem(at: publication, to: destination)
+                checkedArchives.withLock { $0[destination.appendingPathComponent(OffDiskArchive.filename).path] = checked }
             }
             do {
-                try await VolumeIO.run { try Self.retainOffDiskCopies(in: parent, committed: destination) }
+                try await VolumeIO.run(on: .archives) { try Self.retainOffDiskCopies(in: parent, committed: destination) }
                 return nil
             } catch {
                 return error.localizedDescription
@@ -246,22 +324,19 @@ extension TrustBackupPersistence {
     }
 
     private static func retainOffDiskCopies(in parent: URL, committed: URL) throws {
-        var verified: [(url: URL, capturedAt: Date)] = []
-        var invalid: [URL] = []
-        for folder in try Self.offDiskFolders(in: parent) where folder.url.standardizedFileURL != committed.standardizedFileURL {
-            switch Self.offDiskEvidence(folder.url) {
-            case .verified(let capturedAt): verified.append((folder.url, capturedAt))
-            case .invalid: invalid.append(folder.url)
-            case .unreadable: continue
-            }
+        let intact = try Self.offDiskFolders(in: parent).filter { $0.archived && (try? Self.archiveReceipt($0)) != nil }
+        guard intact.count > offDiskBackupKeepCount,
+              intact.first?.url.standardizedFileURL == committed.standardizedFileURL else { return }
+        let surplus = intact.dropFirst(offDiskBackupKeepCount).reversed().map(\.url)
+        guard let oldest = try surplus.first(where: { folder in
+            let contents = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            return Set(contents).subtracting([".DS_Store"]) == [OffDiskArchive.filename, offDiskCompletionRecord]
+        }) else {
+            throw backupError(code: 409, "Older copies hold files NativeAgent did not write: "
+                + surplus.prefix(3).map(\.lastPathComponent).joined(separator: ", "))
         }
-        verified.sort { $0.capturedAt > $1.capturedAt }
-        let keep = Self.offDiskBackupKeepCount - 1
-        let removed = verified.dropFirst(keep).map(\.url) + invalid.dropFirst(max(0, keep - verified.count))
-        for folder in removed {
-            try FileManager.default.removeItem(at: folder)
-            Self.offDiskEvidenceMemory.withLock { $0[folder.path] = nil }
-        }
+        try FileManager.default.removeItem(at: oldest)
+        checkedArchives.withLock { $0[oldest.appendingPathComponent(OffDiskArchive.filename).path] = nil }
     }
 
     static func convertSQLiteCopiesToRollbackJournal(in dataDir: URL) throws {

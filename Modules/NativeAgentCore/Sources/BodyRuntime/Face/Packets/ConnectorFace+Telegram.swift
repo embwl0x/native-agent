@@ -68,13 +68,13 @@ extension NativeAgentEngine {
         }
         let allowed = status.allowedChatIds.count + status.allowedUserIds.count
         var health = [
-            "Bot token " + (status.tokenConfigured ? "configured" : "missing"),
+            status.tokenConfigured ? "Bot token saved" : "No bot token yet",
             allowed == 0 ? "No allowed chat or user yet" : "\(allowed) allowed \(allowed == 1 ? "recipient" : "recipients")",
-            "Poller: " + (status.pollerEnabled ? "Running" : "Disabled"),
-            "Last update: " + (status.lastSeenUpdateId.map(String.init) ?? "None"),
+            status.pollerEnabled ? "Listening on Telegram" : "Not listening on Telegram",
+            "Last update received: " + moment(status.lastSeenAt),
             "Last reply: " + moment(status.lastReplyAt),
         ]
-        if let cleared = status.lastDiagnosticsClearedAt { health.append("Diagnostics cleared: " + moment(cleared)) }
+        if let cleared = status.lastDiagnosticsClearedAt { health.append("Records cleared: " + moment(cleared)) }
         var actions: [PartFace.Action] = [.init(id: "refresh", label: "Refresh", call: .init("telegram.refresh"))]
         if status.tokenConfigured && status.enabled && allowed > 0 {
             actions.append(.init(id: "test", label: "Send a test reply", call: .init("telegram.test")))
@@ -124,8 +124,9 @@ extension NativeAgentEngine {
         rows += modelRows
         if let voice = status.voiceTranscription {
             rows.append(.init(id: "telegram.voice", title: "Voice", detail: voice.enabled
-                ? "Allow speech recognition on this Mac to transcribe Telegram voice messages. Microphone access is not needed." : nil,
-                value: voice.enabled ? "\(voice.model) via \(voice.backend)" : "Disabled", symbol: "waveform",
+                ? "Allow speech recognition on this Mac to transcribe Telegram voice messages. Microphone access is not needed.\n"
+                    + "Transcribed with \(voice.model) via \(voice.backend)." : nil,
+                value: voice.enabled ? "On" : "Off", symbol: "waveform",
                 actions: voice.enabled ? [.init(id: "voice", label: "Set up Telegram voice", doors: ["mac"], call: .init("telegram.voice_setup"))]
                     : nil))
         }
@@ -144,6 +145,23 @@ extension NativeAgentEngine {
     }
 
     private func telegramRecordSections(_ status: TelegramPresentationSnapshot) -> [PartFace.Section] {
+        func said(_ raw: String?, _ fallback: String) -> String {
+            let words = (raw ?? fallback).replacingOccurrences(of: "_", with: " ")
+            return words.prefix(1).uppercased() + words.dropFirst()
+        }
+        func turnedAway(_ reason: String?) -> String {
+            switch reason {
+            case "not_allowlisted": "Not on the allowed list"
+            case "setup_sender_not_admitted": "Seen during setup"
+            case "allowlist_empty_fail_closed": "No one is allowed yet"
+            case "mention_required": "Not mentioned in the group"
+            case "unsupported_slash_command": "A command I don't know"
+            case "empty_or_non_text": "Nothing I could read"
+            case "no_message": "An update with no message"
+            case "chat_handler_not_configured": "Chat wasn't ready"
+            default: said(reason, "blocked")
+            }
+        }
         func hidden(_ total: Int, _ shown: Int, _ noun: String) -> String? {
             total > shown ? "\(total - shown) older \(noun) are not shown." : nil
         }
@@ -153,7 +171,7 @@ extension NativeAgentEngine {
                 ? "Replies I send over Telegram will be listed here." : "No readable reply records are available.", tone: .quiet))
         }
         replies += status.receipts.prefix(6).map { receipt -> PartFace.Row in
-            PartFace.Row(id: "telegram.reply:" + receipt.id, title: "\(receipt.kind ?? "reply") · chat \(receipt.chatId ?? "unknown")",
+            PartFace.Row(id: "telegram.reply:" + receipt.id, title: "\(said(receipt.kind, "reply")) to chat \(receipt.chatId ?? "unknown")",
                   detail: [receipt.replyPreview ?? receipt.textPreview ?? "",
                            receipt.model.map { "\($0) / \(receipt.reasoningEffort ?? "default")" } ?? ""]
                       .filter { !$0.isEmpty }.joined(separator: "\n"), at: receipt.at)
@@ -166,7 +184,7 @@ extension NativeAgentEngine {
         }
         blocked += status.blocked.prefix(6).map { event -> PartFace.Row in
             let admit = event.chatId.flatMap { Int64($0) != nil && !allowedChats.contains($0) ? $0 : nil }
-            return PartFace.Row(id: "telegram.blocked:" + event.id, title: "\(event.reason ?? "blocked") · chat \(event.chatId ?? "unknown")",
+            return PartFace.Row(id: "telegram.blocked:" + event.id, title: "\(turnedAway(event.reason)) from chat \(event.chatId ?? "unknown")",
                          detail: event.textPreview, at: event.at,
                          actions: admit.map { [.init(id: "allow", label: "Allow chat ID " + $0, role: .primary,
                                                      call: .init("telegram.allow_chat", ["chat": .string($0)]))] })
@@ -183,7 +201,7 @@ extension NativeAgentEngine {
                 errors.append(.init(id: "telegram.errors-empty", title: "No readable Telegram errors are available.", tone: .quiet))
             }
             errors += status.errors.prefix(4).map { event -> PartFace.Row in
-                PartFace.Row(id: "telegram.error:" + event.id, title: event.context ?? "telegram", detail: event.error, at: event.at, tone: .failed)
+                PartFace.Row(id: "telegram.error:" + event.id, title: said(event.context, "Telegram"), detail: event.error, at: event.at, tone: .failed)
             }
             sections.append(.init(id: "telegram-errors", title: "Recent Telegram errors", style: .timeline,
                                   footer: hidden(status.errors.count, 4, "errors"), rows: errors, folded: true))

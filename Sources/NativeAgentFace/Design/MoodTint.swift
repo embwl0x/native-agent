@@ -82,15 +82,15 @@ enum MoodTintSpace {
     static let name = "moodTint.window"
 }
 
-struct MoodTintProseRectKey: PreferenceKey {
-    static let defaultValue: CGRect? = nil
-    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
-        value = nextValue() ?? value
-    }
+@MainActor
+@Observable
+final class MoodTintProse {
+    var rect: CGRect?
 }
 
 extension EnvironmentValues {
     @Entry var moodTintActive = false
+    @Entry var moodTintProse: MoodTintProse? = nil
 }
 
 extension View {
@@ -104,28 +104,31 @@ extension View {
 
 private struct MoodTintProseGuard: ViewModifier {
     @Environment(\.moodTintActive) private var moodTintActive
+    @Environment(\.moodTintProse) private var prose
+    @State private var held: CGRect?
     let columnWidth: CGFloat
     let visible: Bool
 
     func body(content: Content) -> some View {
-        content.background {
-            if visible, moodTintActive {
-                GeometryReader { geometry in
-                    let frame = geometry.frame(in: .named(MoodTintSpace.name))
-                    let insets = geometry.safeAreaInsets
-                    let width = min(columnWidth, frame.width)
-                    Color.clear.preference(
-                        key: MoodTintProseRectKey.self,
-                        value: CGRect(
-                            x: (frame.midX - width / 2 - 24).rounded(),
-                            y: (frame.minY + insets.top).rounded(),
-                            width: (width + 48).rounded(),
-                            height: max(0, frame.height - insets.top - insets.bottom).rounded()
-                        )
-                    )
-                }
+        let shown = visible && moodTintActive
+        let columnWidth = columnWidth
+        content
+            .onGeometryChange(for: CGRect.self) { geometry in
+                let frame = geometry.frame(in: .named(MoodTintSpace.name))
+                let insets = geometry.safeAreaInsets
+                let width = min(columnWidth, frame.width)
+                return CGRect(
+                    x: (frame.midX - width / 2 - 24).rounded(),
+                    y: (frame.minY + insets.top).rounded(),
+                    width: (width + 48).rounded(),
+                    height: max(0, frame.height - insets.top - insets.bottom).rounded()
+                )
+            } action: { rect in
+                held = rect
+                if shown { prose?.rect = rect }
             }
-        }
+            .onChange(of: shown, initial: true) { _, shown in prose?.rect = shown ? held : nil }
+            .onDisappear { prose?.rect = nil }
     }
 }
 
@@ -150,6 +153,7 @@ private struct MoodTintWindowPass: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var prose = MoodTintProse()
 
     private var samples: Bool {
         enabled && scheme == .dark && !reduceTransparency && contrast != .increased
@@ -168,16 +172,10 @@ private struct MoodTintWindowPass: ViewModifier {
     private func preferenceContent(_ content: Content) -> some View {
         content
             .environment(\.moodTintActive, level > 0)
+            .environment(\.moodTintProse, prose)
             .coordinateSpace(.named(MoodTintSpace.name))
-            .overlayPreferenceValue(MoodTintProseRectKey.self) { prose in
-                if level > 0 {
-                    MoodTintWeather.hue
-                        .opacity(MoodTintWeather.cap * level)
-                        .mask { mask(prose: prose) }
-                        .blendMode(.color)
-                        .allowsHitTesting(false)
-                        .ignoresSafeArea()
-                }
+            .overlay {
+                if level > 0 { MoodTintVeil(prose: prose, level: level) }
             }
             .background { MoodTintSampling(enabled: samples).allowsHitTesting(false) }
             .faceObservation(.key(.mood))
@@ -185,6 +183,20 @@ private struct MoodTintWindowPass: ViewModifier {
                 guard case .ready? = face?.state else { return nil }
                 return face?.warmth
             }, initial: true) { _, warmth in MoodTintWeather.shared.receive(warmth) }
+    }
+}
+
+private struct MoodTintVeil: View {
+    let prose: MoodTintProse
+    let level: Double
+
+    var body: some View {
+        MoodTintWeather.hue
+            .opacity(MoodTintWeather.cap * level)
+            .mask { mask(prose: prose.rect) }
+            .blendMode(.color)
+            .allowsHitTesting(false)
+            .ignoresSafeArea()
     }
 
     private func mask(prose: CGRect?) -> some View {

@@ -6,7 +6,8 @@ import NativeAgentShared
 struct SimpleShellView: View {
     enum Pane: Hashable { case agent, contact(String), helper(String) }
     @Environment(AppModel.self) private var appModel
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Binding var pane: Pane
     let shown: ShellRailRow
@@ -27,13 +28,12 @@ struct SimpleShellView: View {
             let work = WorkPaneState.shared
             let looked = inChat && !quietOffscreenRead && work.looksInPlace ? work.looked(in: drawnSession) : nil
             let showingChat = inChat && pane == .agent && looked == nil
-            ZStack {
+            ShellRoom {
                 SimpleChatLayout(visible: showingChat, held: chatSize.held) {
                     ChatView()
-                        .environment(\.chatPageIsVisible, showingChat && chatPageIsVisible)
+                        .faceStage(\.chatStage, shown: showingChat && chatPageIsVisible)
                         .opacity(showingChat ? 1 : 0)
                         .allowsHitTesting(showingChat)
-                        .disabled(!showingChat)
                         .accessibilityHidden(!showingChat)
                         .accessibilityElement(children: showingChat ? .contain : .ignore)
                         .onGeometryChange(for: CGSize.self) { $0.size } action: { [chatSize] size in chatSize.held = size }
@@ -52,7 +52,6 @@ struct SimpleShellView: View {
                 }
                 ShellPlacePage(shown: shown, select: select)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .faceObservation(.key(.contacts))
         .faceObservation(.key(.helpers))
@@ -79,9 +78,10 @@ private struct SimpleChatLayout: Layout {
     let held: CGSize?
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }, height = proposal.height.flatMap { $0.isFinite ? $0 : nil }
+        if let width, let height { return CGSize(width: width, height: height) }
         if visible, let chat = subviews.first { return chat.sizeThatFits(proposal) }
-        return CGSize(width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0,
-                      height: proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? 0)
+        return CGSize(width: width ?? 0, height: height ?? 0)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

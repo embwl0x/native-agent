@@ -44,7 +44,7 @@ extension TelegramPollLoop {
             savedDelivery: claim.assistantDelivery)
         return .init(progress: { event in
             if case .delta(let text) = event { await driver.onDelta(text) }
-        }, finish: {
+        }, finish: { _ in
             await driver.stop()
             await turnCoordinator.endUpdateProcessing(updateID)
             do {

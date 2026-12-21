@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `SessionHistoryTail.swift` | Whole-turn checkpoints from the admitted replay and its row sizes: the held boundary, half-budget steps past it, then the residual released at once. |
+// Blueprint: | `SessionHistoryTail.swift` | Locate the held whole-turn boundary before projecting messages. Compute half-budget checkpoints and final release only when the request needs a cut |
 
 struct SessionTranscriptError: LocalizedError, Sendable {
     let errorDescription: String?
@@ -15,33 +15,27 @@ package struct SessionHistoryTail: Sendable {
         package let threshold: Int
     }
     private let admission: SessionHistoryMessages.Admission
-    private let prefixCharacters: [Int]
     private let starts: [Int]
     package var rowCount: Int { admission.renderables.count }
-    package var characters: Int { prefixCharacters[rowCount] }
 
-    package init(_ admission: SessionHistoryMessages.Admission, rowCharacters: [String: Int]) {
+    package init(_ admission: SessionHistoryMessages.Admission) {
         self.admission = admission
-        var prefix = [0]
-        for (index, entry) in admission.renderables.enumerated() {
-            prefix.append(prefix[index] + (rowCharacters[entry.row.historyIdentity] ?? 0))
-        }
-        prefixCharacters = prefix
-        var starts = Self.turnStarts(admission.renderables.map(\.row))
-        if !admission.renderables.isEmpty { starts.append(admission.renderables.count) }
+        let shapes = admission.renderables.lazy.map { (role: $0.role, isTool: $0.isTool, run: $0.boundaryRunID) }
+        var starts = Self.turnStarts(shapes)
+        if admission.heldRows > 0 { starts.append(admission.heldRows) }
         self.starts = starts
     }
 
-    static func turnStarts(_ rows: [SessionHistoryPromptRenderer.Renderable]) -> [Int] {
+    static func turnStarts(_ rows: some Collection<(role: String, isTool: Bool, run: String?)>) -> [Int] {
         var runEnds: [String: Int] = [:]
         for (index, row) in rows.enumerated() {
-            if let run = row.runId, !run.isEmpty { runEnds[run] = index }
+            if let run = row.run, !run.isEmpty { runEnds[run] = index }
         }
         var starts: [Int] = []
         var heldThrough = -1
         for (index, row) in rows.enumerated() {
             if index > 0, index > heldThrough, row.role == "user", !row.isTool { starts.append(index) }
-            if let run = row.runId, let end = runEnds[run] { heldThrough = max(heldThrough, end) }
+            if let run = row.run, let end = runEnds[run] { heldThrough = max(heldThrough, end) }
         }
         return starts
     }
@@ -62,12 +56,14 @@ package struct SessionHistoryTail: Sendable {
     }
 
     package func boundary(at identity: String?) -> Int? {
-        guard let identity, let index = admission.renderables.firstIndex(where: { $0.row.historyIdentity == identity }) else { return nil }
+        guard let identity, let index = admission.renderables.firstIndex(where: { $0.historyIdentity == identity }) else { return nil }
         return index == 0 ? 0 : starts.first { $0 >= index }
     }
 
-    package func checkpoints(halfBudgetCharacters: Int, after anchor: Int = 0) -> [Checkpoint] {
+    private func checkpoints(halfBudgetCharacters: Int, after anchor: Int) -> [Checkpoint] {
         precondition(halfBudgetCharacters > 0)
+        guard anchor < rowCount else { return [] }
+        let prefixCharacters = SessionHistoryMessages.prefixCharacters(admission)
         let base = prefixCharacters[anchor]
         var checkpoints: [Checkpoint] = []
         var crossed = 0
@@ -99,10 +95,15 @@ package struct SessionHistoryTail: Sendable {
     package func fittingCheckpoints(halfBudgetCharacters: Int, maximumRetainedCharacters: Double,
                                    after anchor: Int = 0) -> ArraySlice<Checkpoint> {
         let candidates = checkpoints(halfBudgetCharacters: halfBudgetCharacters, after: anchor)
-        guard let first = candidates.firstIndex(where: { Double(characters - $0.characters) <= maximumRetainedCharacters }) else {
+        guard let total = candidates.last?.characters,
+              let first = candidates.firstIndex(where: { Double(total - $0.characters) <= maximumRetainedCharacters }) else {
             return candidates.suffix(1)
         }
         return candidates[first...]
+    }
+
+    package func runs(from row: Int) -> Set<String> {
+        Set(admission.renderables.dropFirst(row).lazy.compactMap { $0.replayed.isEmpty ? nil : $0.runId })
     }
 
     package func project(after checkpoint: Checkpoint) -> SessionHistoryMessages.Result {
@@ -110,6 +111,6 @@ package struct SessionHistoryTail: Sendable {
     }
 
     package func project(from row: Int) -> SessionHistoryMessages.Result {
-        SessionHistoryMessages.project(.init(renderables: Array(admission.renderables.dropFirst(row))))
+        SessionHistoryMessages.project(admission.renderables.dropFirst(row))
     }
 }

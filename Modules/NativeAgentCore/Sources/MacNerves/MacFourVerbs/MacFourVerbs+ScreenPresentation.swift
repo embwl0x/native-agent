@@ -203,6 +203,7 @@ extension MacFourVerbs {
         let joined = words.joined(separator: "_").replacingOccurrences(of: "-", with: "_")
         let head = isRightClick(raw) ? "click"
             : ["double_click", "doubleclick", "dbl_click"].contains(joined) ? "double_click"
+            : ["triple_click", "tripleclick"].contains(joined) ? "triple_click"
             : words.first.map { synonyms[$0] ?? $0 } ?? ""
         let direction: ScrollDirection = words.contains("up") ? .up
             : words.contains("left") ? .left : words.contains("right") ? .right : .down
@@ -258,8 +259,15 @@ extension MacFourVerbs {
             status: status)
     }
 
-    static func refusalWords(_ code: String) -> String {
+    static func refusalWords(_ code: String, sent: Int64? = nil) -> String {
         switch code {
+        case "focus_moved":
+            let landed = switch sent {
+            case 0?: "Nothing was sent."
+            case let count?: "\(count) input events went out before that."
+            case nil: "Some input may already have landed."
+            }
+            return "keyboard focus left the field I was aiming at, so I stopped. \(landed) Read the screen to see where focus is before typing again."
         case "window_not_key":
             return "another window has the keyboard right now, so the keystroke would have gone "
                 + "somewhere else — nothing was sent."
@@ -364,9 +372,9 @@ extension MacFourVerbs {
         if case .object(let output) = result.output {
             for key in ["reason", "detail", "effects", "note", "guidance", "message", "remedy", "blocked_by", "block_reason", "matched_name",
                 "bundle_identifier", "process_identifier",
-                        "posted_events", "requested_events_emitted", "recovery_events_emitted", "effects_may_have_occurred",
+                        "posted_events", "requested_events_emitted", "effects_may_have_occurred",
                         "ax_outcome", "ax_emission_attempted", "ax_cause", "ax_native_code", "ax_outcomes", "ax_readback", "ax_delivered",
-                        "menu_cleanup"] {
+                        "menu_cleanup", "cleanup_receipt"] {
                 detail[key] = output[key]
             }
         }
@@ -380,10 +388,9 @@ extension MacFourVerbs {
         if let operationId = result.operationId { detail["operationId"] = .string(operationId) }
         if let state = result.operationState { detail["operationState"] = .string(state.rawValue) }
         detail["verification"] = .string(MacControl.verificationState(action: result.action, result: result).rawValue)
-        detail["duration_ms"] = .int(Int64(result.durationMs))
         let output = object(result.output)
-        for key in ["status", "verified", "status_reason", "status_note", "verification_evidence", "verification_scope", "method", "requested_action",
-                    "hand_neutral", "text_value_verified", "intervened", "sheet_appeared", "modal_appeared", "modal"] {
+        for key in ["status", "verified", "status_reason", "status_note", "verification_evidence", "verification_scope", "method",
+                    "intervened", "sheet_appeared", "modal_appeared", "modal", "expectation"] {
             detail[key] = output[key]
         }
         if detail["status"] == .string("outcome_unknown"), let app {

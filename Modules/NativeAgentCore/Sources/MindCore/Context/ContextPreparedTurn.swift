@@ -31,6 +31,7 @@ public final class ContextPreparedTurn: Sendable {
     ) async -> Void)?
     private struct Feedback {
         var deliveryRecorded = false
+        var ambientRest = ContextSelector.AmbientRest()
         var associationPages: [String: (id: ContextAtomID, text: String, whole: Bool)] = [:]
         var deliveredSelections: Set<ContextAtomID> = []
         var memoryRecordProvenance: [String]?
@@ -40,7 +41,7 @@ public final class ContextPreparedTurn: Sendable {
         var read: Set<ContextAtomID> = []
         var pursued: Set<ContextAtomID> = []
     }
-    private let feedback = Mutex(Feedback())
+    private let feedback: Mutex<Feedback>
     private let deliveryHandler: (@Sendable ([ContextPacketItem]) async -> Void)?
     private let verifier: (@Sendable ([ContextStoredAtom]) async -> ContextTurnExclusion)?
 
@@ -53,6 +54,7 @@ public final class ContextPreparedTurn: Sendable {
         generation: ContextStoredGeneration,
         need: NeedSignal,
         turnTime: Date,
+        unpursued: [ContextAtomID: Double] = [:],
         budgetExpansion: ContextFlowBudgetExpansion? = nil,
         deliveryHandler: (@Sendable ([ContextPacketItem]) async -> Void)? = nil,
         feedbackHandler: (@Sendable (
@@ -70,6 +72,14 @@ public final class ContextPreparedTurn: Sendable {
         self.lease = lease
         self.generation = generation
         self.need = need
+        var state = Feedback()
+        let window = ContextSelectionConfiguration().memoryRestTurns
+        for (id, count) in unpursued where count > 0 {
+            let recent = (need.servedTurnsAgo[id] ?? .max) < window
+            let rest = max(recent ? 1 : 0, count.rounded())
+            if rest > 0 { state.ambientRest.exposures[id] = rest }
+        }
+        self.feedback = Mutex(state)
         self.turnTime = turnTime
         self.renderClock = ContextRenderClock(now: turnTime, calendar: MemoryRoot.calendar(in: .current))
         self.budgetExpansion = budgetExpansion
@@ -119,24 +129,23 @@ public final class ContextPreparedTurn: Sendable {
 
     package func openedAssociation(_ page: ContextExpansionResult) {
         guard !page.text.isEmpty, packet.associationPointers.contains(page.pointer) else { return }
-        feedback.withLock { state in
-            if !state.deliveredSelections.contains(page.pointer.atomID) {
-                state.associationPages[page.receipt.id] = (page.pointer.atomID, page.text, page.receipt.characterOffset == 0 && !page.truncated)
-            }
+        feedback.withLock {
+            $0.associationPages[page.receipt.id] = (page.pointer.atomID, page.text, page.receipt.characterOffset == 0 && !page.truncated)
         }
     }
 
-    package func associationBodies(in messages: [LLMMessage]) -> Set<ContextAtomID> {
+    package func associationPageReceipts(in messages: [LLMMessage]) -> Set<String> {
         let pages = feedback.withLock { $0.associationPages }
         guard !pages.isEmpty else { return [] }
-        var ids: Set<ContextAtomID> = []
+        var receipts: Set<String> = []
         func inspect(_ value: JSONValue) {
             switch value {
             case .object(let fields):
                 if let receipt = fields["receipt_id"]?.stringValue, let page = pages[receipt],
                    fields["text"] == .string(page.text), fields["atom_id"] == .string(page.id.rawValue) {
-                    ids.insert(page.id)
-                } else { fields.values.forEach(inspect) }
+                    receipts.insert(receipt)
+                }
+                fields.values.forEach(inspect)
             case .array(let items): items.forEach(inspect)
             default: break
             }
@@ -146,15 +155,26 @@ public final class ContextPreparedTurn: Sendable {
                 if let value = try? JSONValue.parse(Data(content.utf8)) { inspect(value) }
             }
         }
-        return ids
+        return receipts
+    }
+
+    package func recordAssociationDelivery(_ receipts: Set<String>) async {
+        let ids = feedback.withLock { state in
+            var ids: Set<ContextAtomID> = []
+            for receipt in receipts {
+                guard let page = state.associationPages.removeValue(forKey: receipt) else { continue }
+                if page.whole { state.read.insert(page.id) }
+                ids.insert(page.id)
+            }
+            return ids
+        }
+        await recordSelectionDelivery(ids)
     }
 
     package func recordSelectionDelivery(_ ids: Set<ContextAtomID>) async {
         let first = feedback.withLock { state in
             let first = ids.subtracting(state.deliveredSelections)
-            state.read.formUnion(state.associationPages.values.filter { $0.whole && first.contains($0.id) }.map { $0.id })
             state.deliveredSelections.formUnion(first)
-            state.associationPages = state.associationPages.filter { !first.contains($0.value.id) }
             return first
         }
         if !first.isEmpty { await feedbackHandler?(.selection, first.sorted(), [packet.receipt.id]) }
@@ -181,11 +201,19 @@ public final class ContextPreparedTurn: Sendable {
         await recordPursuit([atomID], evidenceID: receiptID)
     }
 
-    public func recordDelivery() async {
+    var ambientRest: ContextSelector.AmbientRest {
+        feedback.withLock { $0.ambientRest }
+    }
+
+    public func recordDelivery(standing: String = "") async {
+        let lines = Set(standing.split(whereSeparator: \.isNewline).map { line in
+            TextNormalization.lowercasedWithCollapsedWhitespace(String(line.drop(while: { $0.isWhitespace || $0 == "-" || $0 == "*" })))
+        })
         let first = feedback.withLock { state in
-            let first = !state.deliveryRecorded
+            guard !state.deliveryRecorded else { return false }
             state.deliveryRecorded = true
-            return first
+            state.ambientRest.standing = lines
+            return true
         }
         if first { await deliveryHandler?(packet.selectedItems) }
     }

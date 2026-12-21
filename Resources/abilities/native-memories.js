@@ -3,7 +3,7 @@
  "id":"native-memories", "kind":"ability", "version":1,
  "reach":{"capabilities":[],"readPaths":[],"hosts":[],"apps":[]},
  "face":{"projection":true},
- "record":{"description":"Draw the Memories page from the memory owner's packet: what I keep, what is waiting, what search found, what I let go, and every gap by name.","actions":[],"inputSchema":{"type":"object","required":["kept","waiting","rejected","misses","statusFailures","momentSource","clusters","keys"]}}
+ "record":{"description":"Draw the Memories page from the memory owner's packet: what I keep, what my hands learned, what is waiting, what search found, what I let go, and every gap by name.","actions":[],"inputSchema":{"type":"object","required":["kept","waiting","rejected","misses","statusFailures","momentSource","clusters","keys"]}}
 }
 */
 function face(input) {
@@ -34,9 +34,11 @@ function face(input) {
         const meta = [];
         if (memory.warning !== null) meta.push(memory.warning);
         if (memory.pinned && !inPinned) meta.push("Pinned");
-        if (memory.lifecycle === "graduated") meta.push("graduated → GROWTH");
+        if (memory.lifecycle === "graduated") meta.push("Now part of how I've grown");
         if (!memory.atReadable) meta.push("when, I'm not sure");
         const from = provenance(memory.source), roots = memory.roots, count = roots.length;
+        const kind = count && roots.every(root => root.how === "inferred") ? "I worked it out"
+            : count && roots.every(root => root.how === "told") && from.words !== "you said" ? "I was told" : from.words;
         const said = attributed(from.sentence, memory.from);
         if (said) meta.push(said);
         else if (count === 0) meta.push("I don't remember where this came from");
@@ -46,7 +48,7 @@ function face(input) {
         const told = count <= 3 ? lines : [lines[0], lines[count - 1], "+" + (count - 2) + " more"];
         const detail = (meta.length ? [meta.join(" · ")] : []).concat(told).join("\n");
         const id = "memory:" + memory.id, excerpt = line(memory.text, 96);
-        const row = {id, title: excerpt || "An empty note", detail, value: from.words, open: keys[id].open,
+        const row = {id, title: excerpt || "An empty note", detail, value: kind, open: keys[id].open,
             actions: [memory.pinned ? {id: "unpin", label: "Unpin"} : {id: "pin", label: "Pin to the top"}]};
         if (memory.at !== null) row.at = memory.at;
         if (memory.pinned) row.symbol = "pin.fill";
@@ -83,7 +85,12 @@ function face(input) {
     }
     const total = input.statusFailures.length === 0 && input.total !== null ? input.total : null;
     // A new install holds nothing: the page line says so once, and no count or empty note repeats it.
-    const nothing = input.kept.state === "available" && input.kept.memories.length === 0 && total === 0;
+    const hands = input.hands, learned = hands && hands.state === "available" ? hands.total : 0;
+    const choices = hands && hands.state === "available" ? hands.memories.map(memory => ({
+        id: memory.id, title: memory.title, detail: memory.detail, value: "From your actions", open: keys[memory.id].open
+    })) : [];
+    const nothing = input.kept.state === "available" && input.kept.memories.length === 0 && total === 0 && !learned
+        && (!hands || hands.state === "available");
 
     const sections = [];
     if (input.kept.state === "unavailable") sections.push(issue("kept", "Saved memories unavailable", input.kept.reason));
@@ -92,6 +99,8 @@ function face(input) {
         title: proposal.content, detail: proposal.kind === "correction" ? "Correction" : "Fact", at: proposal.createdAt, tone: "attention"}))));
     sections.push({id: "find", style: "list", rows: [{id: "search-field", title: "Search what I've kept",
         control: {text: input.query === null ? "" : input.query, placeholder: "At least three letters"}}]});
+    if (hands && hands.state === "unavailable") sections.push(issue("hands", "I couldn't read what my hands learned", hands.reason));
+    else sections.push(...list("hands", "What my hands learned", choices));
     if (input.search !== null) {
         const search = input.search;
         let rows = [];
@@ -101,10 +110,11 @@ function face(input) {
         }
         if (search.error !== null) rows.unshift({id: "search-error", title: "Search unavailable", detail: search.error, tone: "failed"});
         else if (search.loading || search.records === null) rows.push({id: "search-unread", title: "Search results have not arrived.", tone: "quiet"});
-        else if (!rows.length) rows.push({id: "search-empty", title: "Nothing I've kept matches that.", tone: "quiet"});
+        else if (!rows.length && !choices.length && (!hands || hands.state === "available")) rows.push({id: "search-empty", title: "Nothing I've kept matches that.", tone: "quiet"});
         const found = {id: "search", title: "What I found", style: "list", rows};
         if (search.resultQuery !== null) found.footer = "Results for ‘" + search.resultQuery + "’.";
-        sections.push(found, {id: "search-query", style: "list", rows: [{id: "search", title: "Search: “" + input.query + "”",
+        if (rows.length) sections.push(found);
+        sections.push({id: "search-query", style: "list", rows: [{id: "search", title: "Search: “" + input.query + "”",
             actions: [{id: "clear", label: "Show all memories"}]}]});
     } else if (input.kept.state === "available") {
         const all = ordered(input.kept.memories);
@@ -113,7 +123,7 @@ function face(input) {
         for (let at = 0; at < pinned.length; at += 256) sections.push({id: at ? "pinned:" + at : "pinned",
             title: at ? "Pinned, continued" : "Pinned", style: "list", rows: pinned.slice(at, at + 256).map(memory => memoryRow(memory, true))});
         if (recent.length) sections.push({id: "recent", title: "What I've kept", style: "list", rows: spans(recent)});
-        else if (!all.length && !nothing) sections.push({id: "empty", style: "note", rows: [{id: "empty", title: "It fills up as we talk."}]});
+        else if (!all.length && !nothing && !learned && total !== 0) sections.push({id: "empty", style: "note", rows: [{id: "empty", title: "It fills up as we talk."}]});
     }
     if (input.rejected.state === "unavailable") {
         sections.push({id: "rejected-error", style: "list", rows: [{id: "rejected-error", title: "Rejected history unavailable",
@@ -137,10 +147,10 @@ function face(input) {
     } else {
         sections.push(...list("misses", "Misses", input.misses.lessons.map(lesson => {
             const row = {id: "miss:" + lesson.lesson, title: lessonTitle(lesson.lesson),
-                value: lesson.thisWeek + " this week · " + lesson.lastWeek + " last week"};
+                value: lesson.thisWeek + " this week", detail: lesson.lastWeek + " last week."};
             if (lesson.latest !== null) {
                 const words = line(lesson.latest.text, 160);
-                if (words) row.detail = words;
+                if (words) row.detail = words + "\n" + row.detail;
                 row.at = lesson.latest.at;
             }
             return row;
@@ -158,11 +168,16 @@ function face(input) {
     else if (input.kept.state === "available") {
         const memories = input.kept.memories, pinned = memories.filter(memory => memory.pinned).length;
         const week = memories.filter(memory => memory.when === "today" || memory.when === "week").length;
+        const recalled = memories.filter(memory => memory.lifecycle !== "graduated").length;
         const head = total === null
-            ? memories.length + (memories.length === 1 ? " memory" : " memories") + " loaded · total unavailable"
+            ? "I've read " + memories.length + (memories.length === 1 ? " memory" : " memories") + " but can't count them all right now"
             : "I remember " + total + (total === 1 ? " thing" : " things")
-                + (memories.length !== total ? " · " + memories.length + " loaded" : "");
-        pageLine = head + " · " + pinned + " pinned · " + week + " this week.";
+                + (recalled !== total ? ", " + recalled + " shown here" : "");
+        pageLine = head + "; " + pinned + " pinned, " + week + " from this week.";
+        if (learned) {
+            const words = learned === 1 ? "one choice" : learned + " choices";
+            pageLine = (total === 0 ? "" : pageLine + " ") + "My hands remember " + words + ".";
+        }
     }
     return {title: "Memories", line: pageLine, sections};
 }

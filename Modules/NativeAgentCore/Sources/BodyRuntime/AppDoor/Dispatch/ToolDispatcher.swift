@@ -301,7 +301,7 @@ public struct ToolDispatcher: ToolDispatchClient {
                     owner: "abilities/\(id).js", instruction: "Repair and validate this ability's parameter declaration before offering it as an action.")
             }
             let schemaData = try JSONValue.object(schemaObject).serializedData(pretty: false)
-            let page: String? = if case .object(let face)? = row.fields["face"], case .string(let page)? = face["page"] { page } else { nil }
+            let page: String? = if case .object(let face)? = row.fields["face"], case .string(let page)? = face["page"] { AbilityStore.facePage(page) } else { nil }
             let action: String? = if case .object(let face)? = row.fields["face"], case .string(let action)? = face["action"] { action } else { nil }
             let permissions = row.permissions ?? []
             let reach = PermissionLaw.reach(ofPermissions: permissions)

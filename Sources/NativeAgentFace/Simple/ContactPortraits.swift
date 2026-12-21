@@ -2,11 +2,12 @@ import Foundation
 import AppKit
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `ContactPortraits.swift` | Finished portrait bytes and local initial tints; Clawd and helper tile drawing |
+// Blueprint: | `ContactPortraits.swift` | Finished portrait bytes decoded off main, the initial tint until then; Clawd and helper tile drawing |
 
 struct SimpleAvatar: View {
     let contact: FaceContact
-    var size: CGFloat = 30
+    var size = NativeAgentShellLayout.avatarSize
+    @State private var decoded: (bytes: Data, image: NSImage?)?
 
     private var tint: Color {
         let hue = contact.id.utf8.reduce(0.0) { ($0 * 31 + Double($1)).truncatingRemainder(dividingBy: 360) } / 360
@@ -14,13 +15,13 @@ struct SimpleAvatar: View {
     }
 
     var body: some View {
+        let held = contact.portrait.flatMap { DecodedImages.held($0) }
+        let own = held == nil ? contact.portrait.flatMap { bytes in decoded.flatMap { $0.bytes == bytes ? $0 : nil } } : nil
         Group {
-            if let bytes = contact.portrait {
-                if let image = NSImage(data: bytes) {
-                    Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-                } else {
-                    Image(systemName: "exclamationmark.triangle").help("The contact portrait could not be decoded.")
-                }
+            if let portrait = held ?? own?.image {
+                Image(nsImage: portrait).resizable().interpolation(.high).scaledToFit()
+            } else if own != nil {
+                Image(systemName: "exclamationmark.triangle").help("The contact portrait could not be decoded.")
             } else if contact.appBundleID == "com.anthropic.claudefordesktop" {
                 ClawdMark(size: size)
             } else {
@@ -34,6 +35,12 @@ struct SimpleAvatar: View {
         .clipShape(Circle())
         .overlay { Circle().strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5) }
         .accessibilityHidden(true)
+        .task(id: contact.portrait) {
+            guard let bytes = contact.portrait, DecodedImages.held(bytes) == nil else { return }
+            let image = await DecodedImages.image(bytes)
+            guard !Task.isCancelled else { return }
+            decoded = (bytes, image)
+        }
     }
 }
 
@@ -68,7 +75,7 @@ struct ClawdMark: View {
 }
 
 struct SimpleClockTile: View {
-    var size: CGFloat = 30
+    var size = NativeAgentShellLayout.avatarSize
     var symbol = "clock"
     var working = false
 
@@ -82,7 +89,7 @@ struct SimpleClockTile: View {
             .overlay {
                 Image(systemName: symbol)
                     .font(.system(size: size * 0.44, weight: .medium))
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
             }
             .frame(width: size, height: size)
             .overlay { if working { WorkingRim(cornerRadius: size * 0.27) } }

@@ -4,7 +4,7 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `SessionHistoryMessages.swift` | `admission`, `project`, `sealedCount`: the held messages no later row can join. |
+// Blueprint: | `SessionHistoryMessages.swift` | Project the held slice into adjacent roles and shared delivered identities. Measure individual rows in their replay form only for a budget cut |
 
 package enum SessionHistoryMessages {
     package struct Result: Sendable {
@@ -13,17 +13,16 @@ package enum SessionHistoryMessages {
             LLMMessage.inputCharacters(messages, system: nil, tools: [])
         }
         package let replayedRunIds: Set<String>
-        package var historyIdentities: Set<String> = []
-        package var rowCharacters: [String: Int] = [:]
+        package let historyIdentities: Set<String>
         package var contextWindow: String = "0:"
 
         package static let empty = Result(
-            messages: [], replayedRunIds: []
+            messages: [], replayedRunIds: [], historyIdentities: []
         )
     }
 
     package struct Admission: Sendable {
-        let renderables: [(row: SessionHistoryPromptRenderer.Renderable, body: String)]
+        let renderables: [SessionHistoryPromptRenderer.Renderable]
         package var heldRows: Int { renderables.count }
     }
 
@@ -34,88 +33,73 @@ package enum SessionHistoryMessages {
     ) async -> Admission? {
         admission(
             renderables: await SessionHistoryPromptRenderer.renderables(messages, dataRoot: dataRoot, cacheableOnly: false),
-            historyLimit: historyLimit, budget: budget
+            historyLimit: historyLimit
         )
     }
 
     package static func admission(
         renderables: [SessionHistoryPromptRenderer.Renderable],
-        historyLimit: Int,
-        budget: ContextBudgetPolicy.Resolved
+        historyLimit: Int
     ) -> Admission? {
-        guard max(0, historyLimit) > 0 else { return nil }
-        guard !renderables.isEmpty else { return nil }
-        return Admission(renderables: renderables.map { (row: $0, body: $0.replayed) })
+        guard historyLimit > 0, !renderables.isEmpty else { return nil }
+        return Admission(renderables: renderables)
     }
 
-    package static func project(
-        messages: [HistoryChatMessage], dataRoot: URL,
-        historyLimit: Int,
-        budget: ContextBudgetPolicy.Resolved
-    ) async -> Result {
-        guard let admission = await admission(
-            messages: messages, dataRoot: dataRoot,
-            historyLimit: historyLimit,
-            budget: budget
-        ) else { return .empty }
-        return project(admission)
+    private static func message(_ row: SessionHistoryPromptRenderer.Renderable) -> (role: LLMMessage.Role, text: String) {
+        if row.isTool || row.role == "assistant" { return (.assistant, row.replayed) }
+        if row.role == "user" { return (.user, row.replayedUserText) }
+        return (.user, "[\(row.role)] " + row.replayed)
     }
 
-    package static func project(
-        _ admission: Admission
-    ) -> Result {
-        let admitted = admission.renderables
-        guard !admitted.isEmpty else { return .empty }
+    static func prefixCharacters(_ admission: Admission) -> [Int] {
+        var widths: [String: Int] = [:]
+        widths.reserveCapacity(admission.heldRows)
+        for row in admission.renderables where !row.replayed.isEmpty {
+            widths[row.historyIdentity] = message(row).text.count
+        }
+        var prefix = [0]
+        prefix.reserveCapacity(admission.heldRows + 1)
+        for (index, row) in admission.renderables.enumerated() {
+            prefix.append(prefix[index] + (widths[row.historyIdentity] ?? 0))
+        }
+        return prefix
+    }
 
-        var out: [(role: LLMMessage.Role, texts: [String], identities: Set<String>)] = []
-        var rowCharacters: [String: Int] = [:]
+    static func project(_ admitted: ArraySlice<SessionHistoryPromptRenderer.Renderable>) -> Result {
+        guard let first = admitted.first else { return .empty }
+        var messages: [LLMMessage] = []
+        var groupRole: LLMMessage.Role?
+        var groupText = ""
+        var historyIdentities = Set<String>()
         var replayedRunIds = Set<String>()
 
-        func append(_ role: LLMMessage.Role, _ text: String, identity: String?) {
-            let identities: Set<String> = identity.map { [$0] } ?? []
-            if out.last?.role == role {
-                out[out.count - 1].texts.append(text)
-                out[out.count - 1].identities.formUnion(identities)
+        func finishGroup() {
+            if let groupRole { messages.append(LLMMessage(role: groupRole, content: [.text(groupText)])) }
+        }
+
+        for row in admitted where !row.replayed.isEmpty {
+            let (role, text) = message(row)
+            if groupRole == nil, role == .assistant {
+                messages.append(.user("[Earlier conversation; your retained replies and call results follow.]"))
+            }
+            if !row.isTool, row.role == "user", let runId = row.runId { replayedRunIds.insert(runId) }
+            historyIdentities.insert(row.historyIdentity)
+            if role == groupRole {
+                groupText.append("\n\n")
+                groupText.append(text)
             } else {
-                out.append((role, [text], identities))
+                finishGroup()
+                groupRole = role
+                groupText = text
             }
         }
+        finishGroup()
 
-        for (row, body) in admitted {
-            if body.isEmpty { continue }
-            if out.isEmpty, row.isTool || row.role == "assistant" {
-                append(.user, "[Earlier conversation; your retained replies and call results follow.]", identity: nil)
-            }
-            if row.isTool {
-                rowCharacters[row.historyIdentity] = body.count
-                append(.assistant, body, identity: row.historyIdentity)
-                continue
-            }
-            switch row.role {
-            case "user":
-                let text = row.replayedUserText
-                rowCharacters[row.historyIdentity] = text.count
-                append(.user, text, identity: row.historyIdentity)
-                if let runId = row.runId {
-                    replayedRunIds.insert(runId)
-                }
-            case "assistant":
-                rowCharacters[row.historyIdentity] = body.count
-                append(.assistant, body, identity: row.historyIdentity)
-            default:
-                let text = "[\(row.role)] " + body
-                rowCharacters[row.historyIdentity] = text.count
-                append(.user, text, identity: row.historyIdentity)
-            }
-        }
-
-        let delivered = out.reduce(into: Set<String>()) { $0.formUnion($1.identities) }
         return Result(
-            messages: out.map { LLMMessage(role: $0.role, content: [.text($0.texts.joined(separator: "\n\n"))]) },
+            messages: messages,
             replayedRunIds: replayedRunIds,
-            historyIdentities: delivered,
-            rowCharacters: rowCharacters.filter { delivered.contains($0.key) },
-            contextWindow: admitted.first?.row.historyIdentity ?? "0:"
+            historyIdentities: historyIdentities,
+            contextWindow: first.historyIdentity
         )
     }
 

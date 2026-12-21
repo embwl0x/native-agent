@@ -3,7 +3,7 @@ import PersistenceCore
 
 struct AgentCancelArgs: DoorArgs {
     static let rootSchemaConstraints: [String: JSONValue] = ["additionalProperties": .bool(false)]
-    static let jobField = DoorFieldDescriptor.string("job", "A job's id from agent.job: stops that job on its agent's own terms. Omit for conversations.").nullable()
+    static let jobField = DoorFieldDescriptor.string("job", "A job's id from agent.job: stops active work or releases an unjudged ending. Omit for conversations.").nullable()
     static let clearQueueField = DoorFieldDescriptor.bool("clear_queue").nullable()
     static let conversationIDField = DoorFieldDescriptor.string("conversation_id", "Advanced exact conversation identity of the send to stop. Normally omit; the app retains it.").nullable()
     static let messageIDField = DoorFieldDescriptor.string("message_id", "Advanced exact message identity of the send to stop. Normally omit; the app retains it.").nullable()

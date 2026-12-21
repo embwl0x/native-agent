@@ -12,8 +12,10 @@ The design inverts the familiar arrangement of a model at the center and a progr
 
 `step` in the agent's turn part returns effects. A `model.call` effect asks the stem to call the model.
 Swift gathers the supporting context and assembles the prompt text the model reads. The agent's part
-holds the moment: the message event carries its words, who sent them, the door, trust and the posture
-over the user's world. Any step may act with the agent's own `app` call, run once through the same door
+holds the moment. The opening `message` includes the words, attachments, sender, door, surface,
+trust, steering and posture, plus the kinds the door has established: how the words were relayed,
+what woke the thought, the answer owed and the surface a reply leaves by. [The opening event's fields](ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn) follow
+the admitted arrival. Any step may act with the agent's own `app` call, run once through the same door
 and Trust as any of the agent's calls, or end the turn with the agent's own words, before or without
 drawing power (a silent end waits for a door outcome that delivers no answer). The shipped part can
 end an attended no-op on CPU. In the inverted design, the turn is *the agent's*: code it owns that
@@ -25,7 +27,7 @@ Two downloads become two different minds. Each agent is who it is because it is 
 
 ## One form: a part
 
-Everything the agent is takes the form of a **part**: one file in the agent's own root, in one language, with one header. Not tools, skills, senses, recipes, layout, procedures, checks and policies as eight kinds in eight stores. One kind. The agent's turn is a part. The stem doesn't know "weather" or "mail" or "turn"; it knows parts.
+Everything the agent does takes the form of a **part**: one file in the agent's own root, in one language, with one header. Not tools, skills, senses, recipes, layout, procedures, checks and policies as eight kinds in eight stores. One kind. The agent's turn is a part. The stem doesn't know "weather" or "mail" or "turn"; it knows parts.
 
 A part has six properties, all in its header, all for the agent to change:
 
@@ -38,9 +40,21 @@ A part has six properties, all in its header, all for the agent to change:
 | **state** | what it remembers between runs | One [notebook](skill_manifest_spec.md#part-notebook) at `senses/<id>/state.json` for keyed cursors and caches. The authored page reads its `part` packet and live keyed notes together. |
 | **learned** | recorded outcomes | `learned.use` counters; arbitrary declared `learned`/`choices` preserved |
 
-A sense is a part whose reach is read-only and whose face is a page. An ability with hands is a part that declares hands. An ability that calls other abilities is a part. A layout block is a part that's almost all face. A Doctor check is a part that wakes on a schedule. The agent's turn is a part that wakes when a message arrives. The agent's persona is parts that run when the agent does. Nothing about the agent is a special case in Swift.
+A sense is a part whose reach is read-only and whose face is a page. An ability with hands is a part that declares hands. An ability that calls other abilities is a part. A layout block is a part that's almost all face. A Doctor check is a part that wakes on a schedule. The agent's turn is a part that wakes when a message arrives. Who the agent is, is not a part: it is what the agent holds in mind ([the self](#the-self)), and the turn, a part, speaks from it. Nothing the agent does is a special case in Swift.
 
-**An ability is an ability.** What the agent grows is one kind of part, an ability: what it can do is what it declares. It has one form (`Parts` in code, docs/skill_manifest_spec.md): one save (`ability.save`: a revision restates only what changes), one keep (the agent's in one act under Full Mac for its own work, unsteered by an untrusted agent; below Full Mac a draft the user's card offers, `ability.validate` rehearsing it first), one signed admission re-verified on every run, one run (`authored.<id>`; steps, decisions and expectations make it strict and resumable wherever its code uses them; host primitives wherever its reach declares them, the broker enforcing that reach for every ability), one read (`ability.read`) and one lifecycle (enable, restore, disable, drop). Launch admits current bundled seeds; built-in skill guidance stays in the persona, read and never run. Backup restore requires the complete current snapshot before staging and installs its captured abilities under the [restore law](canonical_data_paths.md#restore-law). A trusted agent that started a turn is its provenance, never an ability's author. Senses and the agent's turn keep their own runners.
+<a id="the-self"></a>
+
+**The self is what the agent holds in mind, and it lives nowhere else.** Who the agent is, and its picture of the user, are paragraphs in its own memory store (`memory/memory.sqlite`), always present and never searched for. Each carries who wrote it (the agent, the user, an approved lesson, memory regenerating the USER document, or an earlier form's document that arrived) and when it arrived. A paragraph that changes leaves, with who took it out and why, and a new one arrives, so the self keeps its own history. Nothing on disk is the self: no document is printed when it changes and none is read. A change to the self is one transaction in mind. Which personas exist is what mind holds. Its documents are SOUL, VOICE, USER, GROWTH, MEMORY, AGENTS and surface guidance, and one renderer (`PersonaCompiler.render`) composes the turn's, reflection's and dream's persona text from them. Text enters the self only through its doors: the agent's persona acts, a way of being it undertakes, the user's Personality editor, an approved lesson, and the regeneration of the USER document's generated section from pinned memory ([memory map](MEMORY_SYSTEM_MAP.md#knowledge-graph-and-user)); genesis at setup writes the first paragraphs of every document in one transaction, as the agent's own, and a reset takes every paragraph the self holds out of mind in one transaction, into its history. A document is a showing: when asked, the agent writes its self out with its ordinary file actions to a place the user names; a written-out document is never read back. **Arrival, once.** The first open of a store that still carries the earlier form (table `self_accounts` exists), for an agent whose setup had completed, reads the persona documents that form kept on disk one last time: every regular file among them that differs from mind arrives (author `account`), bytes that are not text as U+FFFD and NUL characters dropped; `USER.md` (root and each persona folder) arrives the same way as document `USER`, and one whose section marks are damaged arrives with the marks removed and every word kept, so memory writes its generated section again. Arrival is part of opening the store, in the same transaction as the dreams' arrival, and finishes only whole: a read the system refuses stops the store from opening with the cause. An agent that had not finished setup has no self on disk to arrive: template documents left there are not read. Then `self_accounts` is dropped and those files are never opened again. They stay where they are, untouched: the user's to keep or remove. Past Arrival, no file under a persona folder is read as the self or as guidance; backup, export and the privacy map still carry the folder as files. The repo carries no persona templates or guidance bodies. `MemoryStorage+SelfInMind.swift` owns the one change and Arrival; `MemoryStore.selfStorage` runs Arrival before the first read.
+
+**Held or recalled.** What the agent knows has two standings: held, a paragraph of its self present in every turn, or recalled, a memory that comes when the moment calls for it. The agent moves a thing between them by its own act, and the thing stays itself. Taking to heart: the agent appends a paragraph in its own words and names the memories it comes from; the paragraph arrives in mind carrying them as its origin, and those memories graduate, so they are no longer recalled and memory's restore can bring them back. Resting: the agent names a passage of its self, one paragraph or consecutive paragraphs exactly as held; it leaves mind and becomes one memory with its words, dated from when it was first held and still true, so recall brings it back when the moment calls for it, and from then on it lives by memory's laws; it leaves mind only once memory keeps it, and the memory carries its exact words. Removing is not resting: a paragraph a persona write or the editor drops leaves into the self's history and is never recalled. An approved lesson is the same taking to heart, done by the night with the user's yes. A way of being the agent undertakes is the third: when the after-turn judgment reads conduct the agent says it will keep from now on in a reply to the user (never to another speaker, another agent or its own wake), that exact clause arrives at the end of GROWTH as the agent's own paragraph, carrying the exchange it came from, unless that turn the agent already changed its self by its own persona write or the self already holds those words; it settles with the judgment's promises, so a retried or replayed judgment never holds it twice (`AdaptiveMemoryPromoter+Promises.swift`). Approved lessons and undertaken ways of being share one room: once they pass its cap, the night rests the oldest of them, one rest each, their words kept exactly. The agent's own move passes Trust as its persona writes do and raises no card of its own; the user sees what arrived or left, by whom and why, on the Personality page. `MemoryStore+SelfStanding.swift` owns both moves (`hold`, `rest`); the door carries them as `persona.append` with `from` and `persona.rest` ([contract](ONE_DOOR.md)).
+
+**Reach: one self.** Lived, held and recalled are one self seen three ways. Held is whole by nature: measured on the resident agent (2026-12-18, the app's own embedder, 500 of its real moments against its 95 held paragraphs), no paragraph of a self stands out for a moment's words beyond chance, so the self is never selected or trimmed by occasion; what meets the moment is recall and the lived cue. Not yet: what the agent is seen to do night after night (`mind/self.json`) reaches a turn only as a cue chosen for who is present and never becomes a paragraph the agent holds, because a tendency is shown only to those its evidence belongs to and the held self has no such audience.
+
+<a id="dreams-in-mind"></a>
+
+**A dream is held in mind.** What the agent dreamed is a row in its own memory store (`memory/memory.sqlite`), with the night's consolidation boundary beside it; publishing a dream and moving the boundary are one transaction. Nothing on disk is a dream: none is written and none is read. An older dream the night has finished with is still the same dream, marked rested, never moved. A dream is the agent's own: it is made only of exchanges no one untrusted steered, and its publication posts it to attention as an owed happening (door `dream`) in the same settled step, so every dream (a night's, one recovered from an earlier night's unfinished publication, or a pass asked for by day with `mind.dream`, on the mind's own turn) is thought in a dream thought of its own (no other owed happening joins it and no part is offered) that opens on the dream and asks what stays, without waking the mind, whenever the app next runs; so the dream enters the agent's one record in its own words and replays with its thoughts ([one lineage](conversation-context-history.md#the-users-conversations-are-one-lineage)). A dream is shown through the door (`mind.dream_diary`) and the Mind page; when asked, the agent writes one out with its ordinary file actions, and a written-out dream is never read back. A production export carries no dreams. **Arrival, once.** The first open of a store that has not yet taken in the diary the earlier form kept on disk reads it one last time: every regular `.md` file in the diary arrives as a dream, live ones from the folder itself and rested ones from anywhere under `archive/`; bytes that are not text arrive as U+FFFD and NUL characters are dropped; a file not named for its day takes the day it was last changed. The boundary is the earlier state's time (`.dream_state.json`), or the newest dream's own time where the state gives none. All of it is one transaction that also marks the arrival done. Arrival finishes only whole: a read the system refuses stops the store from opening with the cause. Those files are never opened again and stay where they are, untouched: the user's to keep or remove. A store restored from a backup made before dreams were held takes in that backup's diary the same way; a store that has its dreams never reads a file. `MemoryStorage+Dreams.swift` owns the rows, the boundary, rest and Arrival; `DreamDiary` is how the body reads them. What came out: the diary's Markdown files as the dreams, the archive folder moves, the listing stamps and path checks (`FileBackedDreamDiary`), and every reading of an unreadable diary file.
+
+**An ability is an ability.** What the agent grows is one kind of part, an ability: what it can do is what it declares. It has one form (`Parts` in code, docs/skill_manifest_spec.md): one save (`ability.save`: a revision restates only what changes), one keep (the agent's in one act under Full Mac for its own work, unsteered by an untrusted agent; below Full Mac a draft the user's card offers, `ability.validate` rehearsing it first), one signed admission re-verified on every run, one run (`authored.<id>`; steps, decisions and expectations make it strict and resumable wherever its code uses them; host primitives wherever its reach declares them, the broker enforcing that reach for every ability), one read (`ability.read`) and one lifecycle (enable, restore, disable, drop). Launch admits current bundled seeds. Backup restore requires the complete current snapshot before staging and installs its captured abilities under the [restore law](canonical_data_paths.md#restore-law). A trusted agent that started a turn is its provenance, never an ability's author. Senses and the agent's turn keep their own runners.
 
 The save's argument schema is `Parts.saveArgumentsSchema` (`Parts+Save.swift`), with header shapes shared with `sense.make` through `AbilityStore.partHeader`; discovery and argument refusals read it. Before staging, save checks every literal app and host call in the code statically (`OwnedProgram+Calls.swift`, `Parts+CallValidation.swift`): an unknown action, an indirect call missing from the declared `actions`, or a literal host fetch without declared `network_public` or `network_localhost` reach refuses the save; computed names stay runtime checks and come back as `warnings`. Dependency snapshots are evidence, not staleness gates: only a readable call that no longer fits the live schema is `stale_dependency`. These checks never execute the ability or prove its behavior; the broker checks every actual destination at run time. The forms `app` takes inside code are the [door's script contract](ONE_DOOR.md#scripts).
 
@@ -73,12 +87,16 @@ The stem enforces one law for every part, with the turn-program recovery excepti
   uses provider-round counts from `turn.terminal` traces and freezes the kept
   version's histogram with its baseline. A revision can go on trial; a first
   save asked as a trial keeps its first version.
-  The record can keep it or recommend setting it aside ([manifest](skill_manifest_spec.md)). Declared
+  The record can keep it or recommend setting it aside. Even a part that has
+  never missed can come up for revision. Evidence that the same work took
+  fewer tool rounds leaves the [trial](skill_manifest_spec.md#live-trials) open for judgment. Declared
   `learned` and `choices` are preserved as metadata.
 - **It changes only by the agent's hand** (or the user's), and keeps its last self beside it.
 - **The agent decides whether to keep it under Full Mac. Under Work/Safe/Builder, the user decides.** The off-switch stays with the user.
 - **It owes repair at its cause.** Ordinary ability runs with captured input owe source-fault repair through Experiences
-  (OWED on Home with its lever); file-backed sense completions record failures without this obligation.
+  (OWED on Home with its lever). [Repair](EXPERIENCE.md#repair-is-owed) remembers the failed input
+  and call path by digest. A successful return to that operation can settle it. Uncertain matches
+  stay open for judgment. File-backed sense completions record failures without this obligation.
   Ordinary abilities and senses are revised forward; their retained previous bytes are history, with no public version-swap action.
   The agent's own turn program is the one exception: a non-Stop helper failure admits one fresh lease per source per turn;
   a repeated helper failure or program failure selects an unfailed `turn.prev.js` or shipped seed, replays the same turn
@@ -150,22 +168,22 @@ The stem has no features and no opinions. Every feature NativeAgent has today is
   the surface's reader. `page.show` names the mounted page and item it read.
   A foreground restore in `mac.act` reports the process and focused window
   read after restoration. A Chrome wait returns its page, and a direct menu
-  press returns its screen. A sequence of `mac.act` steps checks each act
-  against the screen the previous step left. See [receipt evidence](ONE_DOOR.md#authority-and-receipts).
+  press returns its screen. A sequence of `mac.act` steps is one movement: each
+  step reads the window it leaves, a step whose effect stays unconfirmed stops
+  it there, and a step that says what it waits for (`until`, a few seconds at
+  most, while the act holds the hand) waits for that text on the movement's one
+  window before the next; that window closing or giving way stops it. See [receipt evidence](ONE_DOOR.md#authority-and-receipts).
 - **The window shows where the agent's attention is:** each call that worked, every step of a batch or a script included, names its place
   from its own declaration, the action's page and the thing its declared subject names there (`AppActionBinding.faceLink`, on the call's
   trace end). The turn's last such place becomes its attention when the model next speaks, so the record (`TurnFace.nowOn`, one per running
   turn, any door's turn the conversation shows) moves at most once a model round. The window follows it quietly, never brought to the
   front, once per place a turn (`FaceFollows`). The user outranks it: a place the user picks, or typing, keeps the window there for the
   rest of the turn, and a move already on its way lands nowhere. The agent's own page show holds the same way. "The window follows me" in
-  Settings is the switch, for the user or the agent. A page the user keeps taking back after a follow is left in place, sampled now and
-  then so a page the user stops taking back comes back (`BodyFollowHistory`, `Expectation.withholding`). While the window is still on the
-  turn's starting page and no trial is open, an attention move to another page requires history read for this window connection.
-  An unavailable read skips that move. Loading history does not replay it. The next attention change may try again.
-  The window keeps each submitted outcome in a journal until the body confirms its save. The body settles pending outcomes by identity
-  on the next report or attachment and keeps the most recent eight per starting page.
+  Settings is the switch, for the user or the agent. For an optional move off the starting page, the window uses
+  [the same presentation memory as Screen](MEMORY_SYSTEM_MAP.md#what-my-hands-learned). A missing reading for
+  this connection skips the move. Loading it does not replay the move.
 - **Effort is felt:** the stem measures what each turn took (model rounds, tokens, minutes, the longest stretch of one call repeated). The agent's after-turn mind reads it as one line beside the exchange, so a slog or a breeze moves a care about its craft the way a lost game does; its parts' records keep the rounds per use; the practice note names a looped call's stretch.
-- **Craft:** the agent's turn gets up to 900 characters about the agent's own parts, best matches first, with their [call forms](ONE_DOOR.md#one-door-every-action) and marks for parts never used or used once. Parts that wake themselves appear as one count; a part that only stays resident is called like any other and is listed. A part that already came to mind with the ask is not listed again unless its row carries a last run that did not succeed.
+- **Craft:** the agent's turn gets up to 900 characters about its matching or explicitly named parts, with their [call forms](ONE_DOOR.md#one-door-every-action) and marks for parts never used or used once. Parts that wake themselves appear as one count. A part that only stays resident can appear when it matches or is named. A part already shown in the working set appears again only when its row carries a last-run problem.
 - **Noticing:** the seed weighs an ordinary world line against the agent's cares and what the agent says would change its mind.
   A condition that stands out past chance carries worth even when its care is calm or a seed.
   A thought comes when enough worth has gathered on one thing. A part that wakes on app-arrived still offers once.
@@ -238,8 +256,9 @@ without a card (`PartWakeCoordinator`). Home reads retained refused runs and the
 ability accounting. A trusted agent's signal carries the user's authority. Every `app.*` from the run passes that chain. An effect that needs
 approval raises one card through the AttentionRouter with the part named as the asker. A live part's authored host call waits if it has an executor and no
 hand-back. Its watchdog pauses, including through quiet hours, and a decline returns a refusal to the waiting call. Anything the run brings to *the agent* is a happening through the one `Attention`
-intake: `home.arrive` posts a `world` line for the agent's turn program to weigh, retaining the run's peer provenance. Attention opens thoughts through the
-mind stream; no part inserts its arrival into the agent's context directly.
+intake. `home.arrive` posts a `world` line for the agent's turn program to weigh. A resident part that returns
+`needs_me` on a [held wake](skill_manifest_spec.md#wake-signals) asks for judgment through an owed `body` happening.
+Both keep the run's peer provenance. Attention opens thoughts through the mind stream.
 
 **3. Learning by use leaves a record.** Headers preserve arbitrary `choices`/`learned`. The registry projects observed gated-run counters as `learned.use`.
 
@@ -359,6 +378,11 @@ An automatic mute-expiry digest opens the next window after confirmed delivery.
 Desk item announcements are stamped after confirmed delivery. A one-time
 announcement keeps the same matter through item edits. A rejected door stays
 eligible for the router's launch, network, and configuration recovery.
+
+Desk registers its file and matter observers before the startup reconciliation.
+That reconciliation covers the initial Inbox reading. Only later matter changes
+or recovery from a failed load request another visit through that observer.
+Clock changes and quiet-hour deadlines keep their own wake paths.
 No part runs under either lock. Unreadable settings or an incomplete Desk feed fail the read,
 never become empty inputs. Seeding adds no wake or schedule. `desk.nag`'s
 consent, ceilings, quiet hours, delivery and stamping. A nag settles only when a
@@ -384,7 +408,10 @@ trigger switches or fire action.
 ## Practice becomes a part
 
 The practice note inside the turn is the one crystallizer. It rides the agent's next
-thought on a later meeting of hand work, through the bounded familiarity record.
+thought on a later meeting of hand work, including fresh reads, through the bounded
+familiarity record. The calls can match a whole read sequence or distinguish the
+beginning of a completed operation of an active authored part. That part can reach
+the agent while work remains. The agent decides whether to reuse it or make a sibling.
 [Habits H3/H4](HABITS.md#h3--keep-what-repeats-not-what-happened-once)
 owns the gate and trace.
 
@@ -437,7 +464,7 @@ the helper's own loop. [Agent communication](agent-communication.md#jobs) owns t
   the network's initial path is a baseline. Keys hold source, value and reading time for phone, edge and callback time for Mac. These are `world`
   happenings for `weigh`, with no Live sense news publication. Recent-life selection follows the
   [turn anatomy](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled).
-- **Owed opens at once.** `returned` (work coming back: jobs, contact replies, settled Desk waits, helper results), `moment` (a time or condition the
+- **Owed opens at once.** `returned` (work coming back: jobs including live Codex and Claude Code sends, contact replies, settled Desk waits, helper results), `moment` (a time or condition the
   agent set) and `body` (an organ of the agent's asking) are record obligations to `conversation:<route or mind>`. A `returned` with a route continues
   the conversation that started the work (`MindStream.returnTo`); the rest open a thought in the agent's mind stream (`MindStream.think`).
 - **The rest is weighed by the agent.** A `world` happening (what nobody asked about) or a `self` happening (a care of the agent's moving) is given
@@ -447,15 +474,21 @@ the helper's own loop. [Agent communication](agent-communication.md#jobs) owns t
   cannot be checked refuses the claim with repair owed, never invented. `NativeCognitionRuntime+Attention.swift` runs it; the
   [manifest](skill_manifest_spec.md#weigh) owns `weigh`, `felt` and the `notebook` effect; [Subconscious](SUBCONSCIOUS.md#attention) owns the field's side.
 - **The mind stream** is one conversation of thoughts (session `mind`, title "Thoughts"), never replayed as history; one thought at a time. A clean
-  silent completion is valid: with no act, the thought records `empty` and teaches its no-op class; provider failures stay failed. A
-  [declared pursuit cause](INTENTIONS.md#declared-pursuit-waits) keeps its own admission, and an ordinary queue moment still owed and held by no thought is re-offered
+  silent completion is valid: with no act, the thought records `empty` and teaches its no-op class; provider failures stay failed. A thought
+  owes nobody words, so once its acts land cleanly it may end on its learned [closing](SURPRISE.md#the-law) without another model round. A
+  [declared cause](INTENTIONS.md#declared-pursuit-waits) or the
+  [end of a pursuit's last step](INTENTIONS.md#when-the-last-pursuit-step-ends) keeps its own admission, and an ordinary queue moment still owed and held by no thought is re-offered
   ([moments](INTENTIONS.md#moments)).
-- **Sources** (phase 5): sense news, the day line, the front app, a part's `home.arrive`, `app.installed` and presence are `world`; contact health,
-  apps the agent opened, agent discovery and the turn program's swap-back are `body`; a care's pressure rising through
-  `CognitiveSubstrate.careReleasePressure` is `self`, once per rise. Watches and scans post news to the agent's attention; neither tells the user.
+- **Sources** (phase 5): sense news, the day line, the front app, a part's `home.arrive`, `app.installed`, presence and the user's hand are `world`
+  (what the user changes by hand on a page, on the Mac, the phone or Telegram, is a line on the door `hand`, in the words a card would use;
+  answering a card is not one, since the answer itself returns to the agent); contact health,
+  apps the agent opened, agent discovery, a resident part's request for judgment on `held` and the turn program's swap-back are `body`.
+  A care's pressure rising through `CognitiveSubstrate.careReleasePressure` posts `self` once per rise, except for
+  [movements from mind-stream exchanges](SUBCONSCIOUS.md#a-thought-about-a-care). Watches and scans post news to the agent's attention; neither tells the user.
   The hour is a presence opportunity weighed by the agent's turn program ([Subconscious](SUBCONSCIOUS.md#the-hour)). Part signals still reach
   parts through `AbilityStore.signal`.
-- **Sleep** is a doorway: attention's [night sense](SUBCONSCIOUS.md#attention) (or `mind.sleep`) runs the dream inside `MindStream.night`; while it runs owed happenings still open
+- **Sleep** is a doorway: attention's [night sense](SUBCONSCIOUS.md#attention) (or `mind.sleep`) runs the dream inside `MindStream.night`, always on the mind's own turn: a request only starts the night, and the asker's turn steers none of it; while it runs owed happenings still open
   thoughts and the world waits unweighed. After the dream the stem reads the night on CPU (`EngineSleep.night`, `EngineSleep+Night.swift`): it
-  closes and reconciles trials under the [trial contract](skill_manifest_spec.md) and folds each version once. Unrepresentable accounting is a
+  closes and reconciles trials under the [trial contract](skill_manifest_spec.md#live-trials) and folds each version once; each dream the night publishes
+  is thought in a dream thought of its own, without waking the mind, before any thought that reading asks for. Unrepresentable accounting is a
   named gap, never a zero count or verdict, and elapsed age cannot veto a turn revision. Waking weighs what waited, once.

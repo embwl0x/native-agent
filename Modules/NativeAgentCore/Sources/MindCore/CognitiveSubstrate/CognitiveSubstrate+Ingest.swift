@@ -35,22 +35,28 @@ extension CognitiveSubstrate {
             nativeLog("Cognitive event ownership unavailable; interpretation withheld: %@", error.localizedDescription)
             return (false, [:])
         }
-        let touchedCares: [CognitiveCare]
-        if event.kind == .organismResolutionFelt,
-           let concern = OrganismSemanticExpectation.concern(
+        let feltConcern = event.kind == .organismResolutionFelt
+            ? OrganismSemanticExpectation.concern(
                in: event.metadata,
                key: OrganismSemanticExpectation.mintMetadataKey
-           ) {
-            if let live = liveCare(forConcern: concern) { touchedCares = [live] }
-            else { touchedCares = [] }
+            ) : nil
+        let conversationalConcern: String? = feltConcern.flatMap { concern in
+            OrganismSemanticExpectation.scope(in: event.metadata, key: OrganismSemanticExpectation.mintMetadataKey) == nil
+                ? nil : concern
+        }
+        let appraisedCares: [CognitiveCare]
+        if let feltConcern {
+            appraisedCares = conversationalConcern == nil
+                ? liveCare(forConcern: feltConcern, followingMerges: false).map { [$0] } ?? []
+                : []
         } else {
             let aboutness = event.kind == .organismResolutionFelt
                 ? "\(event.summary) \(event.subject.id) \(event.subject.label ?? "")"
                 : event.summary
             do {
                 if event.turnKind.contributesToLivedState {
-                    touchedCares = try await appraisalCares(in: aboutness, requiresEmbedding: isRhythmBreak)
-                } else { touchedCares = [] }
+                    appraisedCares = try await appraisalCares(in: aboutness, requiresEmbedding: isRhythmBreak)
+                } else { appraisedCares = [] }
             } catch {
                 try requireMindEpoch(epoch)
                 oweCareEmbedding(error)
@@ -70,6 +76,9 @@ extension CognitiveSubstrate {
         }
         try requireMindEpoch(epoch)
         guard configuration.enabled else { return (false, disabledMetadata) }
+        let touchedCares = conversationalConcern.map { concern in
+            liveCare(forConcern: concern, followingMerges: true).map { [$0] } ?? []
+        } ?? appraisedCares
         guard feltResolutionIsAtStake(event, cares: touchedCares) else { return (false, [:]) }
         guard !field.hasSeenEvent(event) else { return (false, [:]) }
         let now = dependencies.now()
@@ -109,13 +118,15 @@ extension CognitiveSubstrate {
         }
         markDirty(at: now)
         if defersInterpretation, !deferredTurns.contains(where: { $0.event.subject == event.subject }) {
+            let completion = Self.eligibleReactionTarget(for: event, completion: pendingCompletion,
+                outcome: ingestOutcome, at: event.occurredAt)?.completion
             deferredTurns.append(CognitiveDeferredTurnRecord(
                 event: event, caring: caringEventCandidate(for: event), admittedLive: true,
-                completionNodeKey: pendingCompletion?.nodeKey, completionRecordedAt: pendingCompletion?.recordedAt,
-                completionSessionId: pendingCompletion?.sessionId,
+                completionNodeKey: completion?.nodeKey, completionRecordedAt: completion?.recordedAt,
+                completionSessionId: completion?.sessionId,
                 outcomeKey: ingestOutcome?.key,
                 mindEpoch: mindEpoch, bodyEpoch: bodyEpoch))
-            pendingCompletion = nil
+            if completion != nil { pendingCompletion = nil }
         }
         noteTurnForContext(event)
         let contributesToLivedState = event.turnKind.contributesToLivedState
@@ -165,8 +176,7 @@ extension CognitiveSubstrate {
             if let pending = pendingCompletion {
                 let age = now.timeIntervalSince(pending.recordedAt)
                 let expired = age < 0 || age > Self.pendingCompletionMaxAge
-                let switchedSession = event.sessionId != nil && event.sessionId != pending.sessionId
-                if expired || switchedSession || !semanticMetadata.isEmpty { pendingCompletion = nil }
+                if (expired && !Self.isUserAuthored(event.kind)) || !semanticMetadata.isEmpty { pendingCompletion = nil }
                 if !semanticMetadata.isEmpty {
                     reconsolidateCompletion(pending, outcome: ingestOutcome, now: now,
                                             reaction: userAppraisal.valence)
@@ -182,6 +192,7 @@ extension CognitiveSubstrate {
                 if let care = matchedCare, let session = event.sessionId, !outcome.key.isEmpty {
                     semanticMetadata[OrganismSemanticExpectation.mintMetadataKey] = .object([
                         OrganismSemanticExpectation.concernField: .string("care:" + care.id.uuidString),
+                        OrganismSemanticExpectation.mindEpochField: .int(Int64(bitPattern: epoch)),
                         OrganismSemanticExpectation.sessionField: .string(session),
                         OrganismSemanticExpectation.turnField: .string(outcome.key),
                     ])

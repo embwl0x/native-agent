@@ -119,8 +119,8 @@ extension AppActions {
                               instead: "ability.disable turns it off as mine",
                               name: "Turning an ability off"),
                           tool: "connections", input: verb("ability_off")),
-                AppAction("skill.build", "skills", "Build a skill in chat: the request started in the Mac's message box",
-                          owner: .person("it starts the user's own request in the Mac's message box", asks: false, name: "Starting a skill build in chat"),
+                AppAction("skill.build", "tools", "Build an ability in chat: the request started in the Mac's message box",
+                          owner: .person("it starts the user's own request in the Mac's message box", asks: false, name: "Starting an ability build in chat"),
                           tool: "connections", input: verb("skill_build")),
             ]
         }

@@ -84,7 +84,7 @@ extension MemoryStore {
     private typealias RecallVectors = (qvec: [Float], rewritten: String?, rewrittenEmbedding: (vector: [Float], epoch: MemoryEmbeddingEpoch)?,
         embedded: MemoryEmbeddingBatch, topK: Int, storageTopK: Int, hasUsableVector: Bool)
     private typealias RecallSelection = (disclosed: [ScoredMemoryRecord], rankedCandidates: [ScoredMemoryRecord],
-        scored: [ScoredMemoryRecord], disclosureFilteredCount: Int, candidateCount: Int, offset: Int, examinedCount: Int)
+        scoredCount: Int, disclosureFilteredCount: Int, candidateCount: Int, offset: Int, examinedCount: Int)
 
     private func embedRecallQuery(_ query: MemoryV2RecallRequest, storage: MemoryStorage, metrics: RecallTimings,
                                   expansion: @Sendable (MemoryRecallQueryExpansion.Names) -> String?) async throws -> RecallVectors {
@@ -134,7 +134,6 @@ extension MemoryStore {
     private func selectRecallRows(_ query: MemoryV2RecallRequest, storage: MemoryStorage, vectors: RecallVectors,
                                   metrics: RecallTimings, turn: Turn?) async throws -> RecallSelection {
         let (qvec, rewritten, rewrittenEmbedding, embedded, topK, storageTopK, hasUsableVector) = vectors
-        let canonicalStorage = storage
         func disclosedRows(_ rows: [ScoredMemoryRecord]) -> [ScoredMemoryRecord] {
             let now = Date()
             var seen: Set<String> = []
@@ -150,14 +149,6 @@ extension MemoryStore {
                 return key.isEmpty || seen.insert(key).inserted
             }
         }
-        let generationStarted = ProcessInfo.processInfo.systemUptime
-        let generation: String?
-        if query.requiresRelevance == true {
-            generation = try await canonicalStorage.recallJudgmentGeneration()
-        } else {
-            generation = nil
-        }
-        metrics.timings["generation_ms"] = metrics.milliseconds(since: generationStarted)
         var retrievalStarted = ProcessInfo.processInfo.systemUptime
         guard hasUsableVector else {
             throw MemoryStorageError.searchFailure("The memory search model returned no usable query vector.",
@@ -165,7 +156,7 @@ extension MemoryStore {
         }
         let candidates: MemoryStorage.RecallCache
         do {
-            candidates = try await canonicalStorage.recallCandidates(queryEpoch: embedded.epoch)
+            candidates = try await storage.recallCandidates(queryEpoch: embedded.epoch)
         } catch let error as MemoryStorageError {
             guard case .embeddingEpochMismatch = error else { throw error }
             requestEmbeddingEpochReconcile()
@@ -193,49 +184,55 @@ extension MemoryStore {
             }
             return Array(best.values)
         }
-        var scored = retrieve(storageTopK)
+        let scored = retrieve(storageTopK)
+        var scoredCount = scored.count
         metrics.timings["retrieval_ms"] = metrics.milliseconds(since: retrievalStarted)
         metrics.timings["retrieval_passes"] = 1
         try Task.checkCancellation()
         let disclosureStarted = ProcessInfo.processInfo.systemUptime
         var disclosed = disclosedRows(scored)
-        var disclosureFilteredCount = scored.count - disclosed.count
+        var disclosureFilteredCount = scoredCount - disclosed.count
         metrics.timings["disclosure_ms"] = metrics.milliseconds(since: disclosureStarted)
         metrics.timings["candidates"] = Double(disclosed.count)
         let candidateCount = disclosed.count
         let offset = min(max(0, query.offset ?? 0), candidateCount)
-        disclosed = Array(disclosed.dropFirst(offset))
-        let examinedCount = MemoryRecallScoring.relevanceCandidateLimit(topK: topK, count: disclosed.count)
-        let rankedCandidates = disclosed
-        if query.requiresRelevance == true, !disclosed.isEmpty {
+        let examinedCount = MemoryRecallScoring.relevanceCandidateLimit(topK: topK, count: candidateCount - offset)
+        if query.requiresRelevance == true {
+            disclosed = Array(disclosed.dropFirst(offset).prefix(examinedCount))
+        } else if offset > 0 {
+            disclosed = Array(disclosed.dropFirst(offset))
+        }
+        let rankedCandidates = query.requiresRelevance == true ? disclosed : []
+        if !rankedCandidates.isEmpty {
             let relevanceStarted = ProcessInfo.processInfo.systemUptime
+            let generation = "\(storage.path.path):\(candidates.corpusGeneration)"
             let admitted = try await AdaptiveMemoryPromoter.shared.relevantRecallIDs(query: query.text,
-                candidates: disclosed.map {
+                candidates: rankedCandidates.map {
                     MemoryManagerExistingMemory(id: $0.record.id, content: $0.record.text,
                         kind: $0.record.memoryKind ?? MemoryRecallScoring.kind(of: $0.record.extras))
                 }, generation: generation, topK: topK, turn: turn)
             metrics.timings["relevance_ms", default: 0] += metrics.milliseconds(since: relevanceStarted)
-            disclosed = disclosed.filter { admitted.contains($0.record.id) }
-        }
-        if query.requiresRelevance != true, disclosed.count < topK, scored.count >= storageTopK, storageTopK < memoryStoredRowCap {
+            disclosed = rankedCandidates.filter { admitted.contains($0.record.id) }
+        } else if query.requiresRelevance != true, disclosed.count < topK, scoredCount >= storageTopK, storageTopK < memoryStoredRowCap {
             retrievalStarted = ProcessInfo.processInfo.systemUptime
-            scored = retrieve(memoryStoredRowCap)
+            let expanded = retrieve(memoryStoredRowCap)
+            scoredCount = expanded.count
             metrics.timings["retrieval_ms", default: 0] += metrics.milliseconds(since: retrievalStarted)
             try Task.checkCancellation()
-            let allDisclosed = disclosedRows(scored)
-            disclosureFilteredCount = scored.count - allDisclosed.count
+            let allDisclosed = disclosedRows(expanded)
+            disclosureFilteredCount = scoredCount - allDisclosed.count
             disclosed = Array(allDisclosed.dropFirst(offset))
         }
-        return (disclosed, rankedCandidates, scored, disclosureFilteredCount, candidateCount, offset, examinedCount)
+        return (disclosed, rankedCandidates, scoredCount, disclosureFilteredCount, candidateCount, offset, examinedCount)
     }
 
     private func makeRecallResponse(_ query: MemoryV2RecallRequest, storage: MemoryStorage, selection: RecallSelection,
                                     topK: Int, storageTopK: Int, metrics: RecallTimings, recallStarted: Double,
                                     recordingUsage: Bool) async throws -> MemoryV2RecallResponse {
-        let (disclosed, rankedCandidates, scored, disclosureFilteredCount, candidateCount, offset, examined) = selection
+        let (disclosed, rankedCandidates, scoredCount, disclosureFilteredCount, candidateCount, offset, examined) = selection
         var examinedCount = examined
         let selectionStarted = ProcessInfo.processInfo.systemUptime
-        let sorted = Array(disclosed.sorted { $0.score == $1.score ? $0.record.id < $1.record.id : $0.score > $1.score }.prefix(max(0, topK)))
+        let sorted = Array(disclosed.prefix(topK))
         let next: Int
         let hasMore: Bool
         let capped: Bool
@@ -249,7 +246,7 @@ extension MemoryStore {
             capped = offset > 0 || hasMore
         } else {
             next = offset + sorted.count
-            hasMore = sorted.count < disclosed.count || scored.count >= storageTopK && storageTopK < memoryStoredRowCap
+            hasMore = sorted.count < disclosed.count || scoredCount >= storageTopK && storageTopK < memoryStoredRowCap
             capped = offset > 0 || hasMore
         }
         metrics.timings["selection_ms"] = metrics.milliseconds(since: selectionStarted)
@@ -315,6 +312,13 @@ extension MemoryStore {
 
     public func readMemoryRecord(id: String, surface: String) async throws -> MemoryRecord? {
         try await readMemoryRecord(id: id, surface: surface, includingNoncurrent: false)
+    }
+
+    package func wasForgotten(id: String, surface: String) async throws -> Bool {
+        guard MemoryRecordDisclosurePolicy.localPrivateSurfaces.contains(MemoryRecordDisclosurePolicy.canonicalSurface(surface)) else { return false }
+        try await ensureCanonicalAttachment()
+        guard let storage else { throw MemoryV2Error.storageUnavailable }
+        return try !storage.forgottenMemoryIDs(matching: [id]).isEmpty
     }
 
     package func readMemoryRecord(id: String, surface: String, includingNoncurrent: Bool) async throws -> MemoryRecord? {

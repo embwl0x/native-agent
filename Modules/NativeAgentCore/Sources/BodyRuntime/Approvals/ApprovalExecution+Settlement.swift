@@ -182,7 +182,7 @@ extension ApprovalExecution {
             let envelope = replay.envelope.replacing(commandSignatureVerified: .some(true))
             let base = host?.turn ?? TurnRequest(message: "", sessionID: replay.sessionId, fileAccess: replay.fileAccess,
                 surface: replay.surface, envelope: envelope, verifiedSessionID: .some(replay.sessionId))
-                .turn(dataRoot: dataRoot)
+                .turn(dataRoot: dataRoot, id: rec.cause ?? rec.id)
             let steer = base.peerSteering ?? PeerDataTaint()
             for source in carried.sources + carried.elevated { steer.mark(dataRoot: base.dataRoot, peer: source) }
             if host != nil, rec.decision == "approved", rec.scope == "task" {

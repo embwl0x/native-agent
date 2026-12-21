@@ -13,9 +13,10 @@ extension ChatView {
     var isSavingComposerChoice: Bool { appModel.providerSavingChatBrain || composerCardState.savingChoice }
 
     func send() {
-        guard draft.hasVisibleText || !pendingAttachments.isEmpty || !voiceSessionId.isEmpty else { return }
+        guard draft.hasVisibleText || !pendingAttachments.isEmpty || draft.dictating else { return }
         guard !isCapturing else { showToast("Screen capture is still in progress"); return }
         guard !isSavingComposerChoice else { showToast("The Chat model choice is still being saved"); return }
+        if settleDictation(before: send) { return }
         let message = text
         switch ChatSlashCommandRouting.decide(text: message, supportsDispatch: true) {
         case .dispatch(let command): handleSlashCommand(command); return
@@ -23,20 +24,16 @@ extension ChatView {
         case .unsupportedHere(let command): showToast(ChatSlashCommandRouting.unsupportedMessage(command: command)); return
         case .sendAsMessage: break
         }
-        if !voiceSessionId.isEmpty {
-            Task { @MainActor in if await finishDictation() { send() } }
-            return
-        }
         let session = appModel.activeChatSessionId
         let submitted = appModel.readFaceComposer(session: session)
         appModel.sendComposer(submitted, text: message) { showToast($0) }
-        endDictation()
         transcriptLatestRequest &+= 1
     }
 
     func handleSlashCommand(_ raw: String) {
         guard !isSubmittingSend else { return }
         guard !isCapturing else { showToast("Screen capture is still in progress"); return }
+        if settleDictation(before: { handleSlashCommand(raw) }) { return }
         let parts = raw.split(whereSeparator: \.isWhitespace)
         guard let name = parts.first.map(String.init), let route = ChatSlashCommandRegistry.descriptor(named: name)?.route else {
             showToast(ChatSlashCommandRouting.unknownMessage(command: raw))
@@ -89,7 +86,6 @@ extension ChatView {
                 }
             default: return
             }
-            endDictation()
             composerCardState.dismiss()
             ApplicationLifetime.shared.request(.chatShortcut(page))
         default:

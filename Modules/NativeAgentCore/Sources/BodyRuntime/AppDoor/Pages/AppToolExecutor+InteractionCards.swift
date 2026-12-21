@@ -113,7 +113,8 @@ extension AppToolExecutor {
             ))
         }
         let caller = TurnEnvelope.current(turn: turn, surface: surface)
-        guard Self.sameOriginLane(card: cardOrigin, caller: caller) else {
+        let takesBackOwnAsk = action == "decline" && turn.peerSteering == nil
+        guard takesBackOwnAsk || Self.sameOriginLane(card: cardOrigin, caller: caller) else {
             return refuse(Self.interactionFailure(
                 "not_yours_to_answer",
                 "That card belongs to a different conversation lane than this turn, so it isn't "
@@ -127,7 +128,7 @@ extension AppToolExecutor {
         }
         let verified = turn.verifiedSessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let callerSession = verified.isEmpty ? openSession : verified
-        if callerSession != sessionID {
+        if !takesBackOwnAsk, callerSession != sessionID {
             return refuse(Self.interactionFailure(
                 "not_yours_to_answer",
                 "That card was raised in another conversation (\(sessionID)) than the one this turn is in, "
@@ -366,7 +367,7 @@ extension AppToolExecutor {
                     "detail": .string("The answer returned, but the card is absent from readback. Check before repeating it.")])
             }
             let failure = after.continuationFailure ?? after.state.failureReason
-            let words = failure ?? after.state.outcome?.summary ?? "The card is \(after.state.name)."
+            let words = failure ?? after.state.words
             return .object(["status": .string(failure == nil ? "ok" : "failed"), "interaction_id": .string(id),
                             "state": .string(after.state.name), "answered_by": .string("person"), "detail": .string(words)])
         } catch {

@@ -9,6 +9,39 @@ A surface constructs a `Turn` with the run, session, origin, steering and eviden
 establish. The same identity is carried through execution. Owner-specific per-turn state lives on
 `NativeAgentCore.TurnPart` values. BodyRuntime's `TurnProgram` is the turn program runner.
 
+Before the first model call, `TurnEngine.openPart` hands the turn program a
+`message` event with `text`, `attachments`, `who`, `verified`, `door`,
+`surface`, `trust`, `steered_by` and `posture`. An inner thought also has
+`attended`. Where the door has them established, the opening also carries
+`relayed_through` (the surface the words came by), `wake` (`kind` of a single
+attended `moment` or `returned` happening, with `trigger` `at`, `happening` or
+`desk` for an admitted causal wait), `answer` (the phase of the answer a fresh
+conversation's arrival is owed) and `reply_through` (the surface of the bound
+reply route). Each is a kind and never an identifier; an unknown one is
+absent. When the house framed the words, which it does in whole lines within
+square brackets, `said` is the text without those lines: the occasion's own
+words, apart from the house's explanation of it. `build` is the version of
+the app the turn runs on, so the turn program can notice it changed. `local_time`
+is `{hour, minute, weekday}` on the Mac's clock when the turn opened (weekday 1
+is Sunday); what the hour means is the agent's own policy. Saved opening events replay
+as recorded.
+
+`TurnDispatchClosure.withTurn` gives each dispatching turn its own
+`ScriptObservations` TurnPart. A live top-level script records successful
+read-only answers as they reach JavaScript. Their [names and shapes](ONE_DOOR.md#scripts)
+survive a failed computation. Only the originating turn's scripts can use them
+under matching authority and disclosure. Settlement clears them with the
+turn's other held work. A checkpoint never restores their bodies.
+
+The same scope gives each turn its own `DoorOperations` and `CodexSessions.Reader`.
+The former holds bound operations until the next result event and clears at
+settlement. The first
+[Codex session lookup](agent-communication.md#codex-sessions) opens the connection.
+Overlapping reads take turns on it and each runs its own lookup.
+After deferred work or abandonment, settlement stops admitting reads,
+waits for the active read to finish and releases the held connection once,
+even on Stop.
+
 `TurnAdmission` holds execution by data root and session and orders restored runs before newer
 work. Mac chat enters through `MacChatTurnRuntime`, iPhone through `ICloudIncomingTurnForwarder`,
 Slack through `SlackSocketModeLoop` (`SlackSocketModeLoop+Ingress.swift`, which also owns Slack's
@@ -18,6 +51,14 @@ admission for thoughts. `TurnAdmission.runAlone` gives non-joining work, includi
 and helper loops, its own place. Helpers use `StandingBotContinuity` with their own execution and
 transcripts. The ingress `Turn` holds one Stop registration from `ChatCancelFlag`. Structured
 chat reads the held registration, and the producer releases it after settlement.
+
+In `turn.preparation.summary`, `arrival.path` distinguishes the append or
+duplicate check (`appendOrVerify`), a saved input whose queue marker was
+cleared (`queued`), and a lookup without a marker change (`lookup`).
+`arrival.transcriptUs` measures that operation in microseconds. It excludes
+any earlier save by the sending surface and precedes the preparation timer.
+Queued input keeps its original run and message identity. An ambiguous
+origin fails before the app removes the marker.
 
 `TurnAdmission` reserves a live arrival's place before `ChatTurnSteering` prepares its attachments.
 Restored runs keep their own place. A join requires the same data root, conversation and original
@@ -35,7 +76,8 @@ fact.
 
 A readable, untainted user arrival can withdraw unstarted proposals, dispatch slots and batch
 steps. An unstarted paired slot records `skipped` / `not_run`, `effects: none` and
-`reason: person_arrival`. Running calls finish and keep their receipts. The Mac step control can
+`reason: person_arrival`. Running calls finish and keep their receipts, except that a running Mac act's hands
+[yield before their next input](designs/event-mac-control.md). The Mac step control can
 withdraw remaining slots through a checkpointed `owner_withdrawal`. [Stop](STOP.md) owns
 cancellation of running work.
 
@@ -46,6 +88,17 @@ the saved attention batch, then records and checks delivery before `MindStream` 
 thought's owed inputs, retires the arrival checkpoint and wakes the sender. The reading turn
 answers for joined arrivals, and their original doors suppress a second reply. A terminal reader
 releases a claim with no delivery receipt so the retained arrival can take its own admission.
+A joined arrival is answered only by words that come after it: earlier prose and an earlier
+landed round never let the reading turn end silently once a newer arrival has been read.
+
+When the same personal [Desk occurrence](INTENTIONS.md#moments) reopens, `MindStream` checks
+the last three stopped batches with the same members, route and digest. Only an interrupted
+self turn can supply progress. Its delivery identifies the answer run, which names the heard
+turn. A user Stop stays distinct. Dispatch coverage must close with all ordinals present.
+The opening can name a change backed by its successful receipt and recorded act, or date an
+earlier read that may now be stale. Unconfirmed effects require reconciliation. This evidence
+stays outside the original request digest and recall query. It neither runs a call nor settles
+the outstanding answer.
 
 ## 2. The user message becomes durable
 
@@ -57,13 +110,28 @@ conversation rows, and the [experience record](EXPERIENCE.md) owns `heard`,
 `answer` and their outcomes. A durable input, a generated answer and acceptance by the delivery
 destination are distinct observations.
 
+The admitting surface binds [who spoke](EXPERIENCE.md#who-spoke) to the words
+on the held turn. A queued or resumed visible input reads `metadata.attribution`
+from its own transcript row. A hidden input carries it in
+`TurnCheckpoint.HiddenInput`. Regeneration carries the original message’s
+attribution independently of the checks that admit a retry.
+`AfterTurnOrigin` takes that evidence to the saved `CognitiveMomentTurn` used by
+both the live judgment and `memory_held`.
+
 ## 3. NativeAgent prepares the working set in parallel
 
 `TurnEngine` reads the admitted model and route, persona, context, attachments, queue
 and available actions. `NativeContextFlowRuntime` supplies the active context packet and its
 generation. `context.expand` reads offered pointers from the generation held for the turn.
-A thought woken by one carried Desk item opens with that step and its item first, and the
-item's resident-work atom is suppressed before selection ([Intentions](INTENTIONS.md#the-agents-words-for-it)).
+On a verified user message, the intentions section includes open [Desk questions](INTENTIONS.md#the-agents-words-for-it)
+for the agent to compare with the message. Reading them leaves them held.
+A thought woken by carried Desk items opens with the live steps it can show from one Desk read.
+Each step shown there is omitted from the intention rows and its resident-work atom is suppressed
+before selection. A single carried work identity also suppresses its own atom
+([Intentions](INTENTIONS.md#the-agents-words-for-it)).
+The [work glance](agent-communication.md#ongoing-work) uses local owner
+evidence. Verified peers receive only work linked to this conversation.
+Preparing the glance starts no external session client.
 With Remember across conversations on, the Home glance summarizes today's indexed
 conversation activity (`AgentScreen.daySoFar`). Over the whole day, not only the
 conversations Home or the Today item lists, it gives the number of conversations
@@ -74,16 +142,25 @@ conversations and the mind stream are excluded. The agent's own parts come to mi
 the way memories do. The packet carries up to four read actions from the first six
 matched actions and up to two distinct pages the ask touches. A matching item gives
 the specific page read, as in `{"page":"trust","item":"backups"}`, while a general
-page suggestion can include `page.show` for a window page and its bounded `Acts here`
-list described in [One Door](ONE_DOOR.md#one-door-every-action).
+page suggestion can include `page.show` for a window page and a bounded `Acts here`
+list of the page's acts the ask matched ([One Door](ONE_DOOR.md#one-door-every-action)).
 The packet can also carry a source read (`ability.read`) of one of the agent's own
-abilities that ranks among them (`AppActions.comesToMind`). Pages rank by meaning in
-the same index as actions, using the same page ranking as `find`. The nearest matching
+abilities that ranks among them (`AppActions.comesToMind`). Pages and actions share
+the index used by `find`. An explicit action or ability name brings it forward.
+A named contact, taken conversation label or helper supports the usual semantic
+threshold for its own actions. The name alone does not open the whole menu.
+An action ID word beyond the page name can identify an action on
+that page or support the usual semantic threshold. A match by meaning alone must
+clear attention's chance threshold for the size of the catalog. Labels and
+descriptions inform meaning. Their words and warning text also count as direct
+matches during deliberate discovery and call repair. The nearest matching
 pages come before pages reached through the top actions. The section says how to call
 what it names and when a read is due: live state is read, not remembered, and a fact
 the context already gives (the local time, the user, recent life) needs no read. An
 action it names is not named again in the authored ability listing of the same opening,
 unless its listing row carries a last run that did not succeed.
+After validating the conversation scope, the turn ranks these suggestions
+alongside packet rendering and the recent-life read. It joins both before delivery.
 What came to mind is traced as `context.parts`. A ranking failure is traced as
 `context.parts.unavailable` and the turn continues.
 
@@ -117,9 +194,13 @@ repair to the named source and continues unrelated conversation. A checked missi
 ## 4. The provider request is assembled
 
 `TurnStem` opens the selected program. `TurnEngine` runs the program's effects. The
-shipped `step` builds its first model request from the stable persona and pins and the dynamic
+shipped `step` builds its first model request from the stable persona (composed from
+[the self the agent holds in mind](AGENT_IS_THE_APP.md#the-self)) and pins and the dynamic
 context, recall and current moment. An attended thought whose no-op record stands can end on CPU.
-Session history replay and recall strip protocol debris from saved assistant prose. Conversation
+On a turn with the user, the history replayed is the user's whole lineage with the agent across
+doors and chats, in the order it settled (`SessionStrand`,
+[one lineage](conversation-context-history.md#the-users-conversations-are-one-lineage)); on any
+other turn it is the conversation's own transcript. Another conversation gives one run at a time: an exchange (the user's question and every row carrying the same run id, through that run's answer) or what the agent said there unasked (a run with no question, through its last words to the user). A run is taken only on positive evidence: at most one question, spoken by the user at the user's own door and steered by no one untrusted, and the agent's words in the same run steered by no one untrusted; nothing else of that conversation enters, and the same run is taken once, the turn's own conversation first. The agent's mind stream gives its thoughts the same way, one run at a time: a thought the agent opened itself, whose settled record names no one who steered it, that ended in words of the agent's that replay, from what woke it through those words; a thought that ended without words, or whose record of who steered it is missing, gives nothing. Session history replay and recall strip protocol debris from saved assistant prose. Conversation
 previews strip it when read for context. Stored transcripts keep their original words.
 `AgentScreen` renders the
 [shared recent-life reading](EXPERIENCE.md#reading-the-agents-own-record), and
@@ -128,7 +209,9 @@ door catalog travels with the live request.
 
 `TurnEngine` prepares context and the pending delivery writes before the model
 request. Provider output or an accepted silent round earns delivery credit. A turn that
-finishes on gathered context alone earns no provider delivery credit.
+finishes on gathered context alone earns no provider delivery credit. The answer carries
+the last delivered [recent-life reading](EXPERIENCE.md#reading-the-agents-own-record)
+so changes during the final model call can reach the next opening.
 
 ### How prompt caching reduces token cost
 
@@ -136,11 +219,16 @@ The shipped turn keeps stable persona and pins apart from the changing turn cont
 `TurnEngine` carries those sections to the selected adapter. Cache handling belongs to
 the adapter and depends on what the selected provider and codec accept, except on a route
 whose cache reuses only an earlier request's whole input (the ChatGPT sign-in route): there
-`ConversationPrefixSeeding` sets the request shape, ending the instructions with the turn's
-fresh context and sending the user's words in their replay form, with the exceptions listed in
+`ConversationPrefixSeeding` ends the opening instructions with the turn's fresh context
+and sends the user's words in their replay form. On tool continuations the adapter puts
+that same context immediately after the current user message as a developer message,
+so later rounds can reuse it. The boundaries and exceptions are in
 [Conversation context history](conversation-context-history.md#a-moments-context-is-sent-once).
 
-`SentConversation` holds the last request sent for each Gemini API conversation. A new turn can start
+For a lineage-reading turn the chat call, built once per round, carries the lineage's key as its
+cache scope (`LLMCall.cacheScope`), so the round's measurement, its send, provider caching and the
+whole-request replay below follow the user across chats.
+`SentConversation` holds the last request sent for each Gemini API conversation, or lineage. A new turn can start
 with that request and reply, byte for byte, when the current history through the previous user
 message accounts for every cached request row and the entire encoded assistant reply matches.
 Where history differs, only a verified prefix can be reused. Agreement is judged on the history's
@@ -153,13 +241,47 @@ Settlement saves the new prefix atomically and then trims that root to its eight
 modified entries. A failed save is logged and leaves the previous file in place. If trimming
 fails, the ledger logs the failure and any remaining entries stay available.
 
+DeepSeek uses the same in-memory, call-bound `reasoning_content` replay as
+Moonshot. The transcript supplies earlier history, and the checkpoint and
+receipts supply restarted calls. DeepSeek requires `reasoning_content` on every
+assistant row when tools and thinking are enabled. The transport includes the
+field in both thinking modes. Live tool-call rows reuse the model's reasoning
+when it is still held. Rows without held reasoning, including older replies,
+other providers' replies and partial prose, carry an empty string. Tool
+continuations carry a single result per call. A provider rejection carries the
+API's explanation. DeepSeek caches prefixes automatically, and the usage reader
+records cache hits from the stream's usage.
+
 ### Measuring the work before the model
 
-`SessionHistoryReader` selects replay from the current transcript read. Its shared decode memo
-keys pure rows by exact UTF-8 input, with a 48 MiB key budget and least-recently-read eviction.
+`SessionHistoryReader` selects replay from the current transcript read, and for a lineage from
+each member transcript read the same way. Replay and search use
+the same byte boundaries for complete lines and include any final unterminated row. Replay
+and strict full reads of a live session compare exact row bytes, including when a
+search page names the live transcript by path. Archive files stay outside this memo.
+On a miss the reader validates UTF-8 and parses object bytes directly. Rows with
+surrounding whitespace retain the same trimming and blank-line rules. Strict reads
+retain pending and repeated rows for evidence. An invalid UTF-8 row fails
+the read before new entries are published. A retained key owns just that row's bytes.
+The shared decode memo has a 48 MiB key budget and evicts the least recently read rows.
+Each read collects the matching dictionary positions and stages only newly decoded rows.
+Under the memo lock, if no other read has published, it refreshes recency at those positions
+before inserting any new keys. If another read published, it looks up the original keys in
+the snapshot and merges by exact bytes instead. `history.prompt.memoKeyWrites` counts
+keyed updates during replay, excluding in-place recency changes.
+Eviction sorts keys and read numbers without moving the decoded messages.
+Every replay checks pending delivery, damage and duplicate message IDs in the current order.
+Repeated stage durations add before conversion to milliseconds. Explicitly reported
+timings retain their units and rounding. `stageCount` counts distinct names in
+`stageMs`. The `history.prompt` row and byte counts describe the primary transcript.
 `HistoryRenderingMemo` holds the reusable render on its read result.
 
-`ModelRoundKernel` measures the encoded request and remeasures after fitting.
+`ModelRoundKernel` prepares the provider messages and counts their fixed content once per
+candidate. A result replacement creates a new candidate. The final check uses those exact
+messages, reads the current reasoning replay size, and checks the route's usage receipt,
+output allowance and physical limit again. With no tool results it goes straight to that
+final check. The `pointerChecks` count on `context.request.fit` covers only preliminary
+measurements for result replacement. The final check runs even when that count is zero.
 `SessionRequestFit` (`SessionContextRequestBuilder.swift`) fits retained conversation turns through the
 [conversation budget](conversation-context-history.md). `TurnToolResultPointers` fits retained
 result pointers against the physical input limit.
@@ -179,6 +301,62 @@ returned effects. `ToolDispatcher` exposes `app` as the only always-on resident 
 [one-door contract](ONE_DOOR.md) owns input binding, Trust, batch behavior and results.
 `ChatToolDispatchTracer` retains completion evidence and projects the provider view. A later
 result can carry a [practice note](HABITS.md#h3--keep-what-repeats-not-what-happened-once).
+
+The kernel checks each unfinished tool input as it streams. Past twice the
+[largest source a part may hold](skill_manifest_spec.md) (room for its JSON escapes), an input
+that no action could accept, it leaves that stream before dispatch and discards the proposals from
+that round. Structured inputs report their own byte counts. Held text with
+an open named call is checked in increments of at least 1 KiB after the
+initial threshold. This budget applies to a draft, independent of elapsed
+time, visible prose, prior tool results, finished actions and work in flight.
+The [one correction](TURN_RESILIENCE.md#4-provider-liveness) travels in the
+same turn log as the other observations.
+
+The turn program's `result` event carries call identity and outcome, any
+`waiting` state and the collapsed `effect`. Its `did` holds `operations`
+recorded since the previous result and a `truncated` flag. The bound app door
+records actions when they return, including actions reached from a batch,
+script or ability. It keeps the first 32 in completion order and sets
+`truncated` if more ran. The stem completes a dispatch round before it emits
+its result events, so the first result of a multi-call round carries the
+operations already recorded in that round. Before-run refusals and journal
+answers that skip dispatch add no row. A live recheck records the action it
+actually runs. Older saved events replay as saved, including those without `did`.
+
+Each operation has the catalog `action` ID and a `status` of `succeeded`,
+`failed` or `uncertain` from the action's result verdict. Unknown effects
+make the status uncertain, and an action that throws after it began is
+recorded as uncertain. An answer that only waits on the user, or a refusal
+with no effect, adds no row. A successful declared read has `effect: "read"`.
+An action whose result reports effects occurred or were partial, or that
+succeeded without stating its effects, has `effect: "write"` or
+`"irreversible"` according to its write declaration. `target`, when present,
+is an opaque token for the action page and its declared subject values within
+the turn, or its `id` argument (else its `kind`) when it declares no subject; text is compared
+without case or surrounding space. `version` is the revision the action's own
+answer names: its top-level `version` string, else a save's
+`candidate_digest` or a document's `content_digest`, else the `version` of the
+`source` it read. `delivery` is the
+delivery the owner of a send named for it (`answered`, `delivered`, `queued`,
+`held`, `unconfirmed` or `failed`), when its answer names one. `expects_reply` is the
+caller's own stated intent for a send, present only when the call stated it.
+
+The turn program may hold nerves: functions in an object named `nerves`. After
+each step the runtime hands every nerve its own `seen` (a copy it may change)
+and the event, and takes back optional `seen`, `notebook` settings, a
+`note` and `before` words. Notebook settings are written with the step's
+effects, and a note joins the next model call as its own paragraph. On a
+`model` event with calls, the wrapper holds the whole round with the joined
+`before` words. The turn log keeps the decision for any call selected from
+that round, including during repair. Each selected call settles as an ordinary
+before-run refusal with a result event and the usual transcript rules. The wrapper
+remembers the last 32 held round digests, hashing call names and inputs with sorted
+keys. A matching round proceeds without another nerve hold. A nerve is
+part of the turn program and has no failure domain of its own: one that
+throws is the program throwing, named by nerve and event, and the stem
+recovers it as it recovers any throwing step (the kept version is swapped
+in, the turn replays through it, the trial is set aside and the agent is
+told what threw).
 
 `ChatTurnExecution` keeps the latest `LocalToolImage.roundImages` images delivered
 through `LocalToolImage`, dropping the oldest as new ones arrive. This holds until
@@ -275,11 +453,14 @@ agent's acts are steps. A wait is a state of the turn, never a step: a notice, a
 or network wait, thinking, stream progress, settled reply text and a working
 transition change the turn's words, phase and line, never its steps. The reducer
 is `TurnPresentationReducer` (`TurnPresentation.swift`); `TurnFace.Step` is the
-row.
+row. A turn has that one presentation, and every door renders it: Telegram's card
+and the phone fold the same stream events through
+`TurnPresentationReducer+Stream.swift`, and the phone shows the state's
+`presenceLine` ([mobile companion](mobile_companion.md#transport-architecture)).
 
 While a step runs, it is what the agent is doing: `TurnCardReadout` keeps the card
 on it whatever the turn's phase, a stall included, and its clock reads the step's
-own start and never says "no movement". Only Stop, a pending approval and a block
+own start and says "no movement" only once the turn itself enters `.stalled`. Only Stop, a pending approval and a block
 on the user speak over it. A turn that ended waiting on the user is an ending of
 its own (`waiting_on_person`): never interrupted, never unknown; once its approval
 is decided or ends, it reads as done. The card's states and words are owned by
@@ -376,6 +557,9 @@ Action arguments reach their action as written; each action reads an instant wit
 its explicit offset. The `app` result shown to the model renders whole UTC
 instant values with the Mac's current offset, keeping fractional seconds. Traces,
 dispatch records and repeat comparisons use the original result timestamps.
+In a successful script the model sees each action’s argument form on first use
+and again when it changes. This also applies to checkpoint replay. The full
+[receipt](ONE_DOOR.md) keeps every form and the script’s returned value stays intact.
 
 What Full Mac lets the agent do, and what still asks or stays the user's, is
 stated in the [authority contract](ONE_DOOR.md#authority-and-receipts); peer
@@ -401,9 +585,10 @@ the serialized reply fits within 48,000 bytes, including the step overview,
 text previews, continuation and retention metadata.
 `ProviderToolResultPage` and `ProviderToolResultRecoveryStore`
 own this boundary for every tool, dispatch preview and context-overflow
-pointer in the engine root's `tool_results/`. Program returns cross the helper transport whole; a script's or
-part's journal keeps every step's answer privately for replay, and its receipt's
-`calls` show each step's identity and outcome, never its raw result (the
+pointer in the engine root's `tool_results/`. Program returns cross the helper transport whole.
+Strict parts keep journaled answers privately for replay. Top-level scripts hold
+redacted observations in memory. Their receipts' `calls` show each step's
+identity and outcome, never its raw result (the
 [receipts law](ONE_DOOR.md#authority-and-receipts)). No helper prefix
 bypasses retention.
 `shell.run` and `shell.bash` carry captured stdout and stderr whole up to 256 KiB
@@ -419,7 +604,8 @@ When more search pages remain, the literal query is in `next_call.input.args`.
 `result.page` reads that handle without running the action again. Producing
 conversations are metadata, never body scope; an untrusted-steered turn can read
 only handles produced by its conversation or, when it has no conversation, by
-that turn itself. Other turns read any handle.
+that turn itself. Other turns read any durable handle. Script observation names
+use the same selector and pager over the held value, with no durable entry.
 The handle holds the answer, not its source: when the answer said its source has
 more, paging carries `source_continues` and never reads the source on. Page,
 raw, query and section reading are owned by
@@ -430,8 +616,11 @@ store. Reading on follows the answer's own `next_call`; no read position is kept
 between calls ([one door](ONE_DOOR.md)).
 Every store write structurally redacts parsed values and then redacts text,
 in a 0700 folder with 0600 files.
-Pruning deletes the saved file too; an aged-out remedy directs inspection of
-affected state, never promises that file. Failed retention, an unavailable body or
+Pruning deletes the saved file too. An unavailable handle offers a scoped
+receipt check, keeping its exact ID when available. The reader no longer
+scans the retention window or infers expiry from absence. If no receipt is
+available, inspect the affected state. Never repeat a write to recover its
+output. Failed retention, an unavailable body or
 an incomplete page reports its own failure, never an unretained prefix or a
 verdict about the original action's effects. A retention failure keeps the
 complete result in its caller's dispatch record.
@@ -500,8 +689,15 @@ Source: `Resources/abilities/turn.js` (`step`, `stable`, `dynamic`),
 `BodyRuntime/AppDoor/Dispatch/ProviderToolResultRecoveryStore.swift`,
 `BodyRuntime/AppDoor/Dispatch/ProviderToolResultPage.swift` and
 `DeskCore/TrustCenter/PeerTurnEffectPolicy.swift`.
-The shipped program speaks a round's one standing deed result directly when it carries `say`. It
-can also end on a clean, quiet closing result. Otherwise it can request the next round, or end
+The shipped program speaks a round's one standing deed result directly when it carries `say`: the
+words the deed requested with `then_say`, or the words a script formed and returned as `say`, judged
+by the same closing judge ([scripts](ONE_DOOR.md#scripts)); the after-turn work still runs. It
+can also end on a clean, quiet closing result. A result's `spoken` is true once no words are owed:
+after the agent has spoken in the turn, or throughout a thought of the agent's own that has no
+delivery destination and whose record holds no arrival it read, a replayed one included (a
+restart keeps it without a destination), so such a thought whose acts landed cleanly can end
+on its learned [closing](SURPRISE.md#the-law) without another model round; unknown, partial or
+failed effects never offer one. Otherwise it can request the next round, or end
 after the provider's words. [Turn resilience](TURN_RESILIENCE.md) covers failed or interrupted
 streams.
 
@@ -519,7 +715,10 @@ it from saved proof before releasing the session. Without that proof the outcome
 stays unknown and recovery keeps the checkpoint owed.
 
 When the program requests `after`, `TurnEngine` offers the exchange to the
-[lived-moment owner](SUBCONSCIOUS.md#lived-moments). The structured settlement can also submit an
+[lived-moment owner](SUBCONSCIOUS.md#lived-moments). The queue retains the
+sensory reads and dispatch count, releasing the chat preparation and tool
+result array. The structured settlement can also submit an
 accepted input whose reply failed, stopped or could not be saved. It marks the absence of a
 delivered reply. The after-turn decision can affect memory, cares and
-[promises](INTENTIONS.md#promises-the-agent-makes) using the recorded evidence.
+[promises](INTENTIONS.md#promises-the-agent-makes) using the recorded evidence, and a way of being
+the agent undertakes to the user arrives in [its self](AGENT_IS_THE_APP.md#the-self) with the promises.

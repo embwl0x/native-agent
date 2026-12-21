@@ -380,13 +380,13 @@ extension CognitiveSubstrate {
     func feelingFrame(
         request: CognitiveCapsuleRequest,
         read: CognitiveFrozenRead,
-        dreamFeeling: String,
         leadWord: FeltFrameLead?,
         counterWord: String?,
         object: String?,
         presentationState: inout CognitiveCapsulePresentationState,
-        turn: Turn?
-    ) -> CognitiveFeelingFrame {
+        turn: Turn?,
+        recalledMoment: CognitiveRecalledMoment? = nil
+    ) -> (frame: CognitiveFeelingFrame, withRecall: CognitiveFeelingFrame?) {
         let cognitionAvailable = Self.frameCognitionAvailable(read)
         let fingerprint = cognitionAvailable ? leadWord : nil
         let lead = fingerprint?.word
@@ -483,7 +483,8 @@ extension CognitiveSubstrate {
         if let hurting, !named.contains(where: { $0.id == hurting.id }) {
             named = Array(named.prefix(1)) + [hurting]
         }
-        let cares: [String] = named.map { care in
+        var recalledDetail: (index: Int, text: String)?
+        let cares: [String] = named.enumerated().map { index, care in
             let hurts = care.id == hurting?.id
             let movement: CognitiveCare.Moment?
             if hurts {
@@ -492,20 +493,40 @@ extension CognitiveSubstrate {
                 let moved = care.story.filter { $0.at <= read.fixedAt && $0.moved != 0 }
                 movement = moved.max(by: { abs(care.onMind($0, at: read.fixedAt)) < abs(care.onMind($1, at: read.fixedAt)) })
             }
-            let subject: String
-            if care.origin == .seed, let movement, !movement.note.isEmpty { subject = movement.note }
-            else { subject = care.about }
             let felt = movement.flatMap { $0.felt.isEmpty ? nil : $0.felt }
-            return capsuleLineText(subject, maxCharacters: CognitiveInnerStateReading.careSubjectCharacters)
-                + (felt.map { " (\($0))" } ?? "")
+            let feeling = felt.map { " (\($0))" } ?? ""
+            let subject: String
+            if care.origin == .seed, let movement, !movement.note.isEmpty {
+                subject = movement.note
+                if let recalledMoment,
+                   recalledMoment.occurredAt == movement.at,
+                   recalledMoment.id == CognitiveRecalledMoment.identity(careID: care.id, occurredAt: movement.at),
+                   recalledMoment.text == movement.note,
+                   care.story.filter({ $0.at == movement.at && $0.moved != 0 && !$0.note.isEmpty }).count == 1,
+                   let detail = remindedOfDetail(for: recalledMoment, at: read.fixedAt) {
+                    recalledDetail = (index, detail.text + feeling + " (\(detail.age))")
+                }
+            } else {
+                subject = care.about
+            }
+            return capsuleLineText(subject, maxCharacters: CognitiveInnerStateReading.careSubjectCharacters) + feeling
         }
-        if !cares.isEmpty { sentences.append("On my mind: \(cares.joined(separator: "; ")).") }
-        if !read.carePeopleAvailable { sentences.append("The people my cares belong with are unread just now.") }
-        sentences.append(dreamFeeling)
-        let paragraph = sentences.joined(separator: " ").components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }.joined(separator: " ")
+        let leading = sentences, shownWords = frameWords, peopleRead = read.carePeopleAvailable
+        func frame(with cares: [String]) -> CognitiveFeelingFrame {
+            var phrases = leading
+            if !cares.isEmpty { phrases.append("On my mind: \(cares.joined(separator: "; ")).") }
+            if !peopleRead { phrases.append("The people my cares belong with are unread just now.") }
+            let paragraph = phrases.joined(separator: " ").components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }.joined(separator: " ")
+            return CognitiveFeelingFrame(paragraph: paragraph, words: shownWords)
+        }
         presentationState.feltShown = frameWords.isEmpty ? nil : frameWords.joined(separator: ", ")
-        return CognitiveFeelingFrame(paragraph: paragraph, words: frameWords)
+        let withRecall = recalledDetail.map { detail in
+            var expanded = cares
+            expanded[detail.index] = detail.text
+            return frame(with: expanded)
+        }
+        return (frame(with: cares), withRecall)
     }
 
     func feltContributingObject(

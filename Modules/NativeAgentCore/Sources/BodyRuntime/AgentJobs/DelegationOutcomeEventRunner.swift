@@ -5,7 +5,7 @@ import PersistenceCore
 import DeskCore
 import NativeAgentShared
 import ProviderRouting
-// Blueprint: | `DelegationOutcomeEventRunner.swift` | Reconcile delegation outcomes from events and deadlines |
+// Blueprint: | `DelegationOutcomeEventRunner.swift` | Reconcile delegations and signal due Codex pickup checks from events and deadlines. |
 
 struct DelegationOutcomeEventRunner: EventDeadlineLoopRunner {
     let underlying: DelegationOutcomeLoop
@@ -22,6 +22,7 @@ struct DelegationOutcomeEventRunner: EventDeadlineLoopRunner {
     func tickOutcome() async -> LoopTickOutcome {
         do { try ProviderStreamGuardConfig.fromEnvironment().validate() }
         catch { return .failed(error: error.localizedDescription) }
+        await AgentJobFlights.shared.checkPickups(in: dataRoot, now: Date())
         if await deferral.takeReplyReconciliation() {
             do { try await port.reconcileReplyDeliveries(dataRoot: dataRoot) }
             catch {
@@ -144,6 +145,7 @@ struct DelegationOutcomeEventRunner: EventDeadlineLoopRunner {
     }
 
     func nextMeaningfulDeadline(after now: Date) async -> Date? {
+        let pickup = await AgentJobFlights.shared.nextPickup(in: dataRoot).map { max($0, now.addingTimeInterval(0.001)) }
         var quietEnd: Date?
         do {
             if let window = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot),
@@ -191,13 +193,13 @@ struct DelegationOutcomeEventRunner: EventDeadlineLoopRunner {
                 }
                 return latest > checkedAt ? latest : nil
             }.min()
-            return [quietEnd, earliestStaleNoticeExpiry, next.map { max($0, now.addingTimeInterval(0.001)) }].compactMap { $0 }.min()
+            return [pickup, quietEnd, earliestStaleNoticeExpiry, next.map { max($0, now.addingTimeInterval(0.001)) }].compactMap { $0 }.min()
         } catch is CancellationError {
             return nil
         } catch {
             await BackgroundLoopLifetimes.shared.recordOutOfBandOutcome(loopId: loopId,
                 outcome: .failed(error: "Desk continuation deadlines are unavailable: \(error.localizedDescription)"))
-            return [quietEnd, earliestStaleNoticeExpiry].compactMap { $0 }.min()
+            return [pickup, quietEnd, earliestStaleNoticeExpiry].compactMap { $0 }.min()
         }
     }
 }

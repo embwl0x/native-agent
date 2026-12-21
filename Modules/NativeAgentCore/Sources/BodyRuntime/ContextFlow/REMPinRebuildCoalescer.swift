@@ -19,7 +19,7 @@ actor REMPinRebuildCoalescer {
             changedAgain = false
             await Task.detached(priority: .utility) { [dataRoot] in
                 do {
-                    try REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
+                    try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
                 } catch {
                     nativeLog("[rem-pins] rebuild after a persona write failed: %@",
                           String(describing: error))

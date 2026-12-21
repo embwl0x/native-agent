@@ -138,7 +138,7 @@ extension MacControl {
         case .admitted(let admitted): anchor = admitted
         }
         let windows: (actWindows: [MacAXWindowRef], actWindow: MacAXWindowRef)
-        switch matchActWindow(handle: request.handle, frame: anchor.frame, framePid: anchor.framePid, context: context) {
+        switch await matchActWindow(handle: request.handle, frame: anchor.frame, framePid: anchor.framePid, context: context) {
         case .refused(let refusal): return refusal
         case .admitted(let admitted): windows = admitted
         }
@@ -148,7 +148,7 @@ extension MacControl {
         case .admitted(let admitted): identity = admitted
         }
         let resolved: (live: MacLookAffordance, target: MacAXActTarget)
-        switch resolveActTarget(entry: anchor.entry, handle: request.handle, frame: anchor.frame, framePid: anchor.framePid,
+        switch await resolveActTarget(entry: anchor.entry, handle: request.handle, frame: anchor.frame, framePid: anchor.framePid,
                                 actWindow: windows.actWindow, identityScoped: identity.identityScoped, identityPercept: identity.identityPercept,
                                 verb: request.verb, context: context) {
         case .refused(let refusal): return refusal

@@ -23,11 +23,16 @@ struct WorkPaneSenseView: View {
                 }
                 return AnyView(SealedSenseWebView(presentation: presentation, client: appModel.client, error: $error)
                     .id(Identity(sense: presentation.senseID, revision: presentation.revision))
-                    .frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity))
+                    .frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous)
+                            .strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    })
             })
         }
-        .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-        .padding(.bottom, NativeAgentShellLayout.roomGutter)
+        .padding(WorkPane.inset)
         .onChange(of: Identity(sense: presentation.senseID, revision: presentation.revision)) { error = nil }
     }
 }

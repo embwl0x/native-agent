@@ -1,7 +1,7 @@
 import Foundation
 import PersistenceCore
 import MindCore
-// Blueprint: | `DreamPendingWork.swift` | Journal checkpoints for diary publication and dream effect settlement |
+// Blueprint: | `DreamPendingWork.swift` | Journal checkpoints for diary publication, dream effects and canonical IDs of saved lessons |
 
 struct DreamPendingWork: Codable, Sendable {
     static let identityPrefix = "<!-- dream-id "
@@ -29,6 +29,9 @@ struct DreamPendingWork: Codable, Sendable {
     var completion: Completion?
     var completedSteps: [String: String]?
     var notes: [String: String]?
+    var night: UUID?
+    var weight: Double?
+    var presented: [String]?
 
     struct Completion: Codable, Sendable {
         let occurredAt: Date
@@ -40,12 +43,16 @@ struct DreamPendingWork: Codable, Sendable {
         let id: UUID
         let offered: Int
         var saved = 0
+        var savedMemoryIds: [String]?
     }
 
-    mutating func finishLesson(at index: Int, saved: Bool, epoch: UInt64) {
+    mutating func finishLesson(at index: Int, savedID: String?, epoch: UInt64) {
         if mindEpoch == nil { mindEpoch = epoch }
-        if lessonReceipt == nil { lessonReceipt = LessonReceipt(id: UUID(), offered: lessons.count) }
-        if saved { lessonReceipt?.saved += 1 }
+        if lessonReceipt == nil { lessonReceipt = LessonReceipt(id: UUID(), offered: lessons.count, savedMemoryIds: []) }
+        if let savedID {
+            lessonReceipt?.saved += 1
+            lessonReceipt?.savedMemoryIds?.append(savedID)
+        }
         lessons.remove(at: index)
         if lessons.isEmpty { finish("lessons") }
     }
@@ -53,6 +60,9 @@ struct DreamPendingWork: Codable, Sendable {
     func checkLessonReceipt() throws {
         guard let receipt = lessonReceipt else { return }
         guard mindEpoch != nil else { throw PersistenceCoreError.ioFailure("retained dream lesson receipt has no mind epoch") }
+        if let ids = receipt.savedMemoryIds, ids.count != receipt.saved || ids.contains(where: { $0.isEmpty }) {
+            throw PersistenceCoreError.ioFailure("retained dream lesson identities differ from saved lessons")
+        }
         guard receipt.offered > 0, receipt.offered >= lessons.count,
               receipt.saved >= 0, receipt.saved <= receipt.offered - lessons.count else {
             throw PersistenceCoreError.ioFailure("retained dream lesson receipt counts differ from lesson progress")
@@ -61,10 +71,12 @@ struct DreamPendingWork: Codable, Sendable {
 
     var lessonReceiptPayload: JSONValue? {
         guard lessons.isEmpty, let receipt = lessonReceipt else { return nil }
-        return .object([
+        var fields: [String: JSONValue] = [
             "date": .string(date), "dreamId": .string(id.uuidString), Self.lessonReceiptIDKey: .string(receipt.id.uuidString),
             "offered": .int(Int64(receipt.offered)), "saved": .int(Int64(receipt.saved)), "failed": .int(Int64(receipt.offered - receipt.saved))
-        ])
+        ]
+        if let ids = receipt.savedMemoryIds { fields["savedMemoryIds"] = .array(ids.map(JSONValue.string)) }
+        return .object(fields)
     }
 
     mutating func acknowledgeLessonReceipt() {
@@ -88,10 +100,7 @@ struct DreamPendingWork: Codable, Sendable {
         let previousDiary: Data?
         let consumedThrough: Date
         var materialThrough: Date? = nil
-    }
-
-    var isPublished: Bool {
-        publication == nil && completedSteps?[Self.publicationStep] == "done"
+        var dreamt: DreamReport.Dreamt? = nil
     }
 
     mutating func finishPublication() {
@@ -101,12 +110,6 @@ struct DreamPendingWork: Codable, Sendable {
 
     var pendingCompletion: Completion? {
         completedSteps?[Self.completionStep] == nil ? completion : nil
-    }
-
-    var settledCompletion: Completion? {
-        let result = completedSteps?[Self.completionStep]
-        guard isPublished, result == "done" || result == "skipped: " + Self.completionDisabledReason else { return nil }
-        return completion
     }
 
     var isSettled: Bool {

@@ -170,7 +170,9 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             }
             switch surface {
             case "telegram", "slack":
-                guard let destination = try text("destinationId") else { return PersonOrigin(thread: nil, session: nil) }
+                guard origin["senderIsNotOwner"] != .bool(true), let destination = try text("destinationId") else {
+                    return PersonOrigin(thread: nil, session: nil)
+                }
                 let thread = try text("threadId")
                 return PersonOrigin(thread: surface == "telegram" ? .telegram(chat: destination, thread: thread)
                                     : .slack(channel: destination, thread: thread), session: nil)

@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `MemoryStorage+Projections.swift` | `MemoryStorage`, `userPromptCore`: committed page regions, bounded Today moments, ordered derived hooks and user prompt core |
+// Blueprint: | `MemoryStorage+Projections.swift` | Page regions, Today moments, projection hooks and pin-first reads for the user picture |
 
 extension MemoryStorage {
     public enum PageProjection: Sendable, Hashable {
@@ -19,6 +19,7 @@ extension MemoryStorage {
                            status, lifecycle, valid_from, valid_to, observed_at, evidence_json, metadata_json
                     FROM memories
                     """), SQLRequest<Row>(sql: "SELECT * FROM proposals"),
+                 SQLRequest<Row>(sql: "SELECT * FROM presentation_answers"),
                  SQLRequest<Row>(sql: "SELECT content_hash FROM tombstones"),
                  SQLRequest<Row>(sql: "SELECT * FROM correction_occurrences"),
                  SQLRequest<Row>(sql: "SELECT * FROM correction_proposal_occurrences"),
@@ -113,9 +114,7 @@ extension MemoryStorage {
         guard !projectionsClosed, self.userMDGenerator === generator else { return }
         if !replayedStartupUserProjection {
             replayedStartupUserProjection = true
-            for persona in Set(startupBoundEvictions.map(\.personaId)) {
-                pokeUserMDRegen(persona: persona)
-            }
+            if !startupBoundEvictions.isEmpty { pokeUserMDRegen() }
         }
     }
 
@@ -141,18 +140,18 @@ extension MemoryStorage {
         }
     }
 
-    func pokeUserMDRegen(persona: String) {
+    func pokeUserMDRegen() {
         guard !projectionsClosed, let gen = userMDGenerator else { return }
         _ = enqueueUserMDProjection {
-            do { try await gen.requestRegeneration(persona: persona) }
-            catch { await self.recordUserProjectionFailure(error, persona: persona) }
+            do { try await gen.requestRegeneration() }
+            catch { await self.recordUserProjectionFailure(error) }
         }
     }
 
-    private func recordUserProjectionFailure(_ error: Error, persona: String) {
+    private func recordUserProjectionFailure(_ error: Error) {
         let dataRoot = path.deletingLastPathComponent().deletingLastPathComponent()
         RepairOwed.owe(dataRoot, id: "user-projection:" + UUID().uuidString, kind: .act, operation: "memory.user_projection",
-            owner: "USER.md", words: "USER.md projection request failed for \(persona): \(error)")
+            owner: "USER", words: "Regenerating the USER document could not be asked for: \(error)")
     }
 
     private func enqueueUserMDProjection(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never>? {
@@ -271,7 +270,7 @@ extension MemoryStorage {
         guard !rows.isEmpty else { return }
         invalidateRecallCache()
         if regenerateUserMD {
-            for persona in Set(rows.map(\.personaId)) { pokeUserMDRegen(persona: persona) }
+            pokeUserMDRegen()
         }
         for row in rows {
             pokeSpotlight(row)
@@ -294,27 +293,41 @@ extension MemoryStorage {
         }
     }
 
+    private static let userPictureSQL = """
+        SELECT \(memoryProjectionColumns) FROM memories
+        WHERE status = 'active' AND persona_id = ? AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
+            AND (json_type(metadata_json, '$.pinned') IS 'true') = ?
+        """
+
+    func userDocumentPins(persona: String) async throws -> [StoredMemory] {
+        try await dbPool.read { db in
+            try Row.fetchAll(db, sql: Self.userPictureSQL + " ORDER BY created_at DESC", arguments: [persona, true])
+                .map(Self.decodeMemoryProjection)
+        }
+    }
+
     public func userPromptCore(surface: String, rehearsing: Bool = false) async throws -> (facts: [String], established: Bool) {
         let now = Date()
         return try await dbPool.read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT \(Self.memoryProjectionColumns) FROM memories WHERE status = 'active' AND persona_id = ?
-                    AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
-                ORDER BY COALESCE(json_extract(metadata_json, '$.pinned_order'), 0), created_at, id
-            """, arguments: [MemoryV2Defaults.personaID]).map(Self.decodeMemoryProjection).filter {
-                MemoryRecordDisclosurePolicy.classify(MemoryRecord(stored: $0), at: now)?
-                    .permits(surface: surface, personaID: nil) == true
-            }
-            func userFacts(_ memories: [StoredMemory]) throws -> some Sequence<String> {
-                if rehearsing, memories.contains(where: { !MemoryDataProvenance.recorded(in: $0.metadata).isEmpty }) {
+            func visible(_ row: Row) throws -> StoredMemory? {
+                let memory = try Self.decodeMemoryProjection(row)
+                guard MemoryRecordDisclosurePolicy.classify(MemoryRecord(stored: memory), at: now)?
+                    .permits(surface: surface, personaID: nil) == true else { return nil }
+                if rehearsing, !MemoryDataProvenance.recorded(in: memory.metadata).isEmpty {
                     throw MemoryV2Error.underlying("Reading these facts requires live contact trust.")
                 }
-                return UserMDGenerator.userFacts(dataRoot: self.dataRoot, memories: memories, now: now)
+                return memory
             }
-            let pinned = rows.filter { Self.metadataFlag($0.metadata, "pinned") }
-            let facts = Array(try userFacts(pinned))
+            let order = " ORDER BY COALESCE(json_extract(metadata_json, '$.pinned_order'), 0), created_at, id"
+            let pins = try Row.fetchAll(db, sql: Self.userPictureSQL + order, arguments: [MemoryV2Defaults.personaID, true])
+                .compactMap(visible)
+            let facts = Array(UserMDGenerator.userFacts(dataRoot: self.dataRoot, memories: pins, now: now))
             if !facts.isEmpty { return (facts, true) }
-            return (facts, try userFacts(rows).contains { _ in true })
+            let others = try Row.fetchCursor(db, sql: Self.userPictureSQL, arguments: [MemoryV2Defaults.personaID, false])
+            while let row = try others.next() {
+                if let memory = try visible(row), UserMDGenerator.userFactText(memory, now: now) != nil { return ([], true) }
+            }
+            return ([], false)
         }
     }
 }

@@ -14,13 +14,16 @@ check.
 
 `MindStream` reads the no-op outcomes for attended thoughts. The bundled turn may end a thought on
 CPU when its no-op reading says `silent`. That reading uses a hit and miss cost of one and
-requires a thought with no owed happening or night repair. A learned silence applies only where it
+requires a thought with no owed happening or night repair. An hour whose absence has ended by
+the time its thought is admitted reads `silent` whatever the record
+([the hour](SUBCONSCIOUS.md#the-hour)). A learned silence applies only where it
 was learned: the reading counts an earlier evidence thought of the class only when its contributing
 doors include every door contributing now, a contributing door being one whose member landed
 positive worth in its `attention.weigh` row; a positive-worth landing with no door is an unreadable
 record, never an empty door set. A thought through a contributing door with no earlier evidence on
 that class has no standing, so it thinks; the first such thought that completes as `hit` or `empty`
-establishes that door's history. The reading names those doors in `noop.doors`. Unreadable thought rows count toward
+establishes that door's history. The reading's `noop.doors` and the thought's saved
+[`contributingDoors`](SUBCONSCIOUS.md#attention) come from the same check. Unreadable thought rows count toward
 the number of tries for any class they could belong to, without adding to its empty outcomes.
 `AdaptiveMemoryPromoter` reads yielded and empty reflection outcomes by what the judgment may
 decide, speaker and reply size. A settlement-only judgment's class carries a `settles:` prefix,
@@ -40,13 +43,14 @@ that turn, and unreadable evidence keeps the judgment.
 Missing or unreadable evidence leaves the ordinary judgment in place.
 [Lived moments](SUBCONSCIOUS.md#lived-moments) owns the interpretation and settlement.
 
-`TurnEngine` can offer quiet close after the agent has spoken and an eligible round of
-writes to its own records has settled. `AdaptiveMemoryPromoter` reads the prior outcomes for that
+`TurnEngine` can offer quiet close after the agent has spoken, or in a thought of the agent's
+own that owes nobody words (no delivery destination and no arrival read in it), and an eligible
+round of writes to its own records has settled. `AdaptiveMemoryPromoter` reads the prior outcomes for that
 action class with a miss cost of two and a hit cost of one. A wait, uncertain effect, pending
-arrival, card or requested closing words retains the read-back. The learning window is the
+arrival, card, or closing words requested or returned by a script retains the read-back. The learning window is the
 retained [experience detail horizon](EXPERIENCE.md#storage), with up to 4,096 outcomes per
 reading. A CPU quiet close skips the model and contributes no observation. A closing model
-round that runs and completes silently can teach `empty`.
+round that runs and completes with a truly empty answer can teach `empty`; malformed output teaches nothing.
 
 ## The agent learns from surprise
 
@@ -70,6 +74,9 @@ by the agent, with that recorded surprise entry as evidence. `how` maps to `skil
 all lesson writes have settled. For older journals, counting starts with the lessons still queued
 on upgrade. `DreamPendingWork` retains the progress and receipt ID until the ledger and trace
 acknowledge the receipt or Clear discards it. A successful canonical save can reassert an existing memory.
+New lesson receipts keep each successful save's canonical ID in `savedMemoryIds`, in save order.
+An older pending batch without these IDs retains its original receipt. Match IDs to later
+context selections and the work that followed. Selection alone establishes no benefit.
 
 `EngineSleep` reads the same surprise evidence for version accounting. Multiple surprise kinds on
 one settled turn count as one affected use. Heals can remain diagnostic for the source set aside.

@@ -226,11 +226,11 @@ public struct AppActionBinding: Sendable {
     }
 
     public static func declaredBinding(_ id: String) -> AppActionBinding? {
-        projected { try declarations.actions.get()[id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] }
+        projected { try declarations.actions.get()[ToolNameAliases.currentAction(id)] }
     }
 
     public static func binding(_ id: String, turn: Turn?, catalog: [String: AppActionBinding]? = nil, parts: PartLookup? = nil) throws -> AppActionBinding? {
-        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = ToolNameAliases.currentAction(id)
         guard !key.isEmpty else { return nil }
         if let saved = try declarations.actions.get()[key] { return saved }
         if let catalog { return catalog[key] }

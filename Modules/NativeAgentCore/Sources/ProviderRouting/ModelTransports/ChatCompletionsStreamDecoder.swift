@@ -42,12 +42,12 @@ public struct ChatCompletionsStreamDecoder {
         _ events: Events, continuation: AsyncThrowingStream<LLMMessageStreamEvent, Error>.Continuation,
         request: URLRequest, providerID: String, model: String,
         started: UInt64, telemetry: LLMCallTraceRecorder, call: LLMCall,
-        replay: ChatReasoningReplay? = nil
+        replay: ChatReasoningReplay? = nil, sentToolCallIDs: Set<String>? = nil
     ) async throws where Events.Element == SSEEvent {
         var ttftMs: Int?
         var reply = ""
         do {
-            try await consumeFrames(events) { [mode] frame in
+            try await consumeFrames(events, providerID: providerID) { [mode] frame in
                 if ttftMs == nil, frame.content != nil || frame.toolCallDeltaCount > 0 {
                     ttftMs = Int((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000)
                 }
@@ -74,7 +74,11 @@ public struct ChatCompletionsStreamDecoder {
         }
         try Task.checkCancellation()
         let terminal = Result {
-            try finalizedToolCalls(providerID: providerID, allowsSilentCompletion: call.allowsSilentCompletion)
+            let calls = try finalizedToolCalls(providerID: providerID, allowsSilentCompletion: call.allowsSilentCompletion)
+            if var seen = sentToolCallIDs, !calls.allSatisfy({ seen.insert($0.id).inserted }) {
+                throw ProviderFailure.Diagnostic(cause: .malformedResponse, detail: "\(providerLabel) returned a duplicate tool call ID.")
+            }
+            return calls
         }
         let terminalError: Error? = switch terminal {
         case .success: streamError
@@ -113,6 +117,10 @@ public struct ChatCompletionsStreamDecoder {
     }
 
     public mutating func consume(payload: String) throws -> DecodedFrame {
+        try consume(payload: payload, providerID: nil)
+    }
+
+    private mutating func consume(payload: String, providerID: String?) throws -> DecodedFrame {
         var frame = DecodedFrame()
         if payload.isEmpty { return frame }
         if payload == "[DONE]" {
@@ -129,7 +137,7 @@ public struct ChatCompletionsStreamDecoder {
         try throwIfChatCompletionsProviderError(root)
         if let usageObj = root["usage"] as? [String: Any] {
             var captured = usage ?? LLMUsage()
-            captured.merge(LLMUsage.fromOpenAIChatCompletions(usageObj))
+            captured.merge(providerID == "deepseek" ? LLMUsage.fromDeepSeekChatCompletions(usageObj) : LLMUsage.fromOpenAIChatCompletions(usageObj))
             usage = captured
             LLMCallTraceRecorder.captureUsage(captured)
         }
@@ -252,11 +260,11 @@ public struct ChatCompletionsStreamDecoder {
     }
 
     private mutating func consumeFrames<Events: AsyncSequence>(
-        _ events: Events, onFrame: (DecodedFrame) -> Void = { _ in }
+        _ events: Events, providerID: String, onFrame: (DecodedFrame) -> Void = { _ in }
     ) async throws where Events.Element == SSEEvent {
         for try await event in events {
             try Task.checkCancellation()
-            let frame = try consume(payload: event.data)
+            let frame = try consume(payload: event.data, providerID: providerID)
             if frame.isDone { break }
             if let content = frame.content, !sawContent {
                 sawContent = content.contains(where: { !$0.isWhitespace })
@@ -268,7 +276,7 @@ public struct ChatCompletionsStreamDecoder {
     mutating func requireCompleteResponse<Events: AsyncSequence>(
         _ events: Events, providerID: String
     ) async throws where Events.Element == SSEEvent {
-        try await consumeFrames(events)
+        try await consumeFrames(events, providerID: providerID)
         try Task.checkCancellation()
         _ = try finalizedToolCalls(providerID: providerID, allowsSilentCompletion: false)
         if let streamError { throw streamError }
@@ -286,6 +294,10 @@ public struct ChatCompletionsStreamDecoder {
         providerID: String,
         allowsSilentCompletion: Bool
     ) throws -> [LLMStreamToolCall] {
+        if providerID == "deepseek", let reason = terminalFinishReason,
+           reason == "insufficient_system_resource" || reason == "aborted" {
+            throw ProviderFailure.Diagnostic(cause: .overloaded, detail: "\(providerLabel) ended generation with finish_reason=\(reason).")
+        }
         if !refusalText.isEmpty { terminalBoundaryReason = .refusal }
         if terminalBoundaryReason == .refusal {
             guard sawContent else { throw refusal(providerID: providerID) }
@@ -315,7 +327,7 @@ public struct ChatCompletionsStreamDecoder {
         let cutShort = terminalFinishReason.map { ["length", "content_filter", "max_tokens", "error"].contains($0.lowercased()) } ?? false
         let silentCompletion = allowsSilentCompletion && sawDone && !cutShort
         if !sawContent && completed.isEmpty && toolBoundaryReason == nil && !silentCompletion {
-            throw ProviderFailure.Diagnostic(cause: .malformedResponse,
+            throw ProviderFailure.Diagnostic(cause: .emptyCompletion,
                 detail: "\(providerID) stream produced no content ([DONE], empty)"
             )
         }

@@ -119,15 +119,21 @@ extension AppToolExecutor {
         static func door() -> [LLMToolSchema] {
             _ = hearing
             var gaps: [String: JSONValue] = [:]
-            let (done, drawn, refused, changedAbilities, cached, ticket) = state.withLock { state in
-                let done: Set<String>
-                do { done = try TurnTracePersistLane().doneVerbs() } catch {
+            let (done, uses, drawn, refused, changedAbilities, cached, ticket) = state.withLock { state in
+                let done: Set<String>, uses: [String: Int]
+                do {
+                    let lane = TurnTracePersistLane()
+                    let read = (try lane.doneVerbs(), try lane.doneUses())
+                    done = read.0
+                    uses = read.1
+                } catch {
                     done = []
+                    uses = [:]
                     gaps["record"] = .string(error.localizedDescription)
                 }
                 let cached = state.current.flatMap { $0.done == done && gaps.isEmpty ? $0.door : nil }
                 let ticket = cached == nil ? state.reads.begin() : nil
-                return (done, state.drawn, state.refused, state.changedAbilities, cached, ticket)
+                return (done, uses, state.drawn, state.refused, state.changedAbilities, cached, ticket)
             }
             if let cached { return cached }
             let now = Date()
@@ -141,6 +147,7 @@ extension AppToolExecutor {
             var held: (drawn: Drawn, changed: Set<String>, pending: Set<String>)?
             var abilities: [String: String]?
             let forms: [String: String]?
+            var lines: [String] = []
             do {
                 let inventory = try AppActions.checkedInventory(dataRoot: PersistenceCore.defaultDataRoot(), turn: nil)
                 authored = Set(inventory.authored.map(\.id))
@@ -152,7 +159,7 @@ extension AppToolExecutor {
                 if let prior, let abilities {
                     var unrendered: [String: JSONValue] = [:]
                     let hand = AppToolExecutor.handForms(Set(prior.from), in: inventory.actions, gaps: &unrendered)
-                    let door = AppToolExecutor.makeAppToolSchemas(includeDoor: true, hand: hand.sorted { $0.key < $1.key }.map(\.value))
+                    let door = AppToolExecutor.makeAppToolSchemas(includeDoor: true, hand: AppToolExecutor.handLines(hand, in: inventory.actions, uses: uses))
                     if TurnEngine.toolSchemaFingerprint(door) == prior.digest {
                         let changed = Set(abilities.filter { prior.abilities[$0.key] != $0.value }.keys)
                         let tools = Set(hand.keys.compactMap { AppActions.action($0, in: inventory.actions)?.tool }
@@ -163,6 +170,7 @@ extension AppToolExecutor {
                 }
                 let verbs = done.union(drawn?.from ?? held?.drawn.from ?? []).union(edited)
                 forms = AppToolExecutor.handForms(verbs, in: inventory.actions, gaps: &gaps)
+                lines = AppToolExecutor.handLines(forms ?? [:], in: inventory.actions, uses: uses)
             } catch {
                 gaps["catalog"] = .string(error.localizedDescription)
                 forms = nil
@@ -186,7 +194,7 @@ extension AppToolExecutor {
                     state.knownAuthored = Set(prior?.authored ?? [])
                 } else {
                     let hand = forms ?? [:]
-                    let door = AppToolExecutor.makeAppToolSchemas(includeDoor: true, hand: hand.sorted { $0.key < $1.key }.map(\.value))
+                    let door = AppToolExecutor.makeAppToolSchemas(includeDoor: true, hand: lines)
                     drew = Drawn(from: done, forms: hand, door: door)
                     if forms != nil {
                         state.drawn = drew
@@ -229,6 +237,13 @@ extension AppToolExecutor {
         }
     }
 
+    static func handLines(_ forms: [String: String], in inventory: [AppAction], uses: [String: Int]) -> [String] {
+        let most = Set(forms.keys.filter { uses[$0, default: 0] > 0 }.sorted { (uses[$0] ?? 0, $1) > (uses[$1] ?? 0, $0) }.prefix(24))
+        return forms.sorted { $0.key < $1.key }.map { id, form in
+            most.contains(id) ? form + (AppActions.action(id, in: inventory)?.answering ?? "") : form
+        }
+    }
+
     static func handForms(_ done: Set<String>, in inventory: [AppAction], gaps: inout [String: JSONValue]) -> [String: String] {
         var seen = Set<String>()
         var forms: [String: String] = [:]
@@ -260,18 +275,27 @@ extension AppToolExecutor {
                     user's screen unless an action says screen. {} is my home first, where the agent left off (open agent windows, work in progress, what waits \
                     and what arrived, each with a name like desk.4, mail or an agent's name), then a line per page and the action ids that work on every \
                     page. item alone opens a name or ref from home or one of its rooms; its text or fields go in args. page (+item) reads one: what it shows, \
-                    its settings, its version, and its action ids, with item:\"actions\" reading them as id(args) label; the user's ones say why and where \
+                    its settings, its version, and its action ids, with item:\"actions\" reading them as id(args) label → what it answers; the user's ones say why and where \
                     they do them. action + args does one; \
                     the receipt says what changed and what else the app did. preview:true performs no proposed effects: native preflight reports checks, \
                     would_card and approver; authored previews admit the ability and run reads that leave no usage or read marks. Writes stay previewed. Resume preview only inspects stopped work; script \
                     previews describe only calls reached. expected_version refuses if the page changed since that read. find takes words (\"disconnect \
-                    telegram\") and returns matching pages and actions, one line each as id(args) label; an action id named in the words (\"mail.search\") \
+                    telegram\") and returns matching pages and actions, one line each as id(args) label → what it answers; an action id named in the words (\"mail.search\") \
                     returns its args_schema and example. Before answering about my own pages, parts or permissions, read home or use find, which also \
                     shows what an action returns. A read costs nothing: run it rather than offer it. script runs a JavaScript function body that finishes a task in one call; app.* calls return \
                     synchronously and top-level await is not supported: app.<page>.<action>(args) for any action, as app.inbox.archive({ids, reason}), plus \
-                    app.read(page, item) (a home item opens only outside a script), app.find(words) and app.log(text); return what you want back. Each call \
+                    app.read(page, item) (a home item opens only outside a script), app.find(words) and app.log(text); return what you want back. An answer r is the whole result, its fields \
+                    as its action line names them after the arrow, and carries r.form: form.value is its answer field (form.covers names it): the declared one, else \
+                    the one field holding its rows, else r itself; form.complete says whether it is whole (true, false, or null when its owner gives no verdict) with \
+                    form.why, and while form.next is set r.more() reads the next part, so one script reads to the end and decides. \
+                    app.past(\"<action>\") is your newest landed call of that action as a value (args, at); .again({changes}) makes it again. A script that did \
+                    the work and checked it can end the turn in your own words: return {say: \"<the answer>\"}, built from what came back; when every \
+                    call landed and nothing waits on anyone the words are said and the turn closes with no further round, otherwise the result comes \
+                    back to you. Leave say out when you need to look first. Each call \
                     passes the turn's gates and gets its own ledger row. A call needing approval waits for the card: approved returns its real result. A call \
-                    that fails or is declined throws AppError (reason, receipt), which code can catch and continue. A shell or bash command that ran has \
+                    that fails or is declined throws AppError (reason, receipt), which code can catch and continue; one that ran with its \
+                    effect unconfirmed throws with answer, what it returned. When \
+                    your own code throws a TypeError after calls landed, the result's answered names, by field, what each call answered. A shell or bash command that ran has \
                     answered: exit_code, stdout, stderr and timed_out come back as data whatever the exit code; it throws only when the command didn't run. \
                     card.request waits and returns the user's answer. Full Mac writes need no approval card. User-only or blocked calls still stop at that \
                     line; earlier calls stay done.\u{20}
@@ -280,7 +304,8 @@ extension AppToolExecutor {
                     + """
                         One action uses app {action:\"files.read\",args:{path:\"README.md\"}}. Put its arguments inside args; page selects a reader, not an \
                         action id. find always discovers actions, including with page:\"home\"; use work.context {query} or chat.search {query} for saved \
-                        work and history. These are the actions to call straight, in the form this build takes them, * marking a required argument; \
+                        work and history. These are the actions to call straight, in the form this build takes them, * marking a required argument and → what the \
+                        agent's most used ones answer; \
                         find is for anything not here:\u{20}
                         """ + hand.joined(separator: "; ") + ".",
                 parametersJSON: ToolSchema.params(
@@ -333,7 +358,7 @@ extension AppToolExecutor {
                             When the result only needs reporting, give the action an expect and put your answer here, with {slots} filled from the \
                             result using with (step 1). In a batch, a read may omit expect when a later completed step uses its result in an argument \
                             or address through found or only. Give every other step its own expect. Beside a script that only reads, the words stand \
-                            when every call it made came back whole; with takes each {slot} from a call's own result by its number in the order \
+                            when every call it made came back fresh and whole; with takes each {slot} from a call's own result by its number in the order \
                             the script made them (2.title), never from what the script computed, and with one call {slot} is 1.<slot>. \
                             If the expectations hold and the deed can close, \
                             the turn finishes in one pass. Words on a read stand only when with carries what it read. Leave the answer open when you need \
@@ -365,7 +390,7 @@ extension AppToolExecutor {
                             names that entry.
                             """)),
                         ("find", ToolSchema.strSchema("""
-                            What you want done, in words. Discovers actions on every page, including home, one line each as id(args) label, with the best \
+                            What you want done, in words. Discovers actions on every page, including home, one line each as id(args) label → what it answers, with the best \
                             match's example. result_schema shows what an action returns. Name its id for its args_schema and example. Actions may carry gave_back: the \
                             shapes its results had the last times you called it, keyed by the arguments you gave (keys and types only, merged over from_calls \
                             calls: key? was not always there, a|b is a type that varied). Search history explicitly with \
@@ -374,7 +399,8 @@ extension AppToolExecutor {
                         ("script", ToolSchema.strSchema("""
                             JavaScript function body: app.* calls return synchronously; top-level await is not supported. No direct network or file APIs; use \
                             eligible app actions. Up to 512 KB, 50 actions and 100 reads. A 60-second no-progress window renews after each non-state host \
-                            reply; time waiting on host calls does not count.
+                            reply; time waiting on host calls does not count. Even on error, find read handles in observations. This turn, \
+                            app.result.page({result_handle:name}).value reuses it. Call the source for a fresh read.
                             """)),
                     ],
                     required: []

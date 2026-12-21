@@ -13,6 +13,7 @@ public enum ContextFlowMode: String, Codable, CaseIterable, Sendable {
 }
 
 public protocol ContextRequiredDocumentMirrorProviding: Sendable {
+    var invalidationNamespaces: Set<String> { get }
     func requiredDocumentMirrors() async throws -> [RequiredDocumentMirror]
     func refreshContextSources(in registry: ContextSourceRegistry) async throws
 }
@@ -69,8 +70,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     let selector: ContextSelector
     let mirrorProvider: any ContextRequiredDocumentMirrorProviding
     let compiledProjectionProviders: [any ContextCompiledProjectionProvider]
-    var monitor: ContextSourceMonitor?
-    private var coalescer: ContextSourceEventCoalescer?
     var started = false { didSet { if started != oldValue { arena.healthEvents.signal() } } }
     var lastReconciledAt: Date? { didSet { if lastReconciledAt != oldValue { arena.healthEvents.signal() } } }
     var lastError: String? { didSet { if lastError != oldValue { arena.healthEvents.signal() } } }
@@ -138,18 +137,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         let lifecycleID = self.lifecycleID
         guard mode != .off else { return }
 
-        let coalescer = ContextSourceEventCoalescer { [weak self] directories in
-            guard await self?.isCurrent(lifecycleID) == true else { return }
-            await self?.reconcile(dirtyDirectories: directories)
-        }
-        self.coalescer = coalescer
-        let monitor = ContextSourceMonitor(onWatchFailure: { [diagnostics] directory in
-            diagnostics("[context-flow] source watch could not be armed: \(directory.path)")
-        }) { [weak self] directory in
-            await self?.observe(directory, lifecycleID: lifecycleID)
-        }
-        self.monitor = monitor
-
         do {
             if let published = try await store.loadActiveGeneration() {
                 guard isCurrent(lifecycleID) else { return }
@@ -171,8 +158,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         let lifecycleID = self.lifecycleID
         backgroundReconciliation = Task {
             await reconcileAll(reason: reason)
-            guard isCurrent(lifecycleID) else { return }
-            await refreshWatchedDirectories()
             if isCurrent(lifecycleID) { backgroundReconciliation = nil }
         }
     }
@@ -186,16 +171,12 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         resumePublicationWaiters()
         let background = backgroundReconciliation
         background?.cancel()
-        await monitor?.stop()
-        await coalescer?.cancel()
         await background?.value
         backgroundReconciliation = nil
         if publicationInProgress {
             let done = publicationDone
             await Task { await done.park() }.value
         }
-        coalescer = nil
-        monitor = nil
         pendingRegistrations.removeAll()
         pendingProjectionReconciliationRequestIDs.removeAll()
         pendingMemoryIDs.removeAll()
@@ -207,11 +188,8 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
 
     public func reconcileAfterWake() async {
         guard !reconciliationClosed, mode != .off else { return }
-        let lifecycleID = self.lifecycleID
         _ = try? arena.applyMemoryPressure(.normal)
         await reconcileAll(reason: "wake")
-        guard isCurrent(lifecycleID) else { return }
-        await refreshWatchedDirectories()
     }
 
     public func applyMemoryPressure(_ pressure: ContextArenaPressure) throws {
@@ -249,11 +227,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
 
     func isCurrent(_ lifecycleID: UInt64) -> Bool {
         self.lifecycleID == lifecycleID && !reconciliationClosed && !Task.isCancelled
-    }
-
-    private func observe(_ directory: URL, lifecycleID: UInt64) async {
-        guard isCurrent(lifecycleID) else { return }
-        await coalescer?.enqueue(directory)
     }
 
     func finishCompile() {

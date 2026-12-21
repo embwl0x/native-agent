@@ -21,24 +21,23 @@ extension MindMemoryJudgment {
         return SystemPromptSegments(stable: stable, dynamic: dynamic)
     }
 
-    private static func shown(_ value: JSONValue, text: Int, rows: Int) -> JSONValue {
+    private static func shown(_ value: JSONValue, text: Int) -> JSONValue {
         switch value {
         case .string(let words): words.count > text
             ? .string(String(words.prefix(text * 5 / 6)) + "\n[… \(words.count - text) characters not shown …]\n" + String(words.suffix(text - text * 5 / 6))) : value
-        case .array(let items): .array(items.prefix(rows).map { shown($0, text: text, rows: rows) }
-            + (items.count > rows ? [.string("[… \(items.count - rows) more not shown …]")] : []))
-        case .object(let fields): .object(fields.mapValues { shown($0, text: text, rows: rows) })
+        case .array(let items): .array(items.map { shown($0, text: text) })
+        case .object(let fields): .object(fields.mapValues { shown($0, text: text) })
         default: value
         }
     }
 
-    private static func shownActs(_ acts: [MemoryManagerAct]) -> JSONValue {
-        let wide = JSONValue.array(acts.map { shown($0.record, text: 1_800, rows: 24) })
-        if ((try? wide.serializedData(pretty: false).count) ?? .max) <= 24_000 { return wide }
-        return .array(acts.map { shown($0.record, text: 1_320, rows: 12) })
+    static func keptConditions(_ items: [DeskItem]) -> [String: String] {
+        Dictionary(items.compactMap { item -> (String, String)? in
+            MemoryManagerPromise.keptCondition(item).map { (item.handle, $0) }
+        }, uniquingKeysWith: { first, _ in first })
     }
 
-    static func deskRows(_ open: [DeskItem], keptConditions: [String: String]? = nil) -> [JSONValue] {
+    static func deskRows(_ open: [DeskItem], keptConditions: [String: String]? = nil, oneCopy: Bool = false) -> [JSONValue] {
         open.map { item in
             var row: [String: JSONValue] = ["id": .string(item.handle), "label": .string("desk." + item.alias),
                 "title": .string(item.title), "project": .string(item.project), "status": .string(item.status.rawValue)]
@@ -46,6 +45,7 @@ extension MindMemoryJudgment {
             if let keptConditions { row["can_keep"] = .bool(keptConditions[item.handle] != nil) }
             if let step = item.step {
                 row["words"] = step.words.trimmedNonEmpty.map(JSONValue.string)
+                if oneCopy, step.words == item.title { row["title"] = nil }
                 row["when"] = .string(step.when)
                 if let card = step.card { row["card"] = .string(card) }
                 if let until = step.until { row["until"] = .string(until) }
@@ -62,6 +62,7 @@ extension MindMemoryJudgment {
         let beliefTarget: String?
         let settlement: String
         let openMoments: String
+        let partial: Set<String>
         let memoryLines: [String]
         let shownMemoryIDs: Set<String>
     }
@@ -70,8 +71,9 @@ extension MindMemoryJudgment {
 
     private static func digestMemoryLine(_ row: JSONValue) -> String {
         let subject = digestText(row, "subject")
+        let kind = digestText(row, "kind")
         return "[\(digestText(row, "id"))] \(digestText(row, "text"))"
-            + (digestText(row, "kind") == "correction" ? " (correction)" : "")
+            + (MemoryKindStamp.agreementKinds.contains(kind) ? " (\(kind))" : "")
             + (subject.isEmpty ? "" : " (subject: \(subject))")
     }
 
@@ -108,8 +110,31 @@ extension MindMemoryJudgment {
             "standingAgent": packet["standing_agent"] ?? .bool(false), "evidence": .object(evidence)])
     }
 
+    private static func digestSpeaker(_ request: MemoryManagerRequest, dataRoot: URL) -> (name: String, origin: MemoryManagerRequest.Origin?) {
+        guard let attribution = request.attribution, !request.appAuthored else {
+            return (request.personName ?? "the user", request.origin)
+        }
+        func contact(_ id: String) -> String {
+            let name = try? AgentContactIdentity(dataRoot: dataRoot).peerNames["peer:" + id]
+            return name.map { "the contact " + $0 } ?? "a contact"
+        }
+        switch attribution.speaker {
+        case .owner: return ("the user", .person)
+        case .person: return ("a sender on " + attribution.relay.surface, .person)
+        case .peer(let id):
+            let via = attribution.relay.via.map { " through " + $0 } ?? ""
+            return (contact(id) + via, .peer)
+        case .helper: return ("a helper", .peer)
+        case .body: return ("the app", .agent)
+        case .myself: return ("the agent", .agent)
+        case .unknown:
+            guard let door = attribution.relay.contactID else { return ("unknown speaker", nil) }
+            return ("words received through " + contact(door) + "’s door, author not established", nil)
+        }
+    }
+
     static func digestEvidence(_ request: MemoryManagerRequest, context: AfterTurnContext?, turn: Turn,
-                                       surface: String, factsEnabled: Bool, acts: [MemoryManagerAct],
+                                       surface: String, factsEnabled: Bool,
                                        personWords: String, usesEvidenceArgument: Bool, momentsApart: Bool, limit: Int) throws -> DigestEvidence {
         func redacted(_ text: String) -> JSONValue { .string(TurnSecretRedactor.redactText(text)) }
         func identifier(_ id: String) throws -> JSONValue {
@@ -129,11 +154,28 @@ extension MindMemoryJudgment {
         clock.timeZone = .current
         let exchangeTime = request.occurredAt ?? context?.event.occurredAt
         let cares: [CognitiveCareLine] = request.settlesOnly ? [] : context?.cares ?? []
-        let openMoments = Self.shown(MemoryManagerAct.redactDigestEvidence(.array(Self.deskRows(request.openMoments))), text: 160, rows: .max)
+        let binding = request.judges(.promises) && !request.settlesOnly && !request.careWake && !request.assistantMessage.isEmpty
+        let conditions = binding ? Self.keptConditions(request.openMoments) : nil
+        let rows = Self.deskRows(request.openMoments, keptConditions: conditions, oneCopy: true)
+        var partial = Set<String>()
+        let openMoments = JSONValue.array(zip(request.openMoments, rows).map { item, row in
+            let safe = MemoryManagerAct.redactDigestEvidence(row)
+            var fields = Self.shown(safe, text: 160).objectValue ?? [:]
+            guard binding else { return .object(fields) }
+            for key in ["title", "words", "summary"] {
+                if let value = safe.objectValue?[key] { fields[key] = Self.shown(value, text: 800) }
+            }
+            if ["id", "title", "words", "summary", "when", "card", "until"].contains(where: { fields[$0] != row.objectValue?[$0] }) {
+                fields["partial"] = .bool(true)
+                partial.insert(item.handle)
+            }
+            return .object(fields)
+        })
         let openMomentsText = momentsApart ? try openMoments.serialize(pretty: false) : ""
         var settlementFields: [String: JSONValue] = ["person_words": .string(personWords),
             "open_moments": momentsApart ? .string("shown above, under Open moments") : openMoments,
-            "completed_acts": Self.shownActs(acts),
+            "completed_acts": .array(request.completedActs.map(\.record)),
+            "caller_reply_delivered": .bool(request.callerReply != nil),
             "completed_acts_unavailable": request.completedActsUnavailable.map { .string(TurnSecretRedactor.redactText($0)) } ?? .null,
             "reply_delivered": .bool(request.replyDelivered),
             "person_reply_delivered": .bool(request.personReplyAt != nil)]
@@ -143,10 +185,11 @@ extension MindMemoryJudgment {
         let beliefTarget = context?.beliefReactionTarget.map { TurnSecretRedactor.redactText($0) }
         let standingCount = max(0, request.standing)
         let standing = try request.existing.prefix(standingCount).map { try memoryRow($0, standing: true) }
+        let speaker = digestSpeaker(request, dataRoot: turn.dataRoot)
         var packet: [String: JSONValue] = [
             "surface": redacted(surface),
             "mode": .string(request.settlesOnly ? "settlement" : request.careWake ? "care_wake" : "exchange"),
-            "speaker": redacted(request.personName ?? "the user"), "app_authored": .bool(request.appAuthored),
+            "speaker": redacted(speaker.name), "app_authored": .bool(request.appAuthored),
             "standing_agent": .bool(request.standingAgent), "facts_enabled": .bool(factsEnabled),
             "user_message": .string(incoming), "assistant_message": .string(reply),
             "time_zone": .string(TimeZone.current.identifier), "settlement": .string(settlement),
@@ -156,7 +199,7 @@ extension MindMemoryJudgment {
         if momentsApart { packet["open_moments"] = .string(openMomentsText) }
         if let turnId = request.turnId, !turnId.isEmpty { packet["turn_id"] = try identifier(turnId) }
         packet["session_id"] = try turn.session.map(identifier)
-        packet["origin"] = request.origin.map { .string($0.rawValue) }
+        packet["origin"] = speaker.origin.map { .string($0.rawValue) }
         packet["local_time"] = exchangeTime.map { .string(clock.string(from: $0)) }
         packet["belief_target"] = beliefTarget.map(JSONValue.string)
         if let caring = context?.caring {
@@ -221,9 +264,11 @@ extension MindMemoryJudgment {
             "encounterBytes": size(caringRow?["recent_encounters"]), "careBytes": size(packet["cares"]),
             "incomingBytes": size(packet["user_message"]), "replyBytes": size(packet["assistant_message"]),
             "openMomentBytes": size(momentsApart ? packet["open_moments"] : settlementFields["open_moments"]), "completedActBytes": size(settlementFields["completed_acts"]),
+            "completedActCount": .int(Int64(request.completedActs.count)),
             "settlementBytes": size(packet["settlement"]), "workBytes": size(packet["work"]),
         ]), turn: turn)
         return DigestEvidence(input: shape(packet), incoming: incoming, reply: reply, beliefTarget: beliefTarget, settlement: settlement,
-            openMoments: openMomentsText, memoryLines: memories.map(digestMemoryLine), shownMemoryIDs: Set(memories.compactMap { $0.objectValue?["id"]?.stringValue }))
+            openMoments: openMomentsText, partial: partial,
+            memoryLines: memories.map(digestMemoryLine), shownMemoryIDs: Set(memories.compactMap { $0.objectValue?["id"]?.stringValue }))
     }
 }

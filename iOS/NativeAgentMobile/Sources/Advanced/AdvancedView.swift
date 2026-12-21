@@ -5,7 +5,7 @@ import NativeAgentShared
 
 enum MoreAboutPresentation {
     static let text = """
-        Some advanced controls require a live Mac connection. Skill installs and eval runs are Mac-only today. Desk changes sync with the paired Mac.
+        Some of these need your Mac to be reachable. Building abilities and running evals happen on your Mac. Changes to the Table sync with it.
         """
 }
 

@@ -3,6 +3,7 @@ import Foundation
 
 public enum FaceDemand: Codable, Sendable, Equatable {
     case key(FaceKey)
+    case pageAhead(String)
     case composer(session: String)
     case palette(view: UUID, query: String)
     case sessionSearch(view: UUID, query: String)

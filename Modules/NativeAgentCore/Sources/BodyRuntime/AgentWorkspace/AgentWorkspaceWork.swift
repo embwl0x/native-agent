@@ -40,7 +40,8 @@ enum AgentWorkspaceWork {
                 if let button = recordRead(locator, label: "Open dependency", title: "Dependency") { actions.append(button) }
             }
         }
-        for value in (content["items"]?.arrayValue ?? []) {
+        let rows = content.removeValue(forKey: selectedHandle == nil ? "items" : "children")?.arrayValue ?? []
+        for value in rows {
             let row = (value.objectValue ?? [:])
             let title = row["title"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? "Recorded work"
             let buttons = recordRead(row["read_locator"], label: "Open work", title: title).map { [$0] } ?? []
@@ -77,12 +78,11 @@ enum AgentWorkspaceWork {
                 title: record["title"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? "Ongoing work") { actions.append(button) }
         }
         if case .int(let matched)? = content["matched_count"], case .int(let offset)? = content["offset"],
-           Int(matched) > (content["items"]?.arrayValue ?? []).count {
-            let shown = (content["items"]?.arrayValue ?? []).count
-            content["showing"] = .string("\(offset + 1)–\(Int(offset) + shown) of \(matched)"
+           Int(matched) > rows.count {
+            content["showing"] = .string("\(offset + 1)–\(Int(offset) + rows.count) of \(matched)"
                 + (content["next_read"] != nil ? "; \"" + (selectedHandle == nil ? "More work" : "More parts") + "\" reads the next" : ""))
         }
-        content.removeValue(forKey: "items"); content.removeValue(forKey: "linked_evidence")
+        content.removeValue(forKey: "linked_evidence")
         return .init(title: record["title"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? "Ongoing work", content: .object(content), items: items,
             actions: actions)
     }

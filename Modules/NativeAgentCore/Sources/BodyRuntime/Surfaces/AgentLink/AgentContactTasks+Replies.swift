@@ -216,7 +216,7 @@ extension AgentContactTasks {
                 files.append(.file(name: attachment.name ?? "", mediaType: attachment.mime, bytes: bytes, metadata: .null))
             }
             return AgentContactTurn(taskID: task.id, context: task.context, requestID: locator.request,
-                principal: binding.principal, parts: [.text(input.content)] + files,
+                principal: binding.principal, parts: [.text(input.content)] + files, attribution: input.attribution,
                 bindRun: { session, run in try await self.bindRun(task.id, session: session, run: run) },
                 accepted: EnqueuedUserMessage(sessionId: session, runId: input.runId), bridgeInput: binding)
         }
@@ -229,7 +229,8 @@ extension AgentContactTasks {
         }
         return AgentContactTurn(taskID: task.id, context: task.context, requestID: locator.request,
             principal: AgentBridgePrincipal(id: peer.id, peerID: peer.id, elevated: peer.elevationAllowed, displayName: peer.name),
-            parts: [.text(words)] + files, bindRun: { session, run in try await self.bindRun(task.id, session: session, run: run) },
+            parts: [.text(words)] + files, attribution: input.attribution,
+            bindRun: { session, run in try await self.bindRun(task.id, session: session, run: run) },
             accepted: EnqueuedUserMessage(sessionId: session, runId: input.runId), job: task.job)
     }
     func bindRun(_ id: String, session: String, run: String, awaitingInputCommit: Bool? = nil) throws {

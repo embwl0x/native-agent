@@ -52,7 +52,7 @@ extension BackgroundLoopLifetimes {
         }
         guard reconcile else { return }
         physiologyStartupTasks[loopId] = Task { [weak self] in
-            await self?.reschedulePhysiologyDeadline(loopId: loopId)
+            if !runner.reconcileBeforeDeadline { await self?.reschedulePhysiologyDeadline(loopId: loopId) }
             await self?.firePhysiology(loopId: loopId, generation: generation)
         }
     }

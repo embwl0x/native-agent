@@ -21,10 +21,14 @@ extension MindMemoryJudgment {
         guard !long.isEmpty else { return text }
         var leftOut: [Int] = []
         var stopped = false
-        for (asked, index) in long.enumerated() {
-            guard !stopped, asked < 2, case .object(var candidate) = memories[index], let statement = candidate["statement"]?.stringValue else {
+        var asked = 0
+        for index in long {
+            guard !stopped, asked < 2, case .object(var candidate) = memories[index],
+                  candidate["action"] != .string(MemoryManagerAction.extend.rawValue),
+                  let statement = candidate["statement"]?.stringValue else {
                 leftOut.append(index); continue
             }
+            asked += 1
             guard let said = try? await shorter(statement).trimmingCharacters(in: .whitespacesAndNewlines) else {
                 stopped = Task.isCancelled
                 leftOut.append(index); continue
@@ -81,11 +85,10 @@ extension MindMemoryJudgment {
         let usesEvidenceArgument = if case .array(let required)? = program.schema.objectValue?["required"] {
             required.contains(.string("evidence"))
         } else { false }
-        let acts = request.completedActs.map(\.digestEvidence)
         let personWords = TurnSecretRedactor.redactText(request.personWords)
         let momentsApart = !usesEvidenceArgument && program.schema.objectValue?["properties"]?.objectValue?["open_moments"] != nil
         let evidence = try Self.digestEvidence(request, context: context, turn: turn, surface: call.surface,
-            factsEnabled: factsEnabled, acts: acts, personWords: personWords, usesEvidenceArgument: usesEvidenceArgument, momentsApart: momentsApart,
+            factsEnabled: factsEnabled, personWords: personWords, usesEvidenceArgument: usesEvidenceArgument, momentsApart: momentsApart,
             limit: program.inputLimit)
         let system = try Self.digestSystem(request, context: context)
         let parse: @Sendable (JSONValue) throws -> AfterTurnInterpretation = { value in
@@ -93,7 +96,7 @@ extension MindMemoryJudgment {
                 throw route.failed(.missingSections, recovery: "The digest must return a judgment object.")
             }
             return try Self.parseInterpretation(object, request: request, context: context,
-                evidence: evidence, personWords: personWords, acts: acts, factsEnabled: factsEnabled, route: route)
+                evidence: evidence, personWords: personWords, factsEnabled: factsEnabled, route: route)
         }
         let digest = DigestPart(parse: parse) { prompt in
             let required = [evidence.incoming, evidence.reply, evidence.settlement, evidence.openMoments, evidence.beliefTarget ?? ""]
@@ -106,6 +109,7 @@ extension MindMemoryJudgment {
             let omitted = AfterTurnPart.allCases.filter { request.blockedJudgments[$0] != nil }.map(\.rawValue)
             let unavailable = omitted.isEmpty ? "" : "\n\nEvidence is unavailable for these parts. Omit them: " + omitted.joined(separator: ", ")
             let judged = try await judgedText(prompt: prompt + repair + unavailable, system: system,
+                standing: evidence.memoryLines.prefix(max(0, request.standing)),
                 purpose: call.purpose == "memory_held" ? "memory_held" : "memory_interpret",
                 policyScope: .interpretation, route: route, call: call)
             let memoriesAllowed = factsEnabled && !request.careWake && !request.settlesOnly

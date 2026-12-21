@@ -3,13 +3,15 @@ import Foundation
 import SwiftUI
 import Observation
 
-// Blueprint: | `InspectorView.swift` | Selected Inspector faces, held view/subscription identities and checked source-health replies |
+// Blueprint: | `InspectorView.swift` | Selected Inspector faces, held view/subscription identities (held only while its page is shown) and checked source-health replies |
 
 
 struct InspectorView: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.quietInspector) private var quietInspector
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
     private var store: TurnInspectorStore { appModel.inspectorStore }
     private var session: FacePageSession { appModel.pageSessions.page(quietOffscreenRead ? "inspector/capture" : "inspector") }
     private var mode: TurnInspectorStore.Mode { quietOffscreenRead ? .live : store.mode }
@@ -31,25 +33,19 @@ struct InspectorView: View {
                 line: mode == .live ? "What happens during each message, as it happens" : replayPresentation.statusText,
                 wrapsLine: true
             )
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, NativeAgentSpacing.pageInset)
-            .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .top)
+            .pageColumn()
             header
-                .padding(.horizontal, NativeAgentSpacing.pageInset)
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
+                .pageColumn()
             if !quietOffscreenRead, let issue = store.issue {
                 Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
-                    .padding(.horizontal, NativeAgentSpacing.pageInset)
-                    .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .top)
+                    .pageColumn()
             }
             content
         }
         .padding(.top, TodayMetrics.topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .liveTask(id: key) {
+        .liveTask(id: pageShown ? key : nil) { [pageShown] in
+            guard pageShown else { return }
             await store.observe(client: appModel.client)
         }
         .onChange(of: inspectorReport, initial: true) { _, report in
@@ -58,7 +54,7 @@ struct InspectorView: View {
     }
 
     private var inspectorReport: RendererInspectorReport? {
-        quietOffscreenRead ? nil : FaceReports.shared.connectionID.map { store.report(connection: $0) }
+        quietOffscreenRead || !pageShown ? nil : FaceReports.shared.connectionID.map { store.report(connection: $0) }
     }
 
     private var header: some View {
@@ -132,17 +128,13 @@ struct InspectorView: View {
         let status = quietOffscreenRead ? quietInspector?.status : slot.select("status", as: InspectorFace.self) { $0?.status }
         let issue = quietOffscreenRead ? quietInspector?.issue : slot.select("issue", as: InspectorFace.self) { $0?.issue }
         if let issue {
-            Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble)
-                .padding(.horizontal, NativeAgentSpacing.pageInset)
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
+            Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                .pageColumn()
         }
         if ids.isEmpty, status == nil || status == .reading {
             if mode == .live, issue == nil, quietOffscreenRead || store.issue == nil {
                 ShellLoadingState(text: "Reading saved turns…")
-                    .padding(.horizontal, NativeAgentSpacing.pageInset)
-                    .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .top)
+                    .pageColumn()
             }
         } else if ids.isEmpty, status == .ready {
             emptyState
@@ -176,9 +168,8 @@ struct InspectorView: View {
             NativeEmptyState(
                 title: mode == .live ? "Waiting for a turn"
                     : replay?.hasEvidence == false ? "Nothing was recorded for this date" : "No readable turns for this date",
-                detail: mode == .live ? "Send a message to watch it happen." : "")
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
+                detail: mode == .live ? "Send me a message to watch it happen here." : "")
+                .pageColumn(inset: NativeAgentSpacing.pageInset - NativeAgentSpacing.xl)
         }
     }
 
@@ -188,9 +179,7 @@ struct InspectorView: View {
                 .init(id: "inspector-status", title: words, tone: tone),
             ]),
         ]), door: ReadOnlyFaceDoor(), session: session)
-            .padding(.horizontal, NativeAgentSpacing.pageInset)
-            .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .top)
+            .pageColumn()
     }
 }
 

@@ -13,12 +13,16 @@ public struct CognitiveRecalledMoment: Sendable, Equatable, Identifiable {
     public let score: Double
 
     public init(careID: UUID, text: String, valence: Double, occurredAt: Date, score: Double) {
-        self.id = "\(careID.uuidString)@\(String(format: "%.0f", occurredAt.timeIntervalSince1970.rounded(.towardZero) + 0))"
+        self.id = Self.identity(careID: careID, occurredAt: occurredAt)
         self.careID = careID
         self.text = text
         self.valence = valence.clampedSigned()
         self.occurredAt = occurredAt
         self.score = score.clamped01()
+    }
+
+    static func identity(careID: UUID, occurredAt: Date) -> String {
+        "\(careID.uuidString)@\(String(format: "%.0f", occurredAt.timeIntervalSince1970.rounded(.towardZero) + 0))"
     }
 
     var valenceSign: Int {
@@ -43,13 +47,18 @@ extension CognitiveSubstrate {
 
 
     func remindedOfCapsuleLine(for moment: CognitiveRecalledMoment, at now: Date) -> String? {
+        guard let detail = remindedOfDetail(for: moment, at: now) else { return nil }
+        let line = capsuleLineText("- Reminded of: \(detail.text) (\(detail.age))", maxCharacters: 200)
+        guard line.hasPrefix("- Reminded of:") else { return nil }
+        return line
+    }
+
+    func remindedOfDetail(for moment: CognitiveRecalledMoment, at now: Date) -> (text: String, age: String)? {
         let text = capsuleSignalText(
             moment.text, maxCharacters: Self.remindedOfMaximumCharacters)
         guard isUsefulCapsuleSignalText(text) else { return nil }
         let age = Self.remindedOfAgePhrase(from: moment.occurredAt, at: now)
-        let line = capsuleLineText("- Reminded of: \(text) (\(age))", maxCharacters: 200)
-        guard line.hasPrefix("- Reminded of:") else { return nil }
-        return line
+        return (text, age)
     }
 
     static func remindedOfAgePhrase(from occurredAt: Date, at now: Date) -> String {

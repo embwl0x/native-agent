@@ -17,29 +17,35 @@ enum NativeContextMemoryProvenance {
         to prepared: ContextPreparedTurn
     ) -> NativeContextMemoryProvenanceResolution {
         let packet = prepared.packet
+        let generation = prepared.generation
         let memoryAtomIDs = packet.selectedItems.compactMap { item -> ContextAtomID? in
-            switch item.pointer.kind {
-            case .memory, .correction:
-                return item.pointer.atomID
-            default:
-                return nil
-            }
+            let pointer = item.pointer
+            guard pointer.kind == .memory || pointer.kind == .correction,
+                  generation.sources(id: pointer.sourceID).contains(where: { $0.descriptor.owner == MemoryContext.owner })
+            else { return nil }
+            return pointer.atomID
         }
-        let requested = Set(memoryAtomIDs + packet.receipt.candidateScores.map(\.atomID) + packet.associationPointers.map(\.atomID)
-            + packet.receipt.withheldAgreements.keys)
-        let records = Dictionary(prepared.generation.sources.compactMap { source -> (ContextSourceID, String)? in
-            guard source.descriptor.owner == MemoryContext.owner,
-                  let recordID = MemoryContext.recordID(inLocator: source.descriptor.canonicalLocator) else { return nil }
-            return (source.descriptor.id, recordID)
-        }, uniquingKeysWith: { first, _ in first })
-        let mapping = Dictionary(prepared.generation.atoms.compactMap { atom -> (ContextAtomID, String)? in
-            guard atom.validToGeneration == nil, requested.contains(atom.draft.id),
-                  let recordID = records[atom.draft.sourceID] else { return nil }
-            return (atom.draft.id, recordID)
-        }, uniquingKeysWith: { first, _ in first })
-        let selected = mapping.filter { memoryAtomIDs.contains($0.key) }
+        let selectedIDs = Set(memoryAtomIDs)
+        var requested = selectedIDs
+        requested.formUnion(packet.receipt.candidateScores.lazy.map(\.atomID))
+        requested.formUnion(packet.associationPointers.lazy.map(\.atomID))
+        requested.formUnion(packet.receipt.withheldAgreements.keys)
+
+        func recordID(for id: ContextAtomID) -> String? {
+            for atom in generation.atoms(id: id) where atom.validToGeneration == nil {
+                for source in generation.sources(id: atom.draft.sourceID) where source.descriptor.owner == MemoryContext.owner {
+                    if let record = MemoryContext.recordID(inLocator: source.descriptor.canonicalLocator) { return record }
+                }
+            }
+            return nil
+        }
+        var mapping: [ContextAtomID: String] = [:]
+        for id in requested {
+            if let record = recordID(for: id) { mapping[id] = record }
+        }
+        let selected = selectedIDs.compactMap { mapping[$0] }
         if !mapping.isEmpty {
-            prepared.attachMemoryRecordProvenance(Array(selected.values), atomRecords: mapping)
+            prepared.attachMemoryRecordProvenance(selected, atomRecords: mapping)
         }
         return NativeContextMemoryProvenanceResolution(
             requestedMemoryAtomCount: memoryAtomIDs.count,

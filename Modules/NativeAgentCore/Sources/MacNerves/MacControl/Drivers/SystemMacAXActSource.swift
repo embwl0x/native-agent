@@ -6,6 +6,7 @@ import PersistenceCore
 import DeskCore
 import ApplicationServices
 import CoreGraphics
+import CoreText
 import AppKit
 import Carbon
 import NativeAgentShared
@@ -236,13 +237,15 @@ public final class SystemMacAXActSource: MacAXActSource {
     public func perform(_ target: MacAXActTarget, action: String, turn: Turn, context: MacOperationContext) -> MacAXActOutcome {
         MacAXExecutionLane.sync { performOnExecutionLane(target, action: action, turn: turn, context: context) }
     }
-    private func recordMutationStatus(_ status: AXError, turn: Turn) -> AXError {
-        if status == .success { turn.macContinuation?.actionStarted() }
+    func recordMutationStatus(_ status: AXError, pid: pid_t, turn: Turn?, context: MacOperationContext) -> AXError {
+        guard status == .success else { return status }
+        turn?.macContinuation?.actionStarted()
+        context.driver?.noteDelivered(to: pid)
         return status
     }
     func performAXAction(_ element: AXUIElement, action: String, pid: pid_t, requiredFrontPid: Int32? = nil) -> AXError? {
         PersonOnlyWindows.noteAgentMotor()
-        if let requiredFrontPid, pid != requiredFrontPid || NSWorkspace.shared.frontmostApplication?.processIdentifier != requiredFrontPid {
+        if let requiredFrontPid, pid != requiredFrontPid || MacKeyFront.app()?.processIdentifier != requiredFrontPid {
             return nil
         }
         let status = AXUIElementPerformAction(element, action as CFString)
@@ -279,7 +282,7 @@ public final class SystemMacAXActSource: MacAXActSource {
             guard let status = performAXAction(element, action: action, pid: pid, requiredFrontPid: requiredFrontPid) else {
                 return .failure(.evidence("The intended app is no longer in front. No press was sent."))
             }
-            return .success(recordMutationStatus(status, turn: turn))
+            return .success(recordMutationStatus(status, pid: pid, turn: turn, context: context))
         }
     }
     package func setNativeAttribute(_ element: AXUIElement, attribute: String, value: CFTypeRef, turn: Turn, context: MacOperationContext) -> Result<AXError,
@@ -302,8 +305,11 @@ public final class SystemMacAXActSource: MacAXActSource {
             }
             guard context.driver?.allowsAction(context: context) == true else { return .failure(.driver(MacAttentionSessionStore.driverRefusal(
                 context: context))) }
+            var pid: pid_t = 0
+            _ = AXUIElementGetPid(element, &pid)
             PersonOnlyWindows.noteAgentMotor()
-            return .success(recordMutationStatus(AXUIElementSetAttributeValue(element, attribute as CFString, value), turn: turn))
+            return .success(recordMutationStatus(AXUIElementSetAttributeValue(element, attribute as CFString, value), pid: pid,
+                turn: turn, context: context))
         }
     }
     private func actionOutcome(_ result: Result<AXError, MacNativeActionFailure>) -> MacAXActOutcome {
@@ -375,6 +381,32 @@ public final class SystemMacAXActSource: MacAXActSource {
             return (glyphs + char.uppercased(), (chord + [char.lowercased()]).joined(separator: "+"))
         }
     }
+    func selectedBold(_ target: MacAXActTarget, context: MacOperationContext) -> (range: NSRange, bold: Bool)? {
+        MacAXExecutionLane.sync {
+            guard let element = element(target.handle),
+                  let subrole = try? MacAXAttributeRead.checkedText(element, kAXSubroleAttribute, context: context),
+                  !MacActClosedLoop.isSecureField(role: target.role, subrole: subrole),
+                  let raw = MacAXAttributeRead.copyRaw(element, kAXSelectedTextRangeAttribute, context: context),
+                  let range = MacAXAttributeRead.textRange(raw), range.length > 0, range.length <= MacKeySyntax.maxTextCharacters,
+                  let value = try? MacAXAttributeRead.checkedParameterized(element, kAXAttributedStringForRangeParameterizedAttribute,
+                      raw, context: context), let text = value as? NSAttributedString, text.length == range.length else { return nil }
+            var bold: Bool?
+            var offset = 0
+            while offset < text.length {
+                var run = NSRange()
+                guard let font = text.attribute(NSAttributedString.Key("AXFont"), at: offset, effectiveRange: &run) as? [String: Any],
+                      let name = font["AXFontName"] as? String, NSMaxRange(run) > offset else { return nil }
+                let face = CTFontCreateWithName(name as CFString, 0, nil)
+                guard CTFontCopyPostScriptName(face) as String == name else { return nil }
+                let trait = CTFontGetSymbolicTraits(face).contains(.traitBold)
+                if let bold, bold != trait { return nil }
+                bold = trait
+                offset = NSMaxRange(run)
+            }
+            return bold.map { (range, $0) }
+        }
+    }
+
     public func isFocusedElement(_ target: MacAXActTarget, pid: Int32, context: MacOperationContext) -> Bool {
         MacAXExecutionLane.sync {
             guard !PersonOnlyWindows.isOwnProcess(pid), let element = element(target.handle) else { return false }

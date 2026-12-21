@@ -371,6 +371,7 @@ final class ChatStore {
     var sendTask: Task<Void, Never>?
     var retiredPendingPlaceholders: [String: UUID] = [:]
     var resolvedICloudReplyIds: Set<String> = []
+    var macHeardRuns: Set<String> = []
     var macPublishedMessageIDs: Set<UUID> { iCloudSyncEngine.shared.chatTranscripts[transcriptSessionKey]?.publishedIDs ?? [] }
     var liveTurnBubbles: [String: UUID] = [:]
     var isLoadingHistory = false

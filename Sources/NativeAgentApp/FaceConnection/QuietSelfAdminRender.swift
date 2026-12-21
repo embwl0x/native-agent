@@ -10,7 +10,7 @@ import DeskCore
 import ProviderRouting
 import SwiftUI
 import MindCore
-// Blueprint: | `QuietSelfAdminRender.swift` | Body page-owner text reads, card facts, catalog and renderer-bound screenshots |
+// Blueprint: | `QuietSelfAdminRender.swift` | Read Chat text from one independent transcript and render page-owner text, card facts, catalog and screenshots |
 
 @MainActor
 enum QuietSelfAdminRender {
@@ -167,7 +167,6 @@ enum QuietSelfAdminRender {
                 else {
                     let selected = try await appModel.engine.transcripts.readSessionIdentity(sessionID)
                     conversation = (id: sessionID, title: selected?.title ?? "")
-                    _ = try await appModel.engine.transcripts.refreshMessages(sessionId: sessionID, cached: true)
                 }
                 guard case .workPane(let pane) = try await face.call(.readWorkPane) else { throw FaceWireError.invalidFeedOrder }
                 workPane = pane.isVisible ? "open" + (pane.tab.map { " on \($0)" } ?? "") : "closed"
@@ -184,14 +183,22 @@ enum QuietSelfAdminRender {
         guard let conversation else {
             return [section("Chat", ["No conversation is open."])]
         }
-        let messages = appModel.engine.transcripts.displayedTranscript(for: sessionID).messages
-        await appModel.engine.transcripts.prepareGroups(for: sessionID)
-        let groups = appModel.engine.transcripts.groups(for: sessionID)
+        let count: String?
+        let history: [JSONValue]
+        do {
+            let reading = try await appModel.engine.transcripts.chatPage(sessionID: sessionID)
+            count = countLine(reading.count, "message", "messages") + " loaded."
+            history = (reading.folds.isEmpty ? [] : [section("Tool folds", reading.folds)]) + chatCards(reading.cards)
+        } catch {
+            count = nil
+            history = [issue("Cards", reason: "chat_cards_unavailable", detail: error.localizedDescription,
+                instruction: "Resolve the reported conversation read problem without deleting its history, then reload Chat.",
+                next: ["page": .string("chat")], error: error)]
+        }
         var sections: [JSONValue] = [.object([
             "heading": .string("Chat"),
             "conversation": .object(["id": .string(conversation.id), "title": .string(conversation.title)]),
-            "lines": .array([.string(bounded("Conversation: \(conversation.title) (\(sessionID))")),
-                             .string(countLine(messages.count, "message", "messages") + " loaded.")]),
+            "lines": .array([bounded("Conversation: \(conversation.title) (\(sessionID))"), count].compactMap { $0.map(JSONValue.string) }),
         ])]
 
         func line(_ label: String, _ key: String) -> String? {
@@ -214,24 +221,7 @@ enum QuietSelfAdminRender {
             "The chat.* actions work this row in process.",
         ].filter { !$0.isEmpty } + paneRows))
 
-        var foldLines: [String] = []
-        for group in groups where group.isToolGroup {
-            foldLines.append(await appModel.engine.transcripts.prepareToolFold(group.messages))
-        }
-        if !foldLines.isEmpty {
-            sections.append(section("Tool folds", foldLines))
-        }
-
-        do {
-            let read = try await appModel.engine.transcripts.loadTranscript(sessionId: sessionID)
-            sections += chatCards(read)
-        } catch {
-            sections.append(issue("Cards", reason: "chat_cards_unavailable",
-                detail: error.localizedDescription,
-                instruction: "Resolve the reported conversation read problem without deleting its history, then reload Chat.",
-                next: ["page": .string("chat")], error: error))
-        }
-        return sections
+        return sections + history
     }
 
     private static func chatCards(_ read: TranscriptReadout) -> [JSONValue] {

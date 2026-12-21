@@ -372,9 +372,13 @@ extension ChatStore {
         let key = queueSessionKey(selectedSessionID)
         pausedQueueSessionKeys.remove(key)
         transportPausedQueueSessionKeys.remove(key)
-        guard isLoading, queued.attachments.isEmpty, let session = Self.cleanSessionID(selectedSessionID),
+        guard isLoading, let session = Self.cleanSessionID(selectedSessionID),
               let index = queuedSends.firstIndex(where: { $0.id == id && $0.sessionID == session }) else {
             scheduleQueuedSendDrain()
+            return
+        }
+        guard queued.attachments.isEmpty else {
+            sendAsOwnMessage(id, client: client)
             return
         }
         queuedSends[index].awaitingSteerOutcome = true

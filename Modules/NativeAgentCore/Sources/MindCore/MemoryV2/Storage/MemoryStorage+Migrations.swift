@@ -390,6 +390,45 @@ extension MemoryStorage {
         m.registerMigration("forgotten_memory_ids") { db in
             try db.execute(sql: "CREATE TABLE forgotten_memory_ids (record_id TEXT NOT NULL PRIMARY KEY)")
         }
+        m.registerMigration("presentation_choices") { db in
+            try db.execute(sql: """
+                CREATE TABLE presentation_answers (
+                    id TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL, choice_key TEXT NOT NULL, answer BLOB NOT NULL
+                );
+                CREATE INDEX presentation_scope ON presentation_answers(scope);
+                CREATE TABLE presentation_owners (choice_key TEXT PRIMARY KEY NOT NULL, replacement TEXT NOT NULL);
+                CREATE TABLE presentation_receipts (id TEXT PRIMARY KEY NOT NULL);
+                CREATE TABLE presentation_changes (
+                    id TEXT PRIMARY KEY NOT NULL, choice_key TEXT NOT NULL, choice BLOB NOT NULL, restrained INTEGER NOT NULL
+                );
+                """)
+        }
+        m.registerMigration("self_in_mind") { db in
+            try db.execute(sql: """
+                CREATE TABLE self_in_mind (
+                    id TEXT PRIMARY KEY NOT NULL, persona TEXT NOT NULL, document TEXT NOT NULL, position INTEGER NOT NULL,
+                    text TEXT NOT NULL, author TEXT NOT NULL, origin TEXT, arrived_at TEXT NOT NULL,
+                    left_at TEXT, left_by TEXT, left_reason TEXT
+                );
+                CREATE INDEX self_in_mind_present ON self_in_mind(persona, document, position) WHERE left_at IS NULL;
+                CREATE TABLE self_accounts (
+                    persona TEXT NOT NULL, document TEXT NOT NULL, printed_digest TEXT NOT NULL, printed_at TEXT NOT NULL,
+                    PRIMARY KEY (persona, document)
+                );
+                """)
+        }
+        m.registerMigration("dreams_in_mind") { db in
+            try db.execute(sql: """
+                CREATE TABLE dreams (
+                    name TEXT PRIMARY KEY NOT NULL, day TEXT NOT NULL, text TEXT NOT NULL, changed_at TEXT NOT NULL,
+                    rested INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX dreams_day ON dreams(day);
+                CREATE TABLE dream_boundary (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), last_dreamed_at TEXT NOT NULL, material_through TEXT
+                );
+                """)
+        }
         return m
     }
 

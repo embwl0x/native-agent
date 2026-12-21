@@ -92,6 +92,10 @@ extension ToolDispatcher {
                     }
                 }
             }
+            if let shown = d["content"]?.stringValue {
+                let stem = hit.preview.trimmingCharacters(in: CharacterSet(charactersIn: "… .").union(.whitespacesAndNewlines))
+                if shown.hasPrefix(stem) { d["preview"] = nil }
+            }
             if d["content_truncated"] == .bool(true), let id = memoryHitId(hit) {
                 d["read_more"] = .object([
                     "tool": .string("recall_memory"), "memory_id": .string(id),
@@ -293,6 +297,10 @@ extension ToolDispatcher {
         guard let record = try await memoryV2.readMemoryRecord(
             id: id, surface: surface, includingNoncurrent: true
         ) else {
+            if try await memoryV2.wasForgotten(id: id, surface: surface) {
+                return .object(["status": .string("ok"), "forgotten": .bool(true), "memory_id": .string(id),
+                    "detail": .string("Memory id \(id) was forgotten. Nothing of it remains to recall.")])
+            }
             return .object(["status": .string("not_found"),
                 "detail": .string("""
                     Memory id \(id) was not found for this recall. Call memory.recall with query to find matching ids, or memory.list to list \
@@ -355,17 +363,18 @@ extension ToolDispatcher {
         let now = Date()
         let hasStarted = MemoryRecallScoring.hasStarted(validFrom: record.validFrom, at: now)
         let hasNotExpired = MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: record.validTo, at: now)
-        if !hasStarted {
-            result["temporal_note"] = .string("This memory is not yet current.")
-        } else if !hasNotExpired {
-            result["temporal_note"] = .string("This memory is no longer current.")
-        } else if !temporal.isEmpty {
-            result["temporal_note"] = .string("Recorded validity dates are not a current-status check; observed_at is when evidence was observed.")
-        }
-        if !hasStarted || !hasNotExpired || !MemoryLifecycle.isRecallEligible(record.lifecycle),
+        let historical = !hasNotExpired || !MemoryLifecycle.isRecallEligible(record.lifecycle)
+        if historical || !hasStarted,
            let replacement = try await memoryV2.currentReplacement(for: record, surface: surface) {
             result["replaced_by"] = .string(replacement.id)
             result["changes_to_current"] = .int(Int64(replacement.changes))
+            result["temporal_note"] = .string("This is the earlier understanding. Memory \(replacement.id) is the current replacement.")
+        } else if historical {
+            result["temporal_note"] = .string("This memory is no longer current.")
+        } else if !hasStarted {
+            result["temporal_note"] = .string("This memory is not yet current.")
+        } else if !temporal.isEmpty {
+            result["temporal_note"] = .string("Recorded validity dates are not a current-status check; observed_at is when evidence was observed.")
         }
         var evidenceTruncated = false
         if let projected = Self.memoryEvidenceProjection(record.evidence, truncated: &evidenceTruncated) {

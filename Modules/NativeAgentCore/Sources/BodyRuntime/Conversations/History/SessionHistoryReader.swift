@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `SessionHistoryReader.swift` | Checked full, tail, sampled and replay transcript reads with coverage and damage receipts |
+// Blueprint: | `SessionHistoryReader.swift` | Match exact live row bytes for replay, search evidence and admitted prefixes, preserving provenance and damage evidence |
 
 public struct SessionHistoryReadStats: Sendable, Equatable {
     public let mode: String
@@ -21,6 +21,7 @@ public struct SessionHistoryReadStats: Sendable, Equatable {
     public let truncated: Bool
     public let decodeCacheHits: Int
     public let decodeCacheMisses: Int
+    public let memoKeyWrites: Int
     public let splitNanoseconds: UInt64
     public let rowMemoNanoseconds: UInt64
     public let selectNanoseconds: UInt64
@@ -40,6 +41,7 @@ public struct SessionHistoryReadStats: Sendable, Equatable {
         truncated: Bool = false,
         decodeCacheHits: Int = 0,
         decodeCacheMisses: Int = 0,
+        memoKeyWrites: Int = 0,
         splitNanoseconds: UInt64 = 0,
         rowMemoNanoseconds: UInt64 = 0,
         selectNanoseconds: UInt64 = 0,
@@ -58,6 +60,7 @@ public struct SessionHistoryReadStats: Sendable, Equatable {
         self.truncated = truncated
         self.decodeCacheHits = decodeCacheHits
         self.decodeCacheMisses = decodeCacheMisses
+        self.memoKeyWrites = memoKeyWrites
         self.splitNanoseconds = splitNanoseconds
         self.rowMemoNanoseconds = rowMemoNanoseconds
         self.selectNanoseconds = selectNanoseconds
@@ -98,9 +101,14 @@ private struct SessionHistoryLineReadResult: Sendable {
 
 public actor SessionHistoryReader {
     private struct PromptRowMemo: Sendable {
-        var rows: [Data: (row: DecodedRow, read: UInt64)] = [:]
+        typealias Rows = [Data: (row: DecodedRow, read: UInt64)]
+        var rows = Rows()
         var bytes = 0
         var reads: UInt64 = 0
+
+        mutating func store(_ row: DecodedRow, for key: Data) {
+            if rows.updateValue((row, reads), forKey: key) == nil { bytes += key.count }
+        }
     }
     private static let promptRowMemo = Mutex(PromptRowMemo())
     private static let promptRowMemoMaximumBytes = 48 * 1024 * 1024
@@ -177,6 +185,9 @@ public actor SessionHistoryReader {
                     stats: SessionHistoryReadStats(mode: "missing")
                 )
             }
+            if strictEvidence, limit == nil, transcriptURL == nil || path.path == Self.liveTranscript(safeId, in: dataRoot).path {
+                return Self.decodeTranscriptRows(data, forReplay: false)
+            }
             let text: String
             do {
                 guard let decoded = String(data: data, encoding: .utf8) else {
@@ -225,7 +236,7 @@ public actor SessionHistoryReader {
         matching: @Sendable (HistoryChatMessage) -> Bool
     ) throws -> [HistoryChatMessage]? {
         guard let safeId = NativeAgentChatSessionID.normalizedPathComponent(id) else { throw CocoaError(.fileReadInvalidFileName) }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safeId).jsonl")
+        let path = Self.liveTranscript(safeId, in: dataRoot)
         let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
         let handle = try FileHandle(forReadingFrom: path)
         defer { try? handle.close() }
@@ -285,7 +296,7 @@ public actor SessionHistoryReader {
             throw SessionTranscriptError(
                 errorDescription: "Conversation history has an invalid session id. Select a valid conversation before continuing.")
         }
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safeId).jsonl")
+        let path = Self.liveTranscript(safeId, in: dataRoot)
         let start = DispatchTime.now().uptimeNanoseconds
         do { return try (Data(contentsOf: path), DispatchTime.now().uptimeNanoseconds &- start) }
         catch CocoaError.fileReadNoSuchFile { return (nil, DispatchTime.now().uptimeNanoseconds &- start) }
@@ -300,93 +311,132 @@ public actor SessionHistoryReader {
                 stats: SessionHistoryReadStats(mode: "missing")
             )
         }
-        var rows: [Data: DecodedRow] = [:]
-        var cacheHits = 0
-        var cacheMisses = 0
-        let splitStart = DispatchTime.now().uptimeNanoseconds
-        guard let decodedTranscript = String(data: transcript, encoding: .utf8) else {
-            return SessionHistoryReadResult(
-                messages: [],
-                stats: SessionHistoryReadStats(
-                    mode: "invalid_encoding",
-                    sourceBytes: Int64(transcript.count),
-                    bytesRead: Int64(transcript.count)
-                )
-            )
+        return Self.decodeTranscriptRows(transcript, forReplay: true)
+    }
+
+    nonisolated static func decodeTranscriptRows(
+        _ transcript: Data, forReplay: Bool, stopAfter: ((_ id: String, _ awaiting: Bool) -> Bool)? = nil
+    ) -> SessionHistoryReadResult {
+        func invalidEncoding() -> SessionHistoryReadResult {
+            SessionHistoryReadResult(messages: [], stats: SessionHistoryReadStats(
+                mode: "invalid_encoding", sourceBytes: Int64(transcript.count), bytesRead: Int64(transcript.count)))
         }
-        let lines = Self.transcriptLines(decodedTranscript)
+        let splitStart = DispatchTime.now().uptimeNanoseconds
+        var lines: [Data] = []
+        let tail = ContactThread.visitCompleteRows(in: transcript) { lines.append($0) }
+        if tail < transcript.endIndex { lines.append(transcript[tail...]) }
         let selectStart = DispatchTime.now().uptimeNanoseconds
-        var rowMemoNs: UInt64
-        let prompt: SessionHistoryReadResult
-        do {
-            let previousRows = Self.promptRowMemo.withLock { $0.rows }
-            rowMemoNs = DispatchTime.now().uptimeNanoseconds &- selectStart
-            prompt = Self.selectionResult(SessionHistoryLineReadResult(lines: lines, sourceBytes: Int64(transcript.count),
-                bytesRead: Int64(transcript.count), truncated: false), mode: "replay_full") { line in
-                let start = DispatchTime.now().uptimeNanoseconds
-                defer { rowMemoNs &+= DispatchTime.now().uptimeNanoseconds &- start }
-                let key = Data(line.utf8)
-                if let row = rows[key] { return row }
-                let row: DecodedRow
-                if let kept = previousRows[key]?.row { row = kept; cacheHits += 1 }
-                else { row = Self.decodeRow(line); cacheMisses += 1 }
-                rows[key] = row
-                return row
+        var decoded = DecodedMessages()
+        decoded.messages.reserveCapacity(lines.count)
+        var snapshot = Self.promptRowMemo.withLock { $0 }
+        var hits = Set<PromptRowMemo.Rows.Index>()
+        hits.reserveCapacity(min(lines.count, snapshot.rows.count))
+        var misses: [Data: DecodedRow] = [:]
+        if lines.count > snapshot.rows.count { misses.reserveCapacity(lines.count - snapshot.rows.count) }
+        var rowMemoNs: UInt64 = 0
+        var mode = forReplay ? "replay_full" : "full"
+        var linesRead = lines.count
+        for (position, line) in lines.enumerated() {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let row: DecodedRow
+            if let index = snapshot.rows.index(forKey: line) {
+                hits.insert(index)
+                row = snapshot.rows.values[index].row
+            } else if let repeated = misses[line] {
+                row = repeated
+            } else {
+                if line.first == 0x7b, line.last == 0x7d {
+                    do { _ = try UTF8Span(validating: line.span) }
+                    catch { return invalidEncoding() }
+                    row = decodeObject(line)
+                } else {
+                    guard let text = String(data: line, encoding: .utf8) else { return invalidEncoding() }
+                    guard let fresh = decodeNonblankRow(text) else { continue }
+                    row = fresh
+                }
+                misses[transcript.subdata(in: line.startIndex..<line.endIndex)] = row
+            }
+            rowMemoNs &+= DispatchTime.now().uptimeNanoseconds &- start
+            let awaiting = forReplay && row.awaitingConsumption
+            if !awaiting { decoded.admit(row, number: position + 1, bytes: line) }
+            if let stopAfter, let id = row.value?.objectValue?["id"]?.stringValue, stopAfter(id, awaiting) {
+                let suffix = transcript[line.endIndex...]
+                do { _ = try UTF8Span(validating: suffix.span) }
+                catch { return invalidEncoding() }
+                mode = "admitted_prefix"
+                linesRead = position + 1
+                break
             }
         }
+        let result = decoded.selected(mode: mode, sourceBytes: Int64(transcript.count),
+            bytesRead: Int64(transcript.count), linesRead: linesRead, truncated: linesRead < lines.count, unique: forReplay)
         let selectNs = (DispatchTime.now().uptimeNanoseconds &- selectStart) &- rowMemoNs
         let memoWriteStart = DispatchTime.now().uptimeNanoseconds
+        var keyWrites = misses.count
         Self.promptRowMemo.withLock { memo in
+            let unchanged = memo.reads == snapshot.reads
             memo.reads += 1
-            for (key, row) in rows {
-                if memo.rows.updateValue((row, memo.reads), forKey: key) == nil { memo.bytes += key.count }
+            if unchanged {
+                snapshot.rows = [:]
+                for index in hits { memo.rows.values[index].read = memo.reads }
+            } else {
+                for index in hits {
+                    let (key, kept) = snapshot.rows[index]
+                    memo.store(kept.row, for: key)
+                }
+                keyWrites += hits.count
             }
+            for (key, row) in misses { memo.store(row, for: key) }
             guard memo.bytes > Self.promptRowMemoMaximumBytes else { return }
-            for key in memo.rows.sorted(by: { $0.value.read < $1.value.read }).map(\.key) {
+            let oldest = memo.rows.map { (key: $0.key, read: $0.value.read) }.sorted { $0.read < $1.read }
+            for entry in oldest {
                 guard memo.bytes > Self.promptRowMemoMaximumBytes else { break }
-                memo.rows[key] = nil
-                memo.bytes -= key.count
+                memo.rows[entry.key] = nil
+                memo.bytes -= entry.key.count
             }
         }
         let memoWriteNs = DispatchTime.now().uptimeNanoseconds &- memoWriteStart
-        let stats = prompt.stats
-        let measured = SessionHistoryReadResult(messages: prompt.messages, stats: SessionHistoryReadStats(
+        let stats = result.stats
+        return SessionHistoryReadResult(messages: result.messages, stats: SessionHistoryReadStats(
             mode: stats.mode, sourceBytes: stats.sourceBytes, bytesRead: stats.bytesRead,
             linesRead: stats.linesRead, decodedCount: stats.decodedCount,
             malformedRowCount: stats.malformedRowCount, invalidShapeRowCount: stats.invalidShapeRowCount,
             damageEvidence: stats.damageEvidence,
             excludedByRunId: stats.excludedByRunId, returnedCount: stats.returnedCount,
-            truncated: stats.truncated, decodeCacheHits: cacheHits, decodeCacheMisses: cacheMisses,
+            truncated: stats.truncated, decodeCacheHits: hits.count, decodeCacheMisses: misses.count,
+            memoKeyWrites: keyWrites,
             splitNanoseconds: selectStart &- splitStart, rowMemoNanoseconds: rowMemoNs,
             selectNanoseconds: selectNs, memoWriteNanoseconds: memoWriteNs))
-        return measured
     }
 
     package nonisolated func admittedPrefix(transcript: Data?) throws -> (boundary: String, withheld: [String])? {
-        let visible = try promptMessagesWithStats(transcript: transcript).checkedMessages()
-        guard let boundary = visible.last?.extras?.objectValue?["id"]?.stringValue,
-              let transcript, let text = String(data: transcript, encoding: .utf8) else { return nil }
-        var withheld: [String] = []
-        for line in Self.transcriptLines(text) {
-            guard case .object(let row)? = Self.decodeRow(line).value, let id = row["id"]?.stringValue else { continue }
-            if id == boundary { break }
-            if row["metadata"]?.objectValue?["awaitingConsumption"] == .bool(true) { withheld.append(id) }
+        guard let transcript else { return nil }
+        var order: [(id: String, awaiting: Bool)] = []
+        let read = Self.decodeTranscriptRows(transcript, forReplay: true) { id, awaiting in
+            order.append((id, awaiting))
+            return false
         }
+        guard let boundary = try read.checkedMessages().last?.savedMessageID else { return nil }
+        let withheld = order.prefix { $0.id != boundary }.compactMap { $0.awaiting ? $0.id : nil }
         return (boundary, withheld)
     }
 
     package nonisolated func promptMessages(transcript: Data?, through boundary: String, withholding withheld: [String]) throws -> [HistoryChatMessage] {
-        guard let transcript, let text = String(data: transcript, encoding: .utf8) else {
-            throw SessionTranscriptError(errorDescription: "Its transcript is missing or is not UTF-8 text.")
+        let unreadable = SessionTranscriptError(errorDescription: "Its transcript is missing or is not UTF-8 text.")
+        guard let transcript else { throw unreadable }
+        var found = false
+        let prefix = Self.decodeTranscriptRows(transcript, forReplay: true) { id, _ in
+            found = id == boundary
+            return found
         }
-        let lines = Self.transcriptLines(text)
-        guard let end = lines.firstIndex(where: { $0.contains(boundary) && Self.decodeRow($0).value?.objectValue?["id"] == .string(boundary) }) else {
+        guard prefix.stats.mode != "invalid_encoding" else { throw unreadable }
+        guard found else {
             throw SessionTranscriptError(errorDescription: "It no longer holds the message \(boundary) the line was born at.")
         }
-        let prefix = Self.selectionResult(SessionHistoryLineReadResult(lines: Array(lines[...end]), sourceBytes: Int64(transcript.count),
-            bytesRead: Int64(transcript.count), truncated: false), mode: "admitted_prefix") { Self.decodeRow($0) }
+        let messages = try prefix.checkedMessages()
+        guard !withheld.isEmpty else { return messages }
         let hidden = Set(withheld)
-        return try prefix.checkedMessages().filter { $0.extras?.objectValue?["id"]?.stringValue.map { !hidden.contains($0) } ?? true }
+        return messages.filter { $0.savedMessageID.map { !hidden.contains($0) } ?? true }
     }
 
     public func relevanceMessagesWithStats(
@@ -412,11 +462,12 @@ public actor SessionHistoryReader {
         return unread ? SessionHistoryReadResult(messages: [], stats: SessionHistoryReadStats(mode: "read_failed")) : result
     }
 
+    private nonisolated static func liveTranscript(_ safeId: String, in dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent("chat/messages/\(safeId).jsonl")
+    }
+
     package nonisolated func transcriptPath(for safeId: String, transcriptURL: URL?) throws -> URL {
-        let path = transcriptURL ?? dataRoot
-            .appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("messages", isDirectory: true)
-            .appendingPathComponent("\(safeId).jsonl")
+        let path = transcriptURL ?? Self.liveTranscript(safeId, in: dataRoot)
         let parent = path.resolvingSymlinksInPath().deletingLastPathComponent()
         guard ["chat/messages", "chat/archive/messages"].contains(where: {
             parent.path == dataRoot.appendingPathComponent($0).resolvingSymlinksInPath().path
@@ -434,11 +485,29 @@ public actor SessionHistoryReader {
         let path = try transcriptPath(for: safeId, transcriptURL: nil)
         let data = try Data(contentsOf: path)
         let (messages, report) = DurableFiles.decodeJSONL(data) { (value, _) -> HistoryChatMessage? in
-            guard case .object(let row) = value else { return nil }
-            return Self.decodeRow(row).message
+            DecodedRow(value).message
         }
         guard report.isClean else { throw CocoaError(.fileReadCorruptFile) }
         return messages
+    }
+
+    func checkedSavedRows(forSessionId id: String) throws -> [JSONValue] {
+        guard let safeId = NativeAgentChatSessionID.normalizedPathComponent(id) else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let path = try transcriptPath(for: safeId, transcriptURL: nil)
+        guard let saved = DurableFiles.cachedJSONL(path, at: ContactThread.regularFileRevision(at: path)) else {
+            return try checkedSavedMessages(forSessionId: safeId).map { $0.extras ?? .null }
+        }
+        guard saved.report.isClean, saved.rows.count == saved.report.physicalLineCount else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        for value in saved.rows {
+            guard case .object(let row) = value, ContactThread.Line.isSavedMessage(row) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        return saved.rows
     }
 
     package nonisolated static func appendCompleteMessages(
@@ -495,42 +564,15 @@ public actor SessionHistoryReader {
             )
             mode = "relevance_sampled"
         }
-        return Self.selectionResult(lineRead, mode: mode, decode: SessionHistoryReader.decodeRow)
+        return Self.selectionResult(lineRead, mode: mode)
     }
 
     private nonisolated static func selectionResult(
-        _ lineRead: SessionHistoryLineReadResult, mode: String,
-        decode: (String) -> DecodedRow
+        _ lineRead: SessionHistoryLineReadResult, mode: String
     ) -> SessionHistoryReadResult {
-        let decodeResult = decodeMessages(
-            from: lineRead.lines,
-            excludingAwaitingConsumption: true, decode: decode
-        )
-        let damaged = decodeResult.malformedRowCount > 0 || decodeResult.invalidShapeRowCount > 0
-        let decoded = damaged || lineRead.invalidEncoding ? [] : decodeResult.messages
-        var seen: Set<String> = []
-        var out: [HistoryChatMessage] = []
-        out.reserveCapacity(decoded.count)
-        for message in decoded {
-            guard let key = message.historyIdentity() else { continue }
-            guard seen.insert(key).inserted else { continue }
-            out.append(message)
-        }
-        return SessionHistoryReadResult(
-            messages: out,
-            stats: SessionHistoryReadStats(
-                mode: lineRead.invalidEncoding ? "invalid_encoding" : damaged ? "damaged_history" : mode,
-                sourceBytes: lineRead.sourceBytes,
-                bytesRead: lineRead.bytesRead,
-                linesRead: lineRead.lines.count,
-                decodedCount: decoded.count,
-                malformedRowCount: decodeResult.malformedRowCount,
-                invalidShapeRowCount: decodeResult.invalidShapeRowCount,
-                damageEvidence: decodeResult.damageEvidence,
-                returnedCount: out.count,
-                truncated: lineRead.truncated || decoded.count != out.count
-            )
-        )
+        let rows = decodeMessages(from: lineRead.lines, excludingAwaitingConsumption: true)
+        return rows.selected(mode: mode, sourceBytes: lineRead.sourceBytes, bytesRead: lineRead.bytesRead,
+                             linesRead: lineRead.lines.count, truncated: lineRead.truncated, invalidEncoding: lineRead.invalidEncoding)
     }
 
     private nonisolated static func tailLinesResult(
@@ -643,69 +685,111 @@ public actor SessionHistoryReader {
         package let timestamp: String?
         package let message: HistoryChatMessage?
 
-        init(_ value: JSONValue?, _ role: String?, _ content: String?, _ timestamp: String?) {
-            self.value = value; self.role = role; self.content = content; self.timestamp = timestamp
-            message = role.flatMap { role in content.map {
-                HistoryChatMessage(role: role, content: $0, timestamp: timestamp ?? "", extras: value)
-            } }
+        fileprivate var awaitingConsumption: Bool {
+            value?.objectValue?["metadata"]?.objectValue?["awaitingConsumption"] == .bool(true)
+        }
+
+        init(_ value: JSONValue?) {
+            self.value = value
+            guard let row = value?.objectValue, let line = SessionHistoryReader.checkedLine(row) else {
+                role = nil; content = nil; timestamp = nil; message = nil
+                return
+            }
+            role = row["role"]?.stringValue
+            content = row["content"]?.stringValue
+            timestamp = line.timestamp
+            if let role, let content {
+                message = HistoryChatMessage(role: role, content: content, timestamp: timestamp ?? "", extras: value,
+                    date: line.date, needsContactName: role == "user" && line.source != nil)
+            } else { message = nil }
         }
     }
 
     package nonisolated static func decodeRow(_ line: String) -> DecodedRow {
-        let lineData = Data(line.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        decodeNonblankRow(line) ?? DecodedRow(nil)
+    }
+
+    private nonisolated static func decodeNonblankRow(_ line: String) -> DecodedRow? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return decodeObject(Data(trimmed.utf8))
+    }
+
+    private nonisolated static func decodeObject(_ lineData: Data) -> DecodedRow {
         let parsed: JSONValue? = autoreleasepool {
             (try? ContactThread.decodeRow(lineData)).map(JSONValue.object)
         }
-        guard case .object(let row)? = parsed else { return DecodedRow(parsed, nil, nil, nil) }
-        return decodeRow(row)
+        return DecodedRow(parsed)
     }
 
-    private nonisolated static func decodeRow(_ row: [String: JSONValue]) -> DecodedRow {
-        let parsed = JSONValue.object(row)
-        guard let id = row["id"]?.stringValue, !id.isEmpty,
-              ContactThread.Line(row).provenanceFailure == nil else {
-            return DecodedRow(parsed, nil, nil, nil)
-        }
-        return DecodedRow(parsed, row["role"]?.stringValue, row["content"]?.stringValue, row["createdAt"]?.stringValue)
+    private nonisolated static func checkedLine(_ row: [String: JSONValue]) -> ContactThread.Line? {
+        guard row["id"]?.stringValue?.isEmpty == false else { return nil }
+        let line = ContactThread.Line(row)
+        return line.provenanceFailure == nil ? line : nil
     }
 
     private nonisolated static func decodeMessages(
-        from lines: [String],
-        excludingAwaitingConsumption: Bool = false,
-        startingLine: Int = 0,
-        decode: (String) -> DecodedRow = SessionHistoryReader.decodeRow
-    ) -> (
-        messages: [HistoryChatMessage],
-        malformedRowCount: Int,
-        invalidShapeRowCount: Int,
-        damageEvidence: [String]
-    ) {
-        var msgs: [HistoryChatMessage] = []
-        var malformedCount = 0
-        var invalidShapeCount = 0
-        var damageEvidence: [String] = []
-        msgs.reserveCapacity(lines.count)
+        from lines: [String], excludingAwaitingConsumption: Bool = false, startingLine: Int = 0
+    ) -> DecodedMessages {
+        var decoded = DecodedMessages()
+        decoded.messages.reserveCapacity(lines.count)
         for (position, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            let decoded = decode(line)
-            func recordDamage() {
-                guard damageEvidence.count < 8 else { return }
-                damageEvidence.append("selected row \(startingLine + position + 1) sha256 "
-                    + SHA256.hash(data: Data(line.utf8)).map { String(format: "%02x", $0) }.joined())
-            }
-            guard let parsed = decoded.value else { malformedCount += 1; recordDamage(); continue }
-            guard case .object(let obj) = parsed else { invalidShapeCount += 1; recordDamage(); continue }
-            if excludingAwaitingConsumption, case .object(let metadata)? = obj["metadata"],
-               metadata["awaitingConsumption"] == .bool(true) { continue }
-            guard let message = decoded.message else {
-                invalidShapeCount += 1
-                recordDamage()
-                continue
-            }
-            msgs.append(message)
+            guard let row = decodeNonblankRow(line), !excludingAwaitingConsumption || !row.awaitingConsumption else { continue }
+            decoded.admit(row, number: startingLine + position + 1, bytes: Data(line.utf8))
         }
-        return (msgs, malformedCount, invalidShapeCount, damageEvidence)
+        return decoded
+    }
+
+    private static func uniqueMessages(_ messages: some Sequence<HistoryChatMessage>) -> [HistoryChatMessage] {
+        var seen: Set<String> = []
+        var out: [HistoryChatMessage] = []
+        out.reserveCapacity(messages.underestimatedCount)
+        for message in messages {
+            guard let key = message.historyIdentity(), seen.insert(key).inserted else { continue }
+            out.append(message)
+        }
+        return out
+    }
+
+    private struct DecodedMessages {
+        var messages: [HistoryChatMessage] = []
+        var malformedRowCount = 0
+        var invalidShapeRowCount = 0
+        var damageEvidence: [String] = []
+
+        mutating func admit(_ row: DecodedRow, number: Int, bytes: @autoclosure () -> Data) {
+            if let message = row.message {
+                messages.append(message)
+                return
+            }
+            if row.value == nil { malformedRowCount += 1 }
+            else { invalidShapeRowCount += 1 }
+            guard damageEvidence.count < 8 else { return }
+            damageEvidence.append("selected row \(number) sha256 "
+                + SHA256.hash(data: bytes()).map { String(format: "%02x", $0) }.joined())
+        }
+
+        func selected(mode: String, sourceBytes: Int64, bytesRead: Int64, linesRead: Int, truncated: Bool,
+                      invalidEncoding: Bool = false, unique: Bool = true) -> SessionHistoryReadResult {
+            let damaged = malformedRowCount > 0 || invalidShapeRowCount > 0
+            let decoded = damaged || invalidEncoding ? [] : messages
+            let out = unique ? SessionHistoryReader.uniqueMessages(decoded) : decoded
+            return SessionHistoryReadResult(
+                messages: out,
+                stats: SessionHistoryReadStats(
+                    mode: invalidEncoding ? "invalid_encoding" : damaged ? "damaged_history" : mode,
+                    sourceBytes: sourceBytes,
+                    bytesRead: bytesRead,
+                    linesRead: linesRead,
+                    decodedCount: decoded.count,
+                    malformedRowCount: malformedRowCount,
+                    invalidShapeRowCount: invalidShapeRowCount,
+                    damageEvidence: damageEvidence,
+                    returnedCount: out.count,
+                    truncated: truncated || decoded.count != out.count
+                )
+            )
+        }
     }
 
 }

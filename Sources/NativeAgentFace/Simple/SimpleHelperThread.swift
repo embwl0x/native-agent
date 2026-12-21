@@ -17,6 +17,7 @@ struct SimpleHelperRuns: View {
     }
 
     var body: some View {
+        let shownDocument = selectedDocument
         ScrollView {
             LazyVStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
                 FaceReadStatus(state: slot.select("state", as: HelperRunsFace.self) { $0?.state })
@@ -34,22 +35,22 @@ struct SimpleHelperRuns: View {
                 if ids.isEmpty, slot.select("state", as: HelperRunsFace.self, { $0?.state }) == .ready,
                    thread.select("empty", as: ContactThreadFace.self, { $0?.lines.isEmpty }) == true,
                    thread.select("state", as: ContactThreadFace.self, { $0?.state }) == .ready {
-                    Text("No runs recorded.").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    Text("No runs recorded.").font(ShellType.label).foregroundStyle(ShellInk.quiet)
                 }
                 SimpleHelperReceiptLine(thread: thread)
             }.simpleRoomColumn().padding(.vertical, NativeAgentSpacing.md)
         }
         .roomTopChrome {
             SimpleThreadHeader(title: name, subtitle: thread.select("subtitle", as: ContactThreadFace.self) { $0?.subtitle } ?? "Helper") {
-                SimpleClockTile(size: 36)
+                SimpleClockTile(size: NativeAgentShellLayout.avatarLargeSize)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             SimpleComposer(thread: helperID, placeholder: "Message \(name)", recipient: name, note: note,
                            alternate: ("Ask me", askAgent)) { await send($0) }
         }
-        .sheet(isPresented: $showingDocument) {
-            if let selectedDocument { FaceDocumentReadout(request: selectedDocument) }
+        .pageSheet(isPresented: $showingDocument) {
+            if let shownDocument { FaceDocumentReadout(request: shownDocument) }
         }
         .faceObservation(.key(.helperRuns(helperID)))
         .faceObservation(.key(.contactThread("bot:" + helperID)))
@@ -125,7 +126,7 @@ private struct SimpleHelperReceiptLine: View {
 
     var body: some View {
         if let receipt = thread.select("receipt", as: ContactThreadFace.self, { $0?.receipt }) {
-            Text(receipt).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+            Text(receipt).font(ShellType.caption).foregroundStyle(ShellInk.quiet)
         }
     }
 }

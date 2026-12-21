@@ -31,7 +31,9 @@ extension AppToolExecutor {
         verb: String, input: [String: JSONValue], surface: String, host appModel: any QuietToolHost, turn: Turn,
         execution: AppActionExecution
     ) async throws -> JSONValue {
-        if let refused = ConversationPanes.untilRefusal(verb: verb, view: JSONValue.trimmedStringOrEmpty(input["value"]), input: input) {
+        let until: ConversationPanes.Until?
+        do throws(PartCallError) { until = try ConversationPanes.admitUntil(verb: verb, input: input) }
+        catch let refused {
             return Self.interactionFailure(refused.code, refused.message, extra: ["target": .string("pane"), "verb": .string("show"),
                                                                                   "effects": .string("none"), "argument_path": .string("args.until")])
         }
@@ -60,8 +62,8 @@ extension AppToolExecutor {
                                                                      "effects": .string("none"), "argument_path": .string("args.glass")])
         }
         if verb == "set_pane" || hides || faces {
-            return try await facePane(verb == "set_pane" ? "set" : hides ? "hide" : "show", input: input, reachesUser: reachesUser, host: appModel,
-                                  turn: turn, execution: execution)
+            return try await facePane(verb == "set_pane" ? "set" : hides ? "hide" : "show", input: input, until: until,
+                                      reachesUser: reachesUser, host: appModel, turn: turn, execution: execution)
         }
         let outcome = await appModel.runComposer(
             verb: verb,
@@ -101,8 +103,8 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    private func facePane(_ verb: String, input: [String: JSONValue], reachesUser: Bool, host: any QuietToolHost, turn: Turn,
-                          execution: AppActionExecution) async throws -> JSONValue {
+    private func facePane(_ verb: String, input: [String: JSONValue], until: ConversationPanes.Until?, reachesUser: Bool,
+                          host: any QuietToolHost, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         let session = JSONValue.trimmedStringOrEmpty(input["__session_id"])
         let id = JSONValue.trimmedStringOrEmpty(input["id"])
         let fence: @MainActor @Sendable () async -> QuietComposerOutcome? = {
@@ -152,6 +154,7 @@ extension AppToolExecutor {
         let lists = verb == "show" && !closes && id.isEmpty && input["face"] == nil && input["code"] == nil
         let dry = input["dry"]?.boolValue == true
         var back: ConversationPanes.Kept?
+        var revision: String?
         do {
             var words: String
             var changed = !lists && !dry
@@ -173,10 +176,11 @@ extension AppToolExecutor {
                 }
                 let shown = try await panes.show(session: held,
                     id: id, title: input["title"]?.stringValue, face: input["face"], code: input["code"]?.stringValue,
-                    reads: input["reads"], keys: input["keys"], until: input["until"], glass: glass, dry: dry,
+                    reads: input["reads"], keys: input["keys"], until: until, glass: glass, dry: dry,
                     turn: turn, door: door, preview: preview, checkPresentation: checkPresentation)
                 words = shown.words
                 back = shown.back
+                revision = shown.revision
                 if let tried = shown.tried {
                     var look: [String: JSONValue] = ["__session_id": .string(held)]
                     look["width"] = input["width"]
@@ -195,8 +199,7 @@ extension AppToolExecutor {
             }
             if verb != "set", !dry {
                 let shows = !closes && !all && !lists
-                let restyles = shows && back == nil && input["face"] == nil && input["code"] == nil && input["until"] == nil && glass != nil
-                let revision = shows ? await panes.current(held, id)?.shown : nil
+                let restyles = shows && back == nil && input["face"] == nil && input["code"] == nil && until == nil && glass != nil
                 var ask = ConversationPanes.placing(PaneRoom.Ask(session: all ? "" : held, id: all ? "" : id, turn: turn.id, close: closes,
                                                                  place: place.isEmpty ? nil : place, x: asked["x"], y: asked["y"],
                                                                  width: asked["width"], height: asked["height"], revision: revision), over: back)
@@ -213,12 +216,14 @@ extension AppToolExecutor {
                 } else if shows {
                     words += "\nNo window process answered, so no window shows it now."
                 }
+                if case .at? = until, let revision { await panes.startExpiry(session: held, id: id, shown: revision) }
             }
             if verb == "show", !dry, !closes, !lists, input["face"] != nil || input["code"] != nil {
                 releaseUnfinishedFace(session: held, id: id, turn: turn)
             }
             fields["status"] = .string("ok")
             fields["changed"] = .bool(changed)
+            if let revision { fields["revision"] = .string(revision) }
             if !changed { fields["effects"] = .string("none") }
             fields["detail"] = .string(words)
             return .object(fields)

@@ -1,7 +1,5 @@
 import Foundation
-// Blueprint: | `AdvancedPageComponents.swift` | `PageReadStatus`, a page's read in the shared `ShellLoadingState`, and checked display words for item status |
-
-typealias PageReadStatus = ShellLoadingState
+// Blueprint: | `AdvancedPageComponents.swift` | checked display words for item status |
 
 enum AdvancedStatusWords {
     static func label(_ raw: String) -> String {

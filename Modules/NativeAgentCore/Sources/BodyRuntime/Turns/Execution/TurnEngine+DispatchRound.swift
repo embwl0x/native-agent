@@ -6,20 +6,21 @@ import DeskCore
 import SenseCore
 import MindCore
 import MacNerves
-// Blueprint: | `TurnEngine+DispatchRound.swift` | Prepare, claim, group and collect an offered-call round |
+// Blueprint: | `TurnEngine+DispatchRound.swift` | Collect whole results for attention and helpers, sharing repeated argument forms only in the model's script receipt |
 
 extension TurnEngine {
     struct PreparedToolCall: Sendable {
-        let invocationID = UUID().uuidString
+        private(set) var invocationID = UUID().uuidString
         let pairedId: String
         let requestedName: String
         let internalName: String
         let dispatchInput: [String: JSONValue]
         var ranCall: (tool: String, input: [String: JSONValue])
+        var held: String? = nil
     }
 
     func dispatchIterationCalls(
-        providerCalls: [ParsedToolCall],
+        providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?],
         pairedIds: [String],
         providerTools: ProviderToolNameMap,
         priorDispatches: [TurnEngineResult.ToolDispatchRecord],
@@ -46,7 +47,8 @@ extension TurnEngine {
             })
         let work = work.with(\.preparedContext, fluidContextTurn)
         let planned = prepareIterationCalls(
-            providerCalls: providerCalls, pairedIds: pairedIds, providerTools: providerTools, sessionId: sessionId, turn: turn
+            providerCalls: providerCalls, invocationIDs: invocationIDs, holds: holds,
+            pairedIds: pairedIds, providerTools: providerTools, sessionId: sessionId, turn: turn
         )
         let claimed = claimIterationApprovals(planned, priorDispatches: priorDispatches, turn: turn)
         let slots = await dispatchUnclaimedIterationCalls(
@@ -62,7 +64,7 @@ extension TurnEngine {
     private typealias PlannedToolCall = (call: PreparedToolCall, refusal: JSONValue?)
 
     private func prepareIterationCalls(
-        providerCalls: [ParsedToolCall], pairedIds: [String], providerTools: ProviderToolNameMap,
+        providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?], pairedIds: [String], providerTools: ProviderToolNameMap,
         sessionId: String?, turn: Turn
     ) -> [PlannedToolCall] {
         return providerCalls
@@ -88,14 +90,17 @@ extension TurnEngine {
                 }
                 let input = ChatToolSessionInjection.apply(toolName: internalName, input: callInput, sessionId: sessionId)
                 let prepared = PreparedToolCall(
+                    invocationID: invocationIDs[i],
                     pairedId: i < pairedIds.count ? pairedIds[i] : call.id,
                     requestedName: requestedName,
                     internalName: internalName,
                     dispatchInput: input,
-                    ranCall: ToolNameAliases.ranCall(internalName, input: input)
+                    ranCall: ToolNameAliases.ranCall(internalName, input: input),
+                    held: AppToolExecutor.isTurnPlanCall(internalName, input: .object(input)) ? nil : holds[i]
                 )
-                let refusal = call.declarationFailure ?? Self.modelCallRefusal(name: internalName, input: callInput,
-                    undeclaredKeys: undeclared, providerTools: providerTools)
+                let refusal = prepared.held == nil
+                    ? call.declarationFailure ?? Self.modelCallRefusal(name: internalName, input: callInput,
+                        undeclaredKeys: undeclared, providerTools: providerTools) : nil
                 return (prepared, refusal)
             }
     }
@@ -107,6 +112,7 @@ extension TurnEngine {
         func cardClaim(on call: PreparedToolCall) -> JSONValue? {
             guard let held = priorDispatches.last(where: {
                 $0.ranCall.tool == call.ranCall.tool && $0.ranCall.input == call.ranCall.input
+                    && !PersistedToolReceipt.isNerveRefusal($0.result)
             }), ChatToolOutcome.isWaitingApproval(held.result), case .string(let card)? = ChatTranscriptEvidenceRendering.receiptField("approvalId",
                 in: held.result)
                 ?? ChatTranscriptEvidenceRendering.receiptField("approval_id", in: held.result) else { return nil }
@@ -169,7 +175,7 @@ extension TurnEngine {
         }
         var answered: Set<String> = []
         let claimed: [String: JSONValue] = planned.reduce(into: [:]) { claims, entry in
-            guard entry.refusal == nil, let receipt = cardClaim(on: entry.call) else { return }
+            guard entry.refusal == nil, entry.call.held == nil, let receipt = cardClaim(on: entry.call) else { return }
             if case .object(let fields) = receipt, fields["decision"] != nil, case .string(let card)? = fields["card"] {
                 guard answered.insert(card).inserted else { return }
             }
@@ -389,7 +395,7 @@ extension TurnEngine {
         }
     }
 
-    nonisolated static func arrivalSkipped(_ name: String, arrival: ChatTurnSteering.WaitingArrival) -> JSONValue {
+    nonisolated static func arrivalSkipped(_ name: String, arrival: WaitingArrival) -> JSONValue {
         .object([
             "status": .string("skipped"), "execution": .string("not_run"), "effects": .string("none"),
             "reason": .string("person_arrival"),
@@ -412,8 +418,8 @@ extension TurnEngine {
         surface: String,
         tools: any ToolDispatchClient,
         cancelFlagPath: URL? = nil,
-        onToolUse: @Sendable (PreparedToolCall) async -> Void,
-        onOutcome: @Sendable (PreparedToolCall, JSONValue, Bool) async -> Void,
+        onToolUse: @escaping @Sendable (PreparedToolCall) async -> Void,
+        onOutcome: @escaping @Sendable (PreparedToolCall, JSONValue, Bool) async -> Void,
         turn: Turn,
     work: ChatTurnWork) async -> [DispatchedSlot] {
         let ran = prepared.map { $0.ranCall.tool }
@@ -421,6 +427,7 @@ extension TurnEngine {
             (try? PermissionLaw.toolClass($0.ranCall.tool, input: $0.ranCall.input, turn: turn)) != .read
         }
         let baseSafe = prepared.map {
+            guard $0.held == nil else { return false }
             let certifiedByPart = $0.internalName == "app" || ToolNameAliases.canonical($0.ranCall.tool) == "mac_reminders_list_due_today"
             return (!certifiedByPart || !changesParts)
                 && ($0.internalName != "app" || ParallelToolDispatch.singleAppAction($0.dispatchInput) != nil)
@@ -442,6 +449,16 @@ extension TurnEngine {
             switch group {
             case .sequential(let idx):
                 let p = prepared[idx]
+                if let words = p.held {
+                    let refusal = ChatToolOutcome.refusedBeforeRunning(code: "turn_nerve", detail: words)
+                    let result = ChatToolOutcome.normalizedFailure(refusal, tool: p.internalName)
+                    await settle {
+                        await onToolUse(p)
+                        await onOutcome(p, result, true)
+                    }
+                    slots.append(DispatchedSlot(prepared: p, result: result, isError: true, images: []))
+                    continue
+                }
                 let withdrawn = if surface == "chat", let sessionId {
                     await ChatTurnSteering.shared.withdrawsUnstarted(in: sessionId, turn: turn)
                 } else { false }
@@ -566,6 +583,23 @@ extension TurnEngine {
         return slots
     }
 
+    nonisolated static func modelReceipt(_ receipt: JSONValue, name: String, input: [String: JSONValue]) -> JSONValue {
+        guard name == "app", input["script"]?.stringValue != nil, case .object(var fields) = receipt,
+              fields["status"] == .string("ok"), fields["execution"] == .string("executed"),
+              case .array(var calls)? = fields["calls"], calls.count > 1 else { return receipt }
+        var forms: [String: String] = [:]
+        for index in calls.indices {
+            guard case .object(var row) = calls[index], row["status"] == .string("ok"),
+                  row["execution"] == .string("executed") || row["execution"] == .string("held"),
+                  let call = row["call"]?.nonemptyString, let form = row["argument_form"]?.nonemptyString,
+                  let last = forms.updateValue(form, forKey: call), last.utf8.elementsEqual(form.utf8) else { continue }
+            row["argument_form"] = nil
+            calls[index] = .object(row)
+        }
+        fields["calls"] = .array(calls)
+        return .object(fields)
+    }
+
     nonisolated static func makeSlotOutputs(
         prepared: PreparedToolCall,
         result: JSONValue,
@@ -582,7 +616,7 @@ extension TurnEngine {
         do {
             resultStr = try {
                 let zone = TimeZone.current
-                var payload = presented
+                var payload = modelReceipt(presented, name: prepared.internalName, input: prepared.dispatchInput)
                 if let card = InlineInteractionNeed.interaction(in: payload),
                    !InlineInteractionNeed.blocksTurn(card),
                    case .object(let object) = payload,
@@ -613,8 +647,6 @@ extension TurnEngine {
             } else { resultStr = failure.message }
         }
         traceRepeatedReceipt(presented, original: reply.payload, tool: prepared.internalName, turn: turn)
-        let record = TurnEngineResult.ToolDispatchRecord(id: prepared.pairedId, name: prepared.internalName,
-            input: prepared.dispatchInput, ranCall: prepared.ranCall, result: reply.payload)
         let providerResultStr = await ProviderToolResultPage.project(
             toolName: prepared.ranCall.tool,
             content: resultStr,
@@ -623,6 +655,13 @@ extension TurnEngine {
             originalResultClass: reply.outcome,
             appDoor: appDoor, batchActions: prepared.dispatchInput["actions"]?.arrayValue
         )
+        let readBack = turn.session == Attention.stream || (!isError && BotRunConversation.openedCheck(
+            tool: prepared.ranCall.tool, result: reply.payload) != nil && priorDispatches.contains { $0.ranCall.tool == "bot_run_once" }
+            && presented == reply.payload)
+        let record = TurnEngineResult.ToolDispatchRecord(id: prepared.pairedId, name: prepared.internalName,
+            input: prepared.dispatchInput, ranCall: prepared.ranCall, result: reply.payload,
+            allowsReadBack: readBack && !providerResultStr.failed && providerResultStr.recovery == nil
+                && providerResultStr.content.utf8.elementsEqual(resultStr.utf8))
         let block = LLMContentBlock.toolResult(
             toolUseId: prepared.pairedId, content: providerResultStr.content,
             isError: isError || reply.carriesFailureEvidence || providerResultStr.failed

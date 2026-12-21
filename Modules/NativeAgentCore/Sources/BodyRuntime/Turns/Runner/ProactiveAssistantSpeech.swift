@@ -132,7 +132,6 @@ extension TurnRunner {
         idempotencyKey: String,
         sessionId: String,
         attachments: [MultimodalAttachment] = [],
-        persona: String? = nil,
         turn: Turn
     ) async throws -> ProactiveSpeechOutcome {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,7 +172,6 @@ extension TurnRunner {
                 content: trimmed,
                 runId: destination.runId,
                 attachments: attachments,
-                persona: persona,
                 source: caller.rawValue,
                 mechanicalRow: .attentionNotice,
                 proactiveSpeechIdempotencyKey: idempotencyKey,

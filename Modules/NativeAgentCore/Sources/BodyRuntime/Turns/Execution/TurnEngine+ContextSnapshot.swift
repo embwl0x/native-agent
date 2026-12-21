@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import ProviderRouting
@@ -43,8 +44,7 @@ extension TurnEngine {
         let volatileBlock = context.turnVolatileBlock ?? ""
         let ridesVolatileBlock = !volatileBlock.isEmpty || !context.privateWorkingMemory.isEmpty
         let dynamic = ridesVolatileBlock ? volatileBlock : (segments?.dynamic ?? "")
-        let countedDynamic = [context.privateWorkingMemory, dynamic].joined()
-        let countedVolatile = [context.privateWorkingMemory, volatileBlock].joined()
+        let countedDynamic = context.privateWorkingMemory + dynamic
         let cognitive = context.cognitiveRuntimeContext.flatMap { fragment in
             Self.deliveredInput(context).contains(fragment) ? fragment : nil
         }
@@ -55,7 +55,7 @@ extension TurnEngine {
         )
         addContextDeliveryDetails(
             to: &payload, context: context, messages: messages, systemPrompt: systemPrompt,
-            countedVolatile: countedVolatile, volatileBlock: volatileBlock, ridesVolatileBlock: ridesVolatileBlock,
+            volatileBlock: volatileBlock, ridesVolatileBlock: ridesVolatileBlock,
             delivery: request.seed.delivery, prefix: prefix, runId: runId, sessionId: sessionId
         )
         addContextPreviews(
@@ -166,7 +166,7 @@ extension TurnEngine {
 
     private nonisolated static func addContextDeliveryDetails(
         to payload: inout [String: JSONValue], context: TurnContext, messages: [LLMMessage],
-        systemPrompt: String, countedVolatile: String, volatileBlock: String, ridesVolatileBlock: Bool,
+        systemPrompt: String, volatileBlock: String, ridesVolatileBlock: Bool,
         delivery: ConversationPrefixSeeding.VolatileDelivery,
         prefix: ConversationPrefixTelemetrySnapshot?, runId: String?, sessionId: String?
     ) {
@@ -185,24 +185,17 @@ extension TurnEngine {
         payload["historyDelivery"] = .string(historyDelivery)
         if !context.historyMessages.isEmpty || context.turnVolatileBlock != nil {
             payload["historyMessageCount"] = .int(Int64(context.historyMessages.count))
-            payload["historyMessageChars"] = .int(Int64(
-                context.historyMessages.reduce(0) { total, message in
-                    total + message.content.reduce(0) {
-                        if case .text(let text) = $1 { return $0 + text.count }
-                        return $0
-                    }
+            var characters = 0, bytes = 0
+            for message in context.historyMessages {
+                for case .text(let text) in message.content {
+                    characters += text.count
+                    bytes += text.utf8.count
                 }
-            ))
-            payload["volatileBlockChars"] = .int(Int64(countedVolatile.count))
-            payload["historyMessageBytes"] = .int(Int64(
-                context.historyMessages.reduce(0) { total, message in
-                    total + message.content.reduce(0) {
-                        if case .text(let text) = $1 { return $0 + text.utf8.count }
-                        return $0
-                    }
-                }
-            ))
-            payload["volatileBlockBytes"] = .int(Int64(countedVolatile.utf8.count))
+            }
+            payload["historyMessageChars"] = .int(Int64(characters))
+            payload["historyMessageBytes"] = .int(Int64(bytes))
+            payload["volatileBlockChars"] = ridesVolatileBlock ? payload["dynamicChars"] : .int(0)
+            payload["volatileBlockBytes"] = ridesVolatileBlock ? payload["dynamicBytes"] : .int(0)
         }
         if systemPrompt.contains(AnthropicOAuthTransport.textToolProtocolHeader) {
             do {
@@ -282,7 +275,7 @@ extension TurnEngine {
 
         let toolNames = context.toolSchemas.isEmpty
             ? Array(context.toolsAvailable.prefix(contextSnapshotToolLimit))
-            : Array(context.toolSchemas.map(\.name).prefix(contextSnapshotToolLimit))
+            : context.toolSchemas.prefix(contextSnapshotToolLimit).map(\.name)
         payload["toolNames"] = .array(toolNames.map { .string($0) })
 
         if !context.recalled.isEmpty {
@@ -341,7 +334,7 @@ extension TurnEngine {
                 updateFingerprint(&hasher, label: prefix + ".block.\(blockIndex)", block: block)
             }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 
     nonisolated static func toolSchemaFingerprint(_ schemas: [LLMToolSchema]) -> String {
@@ -356,7 +349,7 @@ extension TurnEngine {
             )
             updateFingerprint(&hasher, label: prefix + ".parameters", data: schema.parametersJSON)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 
     nonisolated static func updateFingerprint(
@@ -427,15 +420,16 @@ extension TurnEngine {
         maxCharacters: Int
     ) -> (chunks: [JSONValue], truncated: Bool, redactedChars: Int) {
         let redacted = ChatSecretRedactor.redactText(raw)
-        let truncated = redacted.count > maxCharacters
+        let redactedChars = redacted.count
+        let truncated = redactedChars > maxCharacters
         var capped = truncated ? String(redacted.prefix(maxCharacters)) : redacted
         if truncated {
-            capped += "\n...[snapshot truncated \(redacted.count - maxCharacters) chars]"
+            capped += "\n...[snapshot truncated \(redactedChars - maxCharacters) chars]"
         }
         return (
             chunks: chunked(capped, chunkChars: contextSnapshotChunkChars).map { .string($0) },
             truncated: truncated,
-            redactedChars: redacted.count
+            redactedChars: redactedChars
         )
     }
 

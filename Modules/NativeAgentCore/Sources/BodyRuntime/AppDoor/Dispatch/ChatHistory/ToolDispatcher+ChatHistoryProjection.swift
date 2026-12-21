@@ -12,11 +12,11 @@ extension ToolDispatcher {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let decoded = SessionHistoryReader.decodeRow(line)
         guard case .object(let obj)? = decoded.value else {
-            return (ChatHistorySearchRow(valid: false, identity: trimmed, content: "", searchable: "", folded: "",
+            return (ChatHistorySearchRow(valid: false, identity: trimmed, content: "", searchable: "",
                 displayPrefix: "", shape: decoded.value == nil ? 0 : 1), nil)
         }
         guard ContactThread.Line(obj).provenanceFailure == nil else {
-            return (ChatHistorySearchRow(valid: false, identity: trimmed, content: "", searchable: "", folded: "",
+            return (ChatHistorySearchRow(valid: false, identity: trimmed, content: "", searchable: "",
                 displayPrefix: "", shape: 1), nil)
         }
         let role = (decoded.role ?? "unknown").lowercased()
@@ -33,14 +33,16 @@ extension ToolDispatcher {
                 valid: true,
                 identity: obj["id"]?.stringValue ?? trimmed, role: decoded.role, runId: obj["runId"]?.stringValue,
                 messageId: obj["id"]?.stringValue, timestamp: timestamp, rawContent: words,
-                content: content, searchable: searchable, folded: searchable.lowercased(),
+                content: content, searchable: searchable,
                 instant: role == "tool" ? nil : instant,
                 author: persistedHistoryAuthor(role: role, row: obj, metadata: metadata), route: persistedHistoryRoute(row: obj, metadata: metadata),
                 peer: role != "tool" ? persistedHistoryPeer(role: role, row: obj, metadata: metadata) : nil,
                 tool: name.flatMap { $0.isEmpty ? nil : ToolNameAliases.shown($0, inputJSON: metadata["inputJSON"]?.stringValue).name },
                 displayPrefix: chatHistoryDisplayEvidence("", role: role, row: obj, decodedMetadata: metadata),
                 shape: decoded.role != nil && decoded.content != nil ? 2 : 1,
-                mechanical: CognitiveMechanicalRowKind.marksMechanicalRow(metadata))
+                mechanical: CognitiveMechanicalRowKind.marksMechanicalRow(metadata),
+                attribution: metadata["origin"] != nil && metadata["attribution"]?.objectValue?["speaker"]?.objectValue?["owner"] != nil
+                    ? nil : metadata["attribution"].flatMap { try? $0.decoded(as: MessageAttribution.self) })
         }
         guard role == "tool" else { return (project(words ?? ""), nil) }
         var receipt = project(persistedToolReceiptText(row: obj, metadata: metadata, catalog: catalog))
@@ -201,7 +203,8 @@ extension ToolDispatcher {
     }
 
     static func continuityNeighbors(
-        rows: [ChatHistorySearchRow], startIndex: Int, index: Int, roleFilter: String?, authorFilter: String?, sessionId: String,
+        rows: [ChatHistorySearchRow], startIndex: Int, index: Int, roleFilter: String?, authorFilter: String?,
+        attributionFilter: SearchChatHistoryArgs.AttributionFilter?, sessionId: String,
         excludingRunID: String?, dataRoot: URL, trust: PeerDataTaint.TrustRead? = nil, basis: [String: JSONValue]
     ) -> [JSONValue] {
         let matching = rows.enumerated().compactMap { localIndex, cached -> (offset: Int, role: String, content: String, cached: ChatHistorySearchRow)? in
@@ -212,6 +215,7 @@ extension ToolDispatcher {
                   roleFilter == nil || roleFilter == role,
                   let content = cached.rawContent else { return nil }
             if let authorFilter, !authorFilter.isEmpty, cached.author?.lowercased() != authorFilter { return nil }
+            if attributionFilter?.matches(cached.attribution) == false { return nil }
             if let excludingRunID, cached.runId == excludingRunID { return nil }
             return (offset, role, content, cached)
         }

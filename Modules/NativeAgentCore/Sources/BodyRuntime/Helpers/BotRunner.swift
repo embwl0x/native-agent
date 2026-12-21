@@ -4,7 +4,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `BotRunner.swift` | `BotRunner` actor; `run`, `ask`: shared admission, accounting and typed notification verdicts; a scheduled run is stamped, begins privately with its helper's last good scheduled observation and its coverage, and records the change its final answer leads with |
+// Blueprint: | `BotRunner.swift` | Helper admission, accounting, automatic reporting and shared validation of answer, coverage and verdict |
 
 public typealias BotRunnerSession = @Sendable (BotDefinition, String, Turn, BotRunScope, BotRunOptions) async throws -> BotTurnReply
 
@@ -14,13 +14,84 @@ public struct BotRunScope: Sendable {
     public func entering(_ id: UUID) -> BotRunScope { .init(ancestry: ancestry.union([id])) }
 }
 
+struct BotJobReport {
+    let judges: Bool
+    let compares: Bool
+    private(set) var reply: String?
+    private(set) var coverageGap: String?
+    private(set) var conditionMet: Bool?
+    private(set) var changed: String?
+    private var hasCoverage = false
+    private var hasVerdict = false
+
+    init(judges: Bool, compares: Bool) {
+        self.judges = judges
+        self.compares = compares
+    }
+
+    static func requested(by message: String) -> BotJobReport? {
+        [(false, false), (false, true), (true, false), (true, true)].lazy
+            .map { BotJobReport(judges: $0.0, compares: $0.1) }.first { message.hasSuffix($0.request) }
+    }
+
+    var missing: String {
+        [reply == nil ? "answer" : nil, !hasCoverage ? "coverage" : nil, judges && !hasVerdict ? "verdict" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+
+    var request: String {
+        var fields: [String] = []
+        var guidance: [String] = []
+        if !hasCoverage {
+            fields.append(#""coverage_gap":null"#)
+            guidance.append("coverage_gap must be a short reason for missing or uncertain coverage, null only if complete.")
+        }
+        if judges && !hasVerdict {
+            fields.append(#""condition_met":null"#)
+            guidance.append("condition_met must be true, false or null if unknown.")
+        }
+        if compares && changed == nil { fields.append(#""changed":"what changed or stayed the same""#) }
+        if reply == nil { fields.append(#""reply":"your result in the assigned format""#) }
+        return "Return only JSON {" + fields.joined(separator: ",") + "}. " + guidance.joined(separator: " ")
+    }
+
+    mutating func accept(_ text: String) -> Bool {
+        guard let fields = try? JSONValue.parse(Data(text.utf8)).objectValue else { return false }
+        if reply == nil {
+            guard case .string(let answer)? = fields["reply"],
+                  !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            reply = answer
+        }
+        if changed == nil, case .string(let summary)? = fields["changed"] { changed = summary }
+        if !hasCoverage {
+            switch fields["coverage_gap"] {
+            case .null?: hasCoverage = true
+            case .string(let reason)?:
+                let gap = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !gap.isEmpty { coverageGap = gap; hasCoverage = true }
+            default: break
+            }
+        }
+        if judges && !hasVerdict {
+            switch fields["condition_met"] {
+            case .null?: hasVerdict = true
+            case .bool(let met)?: conditionMet = met; hasVerdict = true
+            default: break
+            }
+        }
+        return hasCoverage && (!judges || hasVerdict)
+    }
+}
+
 public struct BotRunOptions: Sendable {
     public let conditionSessionID: String?
+    var reportSessionID: String?
     let savedAdmission: ModelAdmission?
     var tokenBudget: TurnTokenBudget?
     var lastObservation = ""
     public init(conditionSessionID: String? = nil, savedAdmission: ModelAdmission? = nil) {
         self.conditionSessionID = conditionSessionID
+        self.reportSessionID = conditionSessionID
         self.savedAdmission = savedAdmission
     }
 }
@@ -33,7 +104,8 @@ public struct BotTurnReply: Sendable {
     public var model: String?
     public var approvalID: String?
     public var conditionMet: Bool?
-    var finalAnswer: String? = nil
+    var coverageGap: String?
+    var change: String?
     public init(reply: String, artifacts: [BotArtifact] = [], status: BotRunStatus = .completed,
                 detail: String? = nil, model: String? = nil, approvalID: String? = nil, conditionMet: Bool? = nil) {
         self.reply = reply; self.artifacts = artifacts; self.status = status; self.detail = detail
@@ -116,7 +188,8 @@ public actor BotRunner {
         do {
             hold = await holdUnattended(bot)
             last = hold == nil && observes ? try shelf.lastGood(bot: id, assignment: bot.briefVersion) : nil
-            reservedAt = hold == nil ? try await prepare(bot, requestID: claimed.runID) : nil
+            reservedAt = hold == nil ? try await prepare(bot, requestID: claimed.runID,
+                automatic: observes || claimed.provenance != nil) : nil
         } catch {
             throw retireRefusal(claimed, cause: error)
         }
@@ -125,24 +198,26 @@ public actor BotRunner {
             return nil
         }
         let woke = claimed.context.map { "\n\nWhat woke \(bot.name):\n" + $0 } ?? ""
-        let condition = bot.notificationCondition?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ask = condition.flatMap { $0.isEmpty ? nil : $0 }.map {
-            """
-                \n\nTell me if: \($0)\nAfter finishing your work and calls, return only a JSON job result (no Markdown fence): \
-                {\"reply\":\"your complete result for the user\",\"condition_met\":true}. condition_met must be a JSON boolean: true \
-                if this run's result meets the condition, false if it does not. If you cannot determine it, use null. The app presents \
-                reply and uses this structured verdict for the requested notification.
-                """
-        } ?? ""
-        let message = """
-            Execute your standing job now. Complete the work and return its result in this turn; do not invoke or wait on your own \
-            Run control.
-            """ + woke + ask
+        let privateBrief = observes || claimed.provenance != nil ? bot.briefAgentWhen : nil
+        let condition = privateBrief == "always" ? nil : (privateBrief ?? bot.notificationCondition)
+        let rule = condition?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let judgesCondition = rule?.isEmpty == false
+        let reports = observes || claimed.provenance != nil || bot.hasAutomaticWork || judgesCondition
+        var message = "Do your standing job in this turn without calling or waiting on your own Run control." + woke
+        if reports {
+            if privateBrief == "always" {
+                message += "\nThe app sends your report privately to the agent."
+            } else if let rule, judgesCondition {
+                let recipient = privateBrief == nil ? "the user" : "the agent privately"
+                message += "\nThe app notifies \(recipient) on a match or uncertainty. Judge this condition.\n\(rule)"
+            }
+            message += "\nFinish after all calls return. " + BotJobReport(judges: judgesCondition, compares: last != nil).request
+        }
         var turn = helperTurn(bot, parent: parent, message: message, run: claimed.runID, sources: claimed.steeringSources)
         turn.botEventProvenance = claimed.provenance
         if let ceiling = claimed.fileAccessCeiling { turn.fileAccessCeiling = ceiling }
         return try await perform(bot, message: message, requestID: claimed.runID,
-            turn: turn, scope: scope.entering(id), reservedAt: reservedAt, judgesCondition: !ask.isEmpty,
+            turn: turn, scope: scope.entering(id), reservedAt: reservedAt, judgesCondition: judgesCondition, reports: reports,
             observes: observes, last: last)
     }
 
@@ -153,9 +228,6 @@ public actor BotRunner {
             Your last good observation, run \(last.id.uuidString), covering \(iso.string(from: last.coverageStart)) to \
             \(iso.string(from: last.coverageEnd)):
             \(seen)
-
-            Begin your result with one line starting "Changed:" that says what changed since then: what is new, what is gone, what \
-            still stands, or that you could not tell.
             """
     }
 
@@ -184,14 +256,21 @@ public actor BotRunner {
         let claimed = try await queue.claimWhenAvailable(bot: saved.id, requestID: nil, scope: scope, waiting: parent?.enclosingCall)
         let bot = claimed.bot
         defer { queue.finish(bot: saved.id) }
+        let report = BotJobReport.requested(by: message)
         let reservedAt: Date?
+        let paused: ShelfEntry?
+        let last: ShelfEntry?
         do {
+            paused = try parent.flatMap { UUID(uuidString: $0.run) }.flatMap { try shelf.recorded($0) }
+            last = report?.compares == true ? try shelf.lastGood(bot: bot.id, assignment: bot.briefVersion) : nil
             guard bot.authored == saved.authored, !bot.paused, !(await holdUnattended(bot)) else { throw BotRunnerError.notPermitted }
             reservedAt = try await prepare(bot, requestID: claimed.runID, savedAdmission: savedAdmission)
         } catch { throw retireRefusal(claimed, cause: error) }
         let turn = helperTurn(bot, parent: parent, message: message, run: claimed.runID)
         return try await perform(bot, message: message, requestID: claimed.runID,
-            turn: turn, scope: scope.entering(bot.id), reservedAt: reservedAt, savedAdmission: savedAdmission)
+            turn: turn, scope: scope.entering(bot.id), reservedAt: reservedAt,
+            judgesCondition: report?.judges == true, reports: report != nil, savedAdmission: savedAdmission,
+            observes: paused?.scheduled == true, briefs: paused?.agentBrief != nil, last: last)
     }
 
     private func helperTurn(_ bot: BotDefinition, parent: Turn?, message: String, run: UUID, sources: [String] = []) -> Turn {
@@ -217,7 +296,7 @@ public actor BotRunner {
         }
     }
 
-    private func prepare(_ bot: BotDefinition, requestID: UUID, savedAdmission: ModelAdmission? = nil) async throws -> Date? {
+    private func prepare(_ bot: BotDefinition, requestID: UUID, automatic: Bool = false, savedAdmission: ModelAdmission? = nil) async throws -> Date? {
         try Task.checkCancellation()
         if let savedAdmission {
             try ProviderRouter(dataRoot: dataRoot).requireAdmittedRoute(savedAdmission)
@@ -225,6 +304,7 @@ public actor BotRunner {
             if let problem = bot.modelChoiceProblem { throw BotRunnerError.cannotRun(problem) }
             if let problem = await providerCheck(bot) { throw BotRunnerError.cannotRun(problem) }
         }
+        if automatic, let hold = bot.automaticHold { throw BotRunnerError.cannotRun(hold) }
         let reservedAt = try bot.dailyTokenCeiling.map { ceiling in
             let now = Date()
             try queue.reserveDailySpend(tokens: bot.budget.tokens, bot: bot.id, ceiling: ceiling, at: now)
@@ -241,14 +321,16 @@ public actor BotRunner {
 
     private func perform(_ bot: BotDefinition, message: String, requestID: UUID,
                          turn: Turn, scope: BotRunScope, reservedAt: Date?, asked: Bool = false,
-                         judgesCondition: Bool = false, savedAdmission: ModelAdmission? = nil, observes: Bool = false,
-                         last: ShelfEntry? = nil) async throws -> ShelfEntry {
+                         judgesCondition: Bool = false, reports: Bool = false,
+                         savedAdmission: ModelAdmission? = nil, observes: Bool = false,
+                         briefs: Bool = false, last: ShelfEntry? = nil) async throws -> ShelfEntry {
         let start = Date()
         let clock = ContinuousClock.now
         var outcome: BotTurnReply
         let session = self.session, queue = self.queue
         let budget = TurnTokenBudget(tokens: bot.budget.tokens)
         var runOptions = BotRunOptions(conditionSessionID: judgesCondition ? bot.sessionID : nil, savedAdmission: savedAdmission)
+        if reports { runOptions.reportSessionID = bot.sessionID }
         runOptions.tokenBudget = budget
         runOptions.lastObservation = last.map(Self.observation) ?? ""
         let options = runOptions
@@ -288,17 +370,17 @@ public actor BotRunner {
         let health: ShelfRunHealth
         switch outcome.status {
         case .completed:
-            health = outcome.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? .partial : .ok
+            let empty = outcome.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            health = empty || outcome.coverageGap != nil ? .partial : .ok
         case .failed: health = .failed
         case .stopped, .interrupted, .waitingForApproval, .waitingOnPerson: health = .partial
         }
         var uncertainties = outcome.detail.map { [$0] } ?? []
+        if let gap = outcome.coverageGap { uncertainties.append(gap) }
         var changed = ""
         if let last {
-            let lead = BotHeadline.make(from: outcome.finalAnswer ?? "", cap: 1_000)
-            if health == .ok, lead.lowercased().hasPrefix("changed:") {
-                changed = lead.dropFirst("changed:".count).trimmingCharacters(in: .whitespaces)
+            if health == .ok, let change = outcome.change {
+                changed = BotHeadline.make(from: change, cap: 1_000)
             }
             if changed.isEmpty {
                 uncertainties.append(health == .ok
@@ -322,7 +404,11 @@ public actor BotRunner {
         if !carried.isEmpty { entry.sources = carried }
         if asked { entry.asked = true }
         if observes { entry.scheduled = true }
-        if judgesCondition {
+        if reports, outcome.status == .completed { entry.coverageComplete = health == .ok }
+        if (observes || briefs || turn.botEventProvenance != nil), let rule = bot.briefAgentWhen {
+            entry.agentBrief = .init(name: bot.name, access: turn.fileAccessCeiling)
+            entry.conditionMet = health == .ok ? (rule == "always" ? true : outcome.conditionMet) : nil
+        } else if judgesCondition {
             entry.conditionMet = outcome.conditionMet
             entry.conditionNotificationTitle = "\(bot.name): \(bot.notificationCondition ?? "")"
         }

@@ -209,15 +209,14 @@ struct NativeAgentApp: App {
             appModel.setFailureStatus(error, action: "install the body settings owner")
             return false
         }
+        if let authority = AppActions.faceAuthority(host: AppQuietSettingsHost(appModel)) { await appModel.engine.pages.marks(authority) }
+        guard !Task.isCancelled else { return false }
         do {
             try AppDelegate.installFaceProcess(dataRoot: dataRoot, source: appModel.engine.face,
                 handler: appModel.engine.faceActs, services: settingsActs)
-            try await AppDelegate.openFaceWindow()
         } catch {
-            if !Task.isCancelled {
-                appModel.setFailureStatus(error, action: "open the window")
-                AppDelegate.presentFaceUnavailable(error)
-            }
+            appModel.setFailureStatus(error, action: "install the window process owner")
+            AppDelegate.presentFaceUnavailable(error)
         }
 
         MacWorkContinuation.capture = { text, taskReference in
@@ -225,6 +224,8 @@ struct NativeAgentApp: App {
         }
 
         ApplicationLifetime.shared.appModel = appModel
+        ModuleLog.app("[launch] body ready")
+        AppDelegate.requestInitialFaceWindow()
         return true
     }
 
@@ -339,7 +340,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse
     ) async {
         let action = NativeAgentNotificationActions.Response(response)
-        do { try await ApplicationLifetime.shared.prepare() } catch { return }
+        do {
+            try await ApplicationLifetime.shared.prepare()
+            if action.action == UNNotificationDefaultActionIdentifier { try await Self.waitForInitialFaceWindow() }
+        } catch { return }
         await NativeAgentNotificationActions.handle(action)
     }
 

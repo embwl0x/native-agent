@@ -33,7 +33,7 @@ preference as Show sidebar and Hide sidebar.
 On the Personality page, `personality.user_name` in `setting.get` and `setting.set`
 reads and writes the name the agent should call the user. The profile owner
 trims surrounding whitespace and requires 1 to 80 characters without control
-characters. Desk keeps the name it already used to recognize waits on the user.
+characters. Desk retains earlier names for exact matches on existing waits.
 
 `SettingsActions` defaults the phone, Telegram, and Mac notification
 channels to on. **Delivery receipts recorded** is a readout.
@@ -146,18 +146,48 @@ model to choose, or an account to connect. Setup asks for a model only when a
 freshly read, connected account offers models; a failed read never holds **Skip
 for now**.
 
-In **Accounts**, open the account or **Add a provider**, then choose **Sign
-in** or **Add key**. `ProviderConfigSheet` opens protected Mac entry. For a
-key, choose **A key** if offered, enter the key, and use **Save**. **Test
-connection** or **Test API key** checks the form's credential. **Read account
-again** reloads its saved state. **Remove sign-in** clears the credential.
-**Default model for Chat** updates the Chat group when the account offers a
-choice. Back in **Accounts**, **Test the connection** checks the saved
-account through `ProviderRouter`. A supported API-key test with
-an empty draft and no saved key asks for a key before it can check the connection.
-**Disconnect** clears the saved connection. Use **Re-authenticate** where offered for a rejected
-sign-in, or **Add key** for a replacement key. Eligible Codex CLI sign-ins
-offer **Use it** and **Ignore**. `ProviderAPIKeyStore` owns key storage.
+**Accounts** lists the accounts by the names the user knows (Claude
+subscription, ChatGPT, Anthropic API, OpenAI API, xAI Grok, Google Gemini, DeepSeek, from
+`ProviderInfo.shownName`; the agent's account list keeps the runtime names), each
+with its kind or, in trouble, what to do on its own line, and one status: Ready,
+Not checked, Check failed, Rejected, Can't read or Not connected, coloured only
+for trouble. A row's actions sit in their own place, never over its words: on
+hover they take the status's place, or beside or under the row when there is no
+status. While no account is eligible the section is titled **Add a provider**
+and lists every provider with what it needs and **Sign in** or **Add key**;
+once one is, **Add a provider** folds at the end of Accounts, naming what can
+be added. `ProviderConfigSheet` opens protected Mac entry, one sheet
+for every account filled by its `ProviderSetupWords`: one short sentence saying
+where the credential comes from and at most a quiet second line, then the one
+field or Sign in button; the window is titled with the account's name and is as
+tall as what it shows, growing as a fold opens or a result line appears. A browser
+sign-in (ChatGPT, Codex CLI, xAI Grok) is one **Sign in with …**; a key account
+takes its key and **Save**; the Claude subscription shows
+`claude setup-token` to copy and takes the token it prints. The way to connect is
+inferred (the saved one, else a key where one is offered); any other way sits
+under **Other ways to connect**, with an eligible Codex CLI sign-in's **Use it**
+and **Ignore** and **Sign in with Claude in the browser**; switching the way with
+a pasted key asks before clearing it, and nothing changes until **Save**. The one primary action sits at the
+bottom trailing edge, Return runs it, and it becomes **Done** once the account is
+connected; **Cancel** (Escape) sits beside it. **Test connection** is the one
+quiet check, never needed before Done, and its result is one line in the sheet.
+**Use for Chat (optional)** is folded: picking a model there switches Chat to
+this account. DeepSeek's Think choices come from the selected model. A model
+whose default is **Off** starts with thinking disabled. Adding an account does
+not change Chat, except that when Chat has no usable account the first working
+one is taken up (`adoptProviderForBlankSurfaces`).
+**Manage this account** appears whenever something is saved, in any state, and
+holds **Sign in again**, **Sign out of …** and **Remove key** or **Remove
+sign-in**. A missing saved setup is read again when the sheet opens; after a
+sign-in or a setup token is saved the sheet reads the account again, and a Test
+refused for a changed account reads it and tries once more, then offers **Read
+account again** beside the error. While a save or test is in flight or
+unconfirmed, Cancel, Escape and closing wait for it. Back in
+**Accounts**, **Test the connection** checks the saved account through
+`ProviderRouter`. A supported API-key test with an empty draft and no saved key
+asks for a key before it can check the connection. **Disconnect**, in the row's
+**…** menu whenever anything is saved, clears the saved connection; **Sign in** or **Add key** replaces a rejected credential.
+`ProviderAPIKeyStore` owns key storage.
 In **Catalog → Models**, use **Refresh** to fetch model choices and read back the
 account list. First-party model lists show their recorded fetch time. Account
 connection-check evidence has its own time. Use **Cancel** while the refresh is running.

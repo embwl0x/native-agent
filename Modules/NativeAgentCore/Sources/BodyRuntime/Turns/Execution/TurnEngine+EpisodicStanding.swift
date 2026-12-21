@@ -9,14 +9,14 @@ import SenseCore
 extension TurnEngine {
     static func standingChanges(_ experience: Experience, children: [String: [String]], recent: [String: Experience],
                                 receipts: [String: TurnTraceEvent], sessionID: String, includePersonActs: Bool,
-                                includeMindActs: Bool, store: ExperienceStore) async throws -> (words: String, represented: Set<String>)? {
+                                includeMindActs: Bool, includeStandalone: Bool, store: ExperienceStore) async throws -> (words: String, represented: Set<String>)? {
         guard experience.kind == .act, let status = experience.outcome?.status, status == "failed" || status == "unknown" else { return nil }
         var standing: [String] = [], represented: Set<String> = []
         for change in standingReceipts(under: Array((children[experience.id] ?? []).reversed()), children: children, acts: recent) {
             let child = change.act, done = change.outcome
             let event = receipts[child.id]
             let scope = try await lifeScope(child, event: event, sessionID: sessionID,
-                includePersonActs: includePersonActs, includeMindActs: includeMindActs, store: store)
+                includePersonActs: includePersonActs, includeMindActs: includeMindActs, includeStandalone: includeStandalone, store: store)
             guard scope.included else { continue }
             represented.formUnion(change.subtree)
             guard scope.local || AgentScreen.disclosesRecentLifeWords(child) else { standing.append(lifeLine(done.domain)); continue }

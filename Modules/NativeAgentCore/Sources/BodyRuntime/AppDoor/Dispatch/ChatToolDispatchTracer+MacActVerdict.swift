@@ -1,6 +1,6 @@
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ChatToolDispatchTracer+MacActVerdict.swift` | `macActVerdict`: a Mac act's compact receipt verdict, read from its final result |
+// Blueprint: | `ChatToolDispatchTracer+MacActVerdict.swift` | `macActVerdict`: a Mac act's compact receipt verdict, read from its final result, with what was seen after it and how its declared expectation was judged |
 
 extension ChatToolDispatchTracer {
     static func macActVerdict(_ result: JSONValue, args: [String: JSONValue]) -> JSONValue {
@@ -24,6 +24,8 @@ extension ChatToolDispatchTracer {
             .lazy.compactMap(scalar).first
         verdict["status"] = scalar(receipt["status"])
         verdict["verification"] = scalar(act["verification"])
+        verdict["saw"] = scalar(detail["saw"])
+        verdict["expectation"] = scalar(detail["expectation"])
         verdict["world"] = scalar(receipt["world"] ?? act["world"])
         verdict["effects"] = scalar(receipt["effects"] ?? act["effects"])
         verdict["app"] = scalar(args["app"])

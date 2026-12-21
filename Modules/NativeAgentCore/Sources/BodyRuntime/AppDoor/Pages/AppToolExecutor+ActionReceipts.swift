@@ -10,20 +10,26 @@ import DeskCore
 
 extension AppToolExecutor {
     @MainActor
-    func doorRun(_ door: DoorBoundCall) async throws -> JSONValue {
+    func doorRun(_ door: DoorBoundCall) async throws -> (receipt: JSONValue, result: JSONValue) {
         let action = door.action, args = door.args, read = door.read, input = door.input, surface = door.surface, turn = door.turn
         let execution = door.execution, root = door.root, call = door.call, scope = door.scope, returnsVersion = door.returnsVersion
+        if action.id == "ability.resume" {
+            let result = Self.actionResult(await doorPartResume(args, preview: input["preview"] == .bool(true),
+                surface: surface, root: root, turn: turn, execution: execution), action: action, args: args)
+            return (result, result)
+        }
         if action.id == "turn.plan" {
             let result = try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
-            return Self.actionResult(result, action: action, args: args)
+            let answer = Self.actionResult(result, action: action, args: args)
+            return (answer, answer)
         }
         if action.isFold && !action.authored || action.id == "chat.list" {
             let result = Self.foldedResult(try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution),
                 guide: door.receipt["guide"],
                                           browser: action.tool.hasPrefix("browser."), tool: action.tool)
             let folded = Self.actionResult(result, action: action, args: args)
-            guard returnsVersion, case .object(let fields) = folded else { return folded }
-            return .object(await attachPageVersion(to: fields, scope: scope, surface: surface, turn: turn, execution: execution))
+            guard returnsVersion, case .object(let fields) = folded else { return (folded, folded) }
+            return (.object(await attachPageVersion(to: fields, scope: scope, surface: surface, turn: turn, execution: execution)), folded)
         }
         let snapshot = execution.notesSnapshot
         let watch = !read
@@ -31,6 +37,7 @@ extension AppToolExecutor {
             else if let held = snapshot?.notes { held } else { await doorNotes(turn: turn) }
         let knocksBefore: Result<Set<String>, Error> = watch ? await Self.acceptedKnocks(root: root) : .success([])
         let presentation: (result: JSONValue, projected: Bool)
+        var ownerAnswer: JSONValue?
         if action.id == AppActions.pageShow.id {
             let landed = Mutex<JSONValue?>(nil)
             do {
@@ -44,21 +51,22 @@ extension AppToolExecutor {
             } catch let ranOut as CallBound.RanOut {
                 if case .object(var fields)? = landed.withLock({ $0 }), case .object(var observation)? = fields.removeValue(forKey: "_page_observation") {
                     fields["effects"] = .string("occurred")
+                    observation.removeValue(forKey: "matches")
                     observation["reason"] = .string("The page landed; reading its content did not finish within the call's time.")
                     presentation = (Self.projectWorld(.object(fields), action: action, observation: observation), true)
                 } else {
                     guard let receipt = Self.endedDispatch(ranOut, name: action.id, tool: "app", input: input)?.objectValue else { throw ranOut }
                     door.receipt.merge(receipt) { _, value in value }
-                    return .object(door.receipt)
+                    return (.object(door.receipt), .object(receipt))
                 }
             } catch {
                 guard let receipt = Self.endedDispatch(error, name: action.id, tool: "app", input: input)?.objectValue else { throw error }
                 door.receipt.merge(receipt) { _, value in value }
-                return .object(door.receipt)
+                return (.object(door.receipt), .object(receipt))
             }
         } else {
             let ownerResult = action.authored ? try await doorPart(action, call: call, input: input, surface: surface, root: root, turn: turn,
-                execution: execution)
+                execution: execution, observeOwnerResult: { ownerAnswer = $0 })
                 : try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
             presentation = (ownerResult, false)
         }
@@ -143,7 +151,7 @@ extension AppToolExecutor {
         ]) }
         if returnsVersion { door.receipt = await attachPageVersion(to: door.receipt, scope: scope, surface: surface, turn: turn, execution: execution) }
 
-        return .object(door.receipt)
+        return (.object(door.receipt), ownerAnswer ?? result)
     }
 
     @MainActor
@@ -348,6 +356,7 @@ extension AppToolExecutor {
                 switch fields["op"]?.stringValue {
                 case "close_item": expected = ["stored_status": fields["status"] ?? .null]
                 case "set_status": expected = ["stored_status": fields["status"] ?? .null, "waiting_on": fields["waitingOn"] ?? .null]
+                case "add_ref" where fields["step_ref"] != nil: expected = ["step_ref": fields["step_ref"] ?? .null]
                 case "set_blocked_on": expected = ["blocked_on": fields["blockedOn"] ?? .null]
                 case "append_note", "work_log":
                     let text = (fields["text"] ?? fields["receipt"])?.stringValue

@@ -5,11 +5,43 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MemoryStorage+Admission.swift` | Transactional memory admission and duplicate folding |
 
+extension MemoryStore {
+    func extendAgreement(_ target: MemoryManagerReviewedTarget, statement: String, kind: String,
+                         surface: String, source: String, turnMetadata: [String: JSONValue], context: MemoryWriteContext) async throws {
+        try await ensureCanonicalAttachment()
+        guard let storage else { throw MemoryV2Error.storageUnavailable }
+        guard ContextCorrectionScope.standingMemoryKinds.contains(kind),
+              MemoryCandidateQuality.rejectionReason(text: statement) == nil,
+              MemoryDataProvenance.steering(context.through, dataRoot: storage.dataRoot).isEmpty else { return }
+        let metadata = try context.stamping(.object(turnMetadata), dataRoot: storage.dataRoot)
+        let incoming = StoredMemory(content: statement, source: source, metadata: metadata)
+        try await storage.extendAgreement(target, with: incoming, kind: kind, surface: surface)
+    }
+}
+
 extension MemoryStorage {
+    fileprivate func extendAgreement(_ target: MemoryManagerReviewedTarget, with incoming: StoredMemory,
+                                     kind: String, surface: String) async throws {
+        let tombstones = try await readTombstoneIndex()
+        let saved = try await dbPool.write { db -> StoredMemory? in
+            guard let row = try Self.admissionDuplicate(of: incoming, requiredID: target.id, in: db),
+                  MemoryManagerLane.contentFingerprint(row.content) == target.fingerprint,
+                  MemoryKindStamp.kind(of: row.metadata) == kind,
+                  !Self.metadataFlag(row.metadata, Self.pendingAdmissionKey),
+                  MemoryRecallScoring.hasStarted(validFrom: row.validFrom, at: Date()),
+                  MemoryRecordDisclosurePolicy.classify(MemoryRecord(stored: row))?.permits(surface: surface, personaID: nil) == true
+            else { return nil }
+            let held = row.metadata?.objectValue?["context_topics"]
+            guard Self.mergedTopics(held, incoming.metadata?.objectValue?["context_topics"]) != held else { return nil }
+            return try Self.foldDuplicate(dataRoot: self.dataRoot, incoming, into: row, in: db, tombstones: tombstones)
+        }
+        if let saved { await pokeProjectionHooks([saved]) }
+    }
+
     public func admitMemory(
         _ memory: StoredMemory, insertIfMissing: Bool, preserveID: Bool,
         superseding: [SupersedingAcceptance] = []
-    ) async throws -> StoredMemory? {
+    ) async throws -> (memory: StoredMemory, superseded: [String])? {
         try Self.validateTemporalEvidence(memory)
         _ = try MemoryRoot.roots(in: memory.metadata)
         let tombstones = try await readTombstoneIndex()
@@ -18,6 +50,11 @@ extension MemoryStorage {
             try Self.requireNotTombstoned(memory, in: db, cached: tombstones)
             if var row = try Self.admissionDuplicate(of: memory, requiredID: preserveID ? memory.id : nil,
                                                      excludingIDs: superseding.map(\.targetId), in: db) {
+                if Self.metadataFlag(row.metadata, Self.pendingAdmissionKey) {
+                    for review in superseding {
+                        _ = try Self.reviewedSupersessionTarget(review, replacing: row.id, in: db)
+                    }
+                }
                 if let conflict = try Self.deferSupersessions(superseding, on: &row) { throw conflict }
                 try Self.recordCorrectionOccurrence(metadata: memory.metadata, rowID: memory.id, createdAt: memory.createdAt, on: row.id, in: db)
                 var saved = try Self.foldDuplicate(dataRoot: self.dataRoot, memory, into: row, in: db, tombstones: tombstones)
@@ -45,8 +82,9 @@ extension MemoryStorage {
         }
         if let saved {
             await pokeProjectionHooks([saved] + demoted + evicted)
+            return (saved, demoted.map(\.id))
         }
-        return saved
+        return nil
     }
 
     static func namesScope(_ memory: StoredMemory) -> Bool {
@@ -117,9 +155,10 @@ extension MemoryStorage {
         guard activeEpoch == nil || activeEpoch == epoch else { return nil }
         let recent = try candidates("memory_created_time(created_at) > ? AND embedding IS NOT NULL",
                                     arguments: [now.addingTimeInterval(-86_400).timeIntervalSince1970])
-        let nearest = recent.filter {
+        lazy var query = VectorMath.CosineQuery(vector)
+        let nearest = recent.lazy.filter {
             comparableEpochs($0.embeddingEpoch, epoch) && !MemoryRecallScoring.isExplicitCorrection($0.metadata)
-        }.map { (row: $0, cosine: VectorMath.cosine(vector, $0.embedding)) }.max { $0.cosine < $1.cosine }
+        }.map { (row: $0, cosine: query.score($0.embedding)) }.max { $0.cosine < $1.cosine }
         guard let nearest, semanticDuplicate(nearest.row.content, memory.content, similarity: nearest.cosine) else { return nil }
         return nearest.row
     }

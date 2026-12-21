@@ -239,6 +239,7 @@ extension ToolDispatcher {
                 "conversation_id": .string(reply.sessionID), "continued": .bool(reply.continued),
                 "sent": message == nil ? .null : .bool(true), "completed": .bool(reply.completed), "reply": .string(reply.text),
                 "untrusted_remote_data": .bool(!reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)]
+            if reply.truncated { result["reply_truncated"] = .bool(true) }
             if reply.ending == .refusal {
                 result["terminal"] = .bool(true)
                 result["reason"] = .string(AgentConversationRecord.peerRefusedReason)

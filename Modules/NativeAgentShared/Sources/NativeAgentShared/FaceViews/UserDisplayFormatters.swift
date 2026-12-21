@@ -11,10 +11,13 @@ public enum UserDisplayFormatters {
 
     private static let fractionalISO = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let plainISO = Date.ISO8601FormatStyle()
-    private static let timestampParseCache = TimestampParseCache(capacity: 2_048)
+    private static let timestampParseCache = TimestampParseCache(capacity: 16_384)
 
     public static func parseISOTimestamp(_ iso: String) -> Date? {
-        let trimmed = iso.trimmingCharacters(in: .whitespaces)
+        let scalars = iso.unicodeScalars
+        let bare = scalars.first.map { !CharacterSet.whitespaces.contains($0) } == true
+            && scalars.last.map { !CharacterSet.whitespaces.contains($0) } == true
+        let trimmed = bare ? iso : iso.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         return timestampParseCache.value(for: trimmed) {
             (try? fractionalISO.parse(trimmed)) ?? (try? plainISO.parse(trimmed))
@@ -50,6 +53,7 @@ private final class TimestampParseCache: Sendable {
     private struct State {
         var entries: [String: Entry] = [:]
         var order: [String] = []
+        var oldest = 0
     }
     private let state = Mutex(State())
 
@@ -63,9 +67,12 @@ private final class TimestampParseCache: Sendable {
         return state.withLock { state in
             if let raced = state.entries[key] { return raced.date }
             state.entries[key] = loaded.map(Entry.date) ?? .invalid
-            state.order.append(key)
-            if state.order.count > capacity {
-                state.entries.removeValue(forKey: state.order.removeFirst())
+            if state.order.count < capacity {
+                state.order.append(key)
+            } else {
+                state.entries.removeValue(forKey: state.order[state.oldest])
+                state.order[state.oldest] = key
+                state.oldest = (state.oldest + 1) % capacity
             }
             return loaded
         }

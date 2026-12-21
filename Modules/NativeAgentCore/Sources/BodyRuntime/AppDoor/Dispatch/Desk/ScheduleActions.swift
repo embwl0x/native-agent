@@ -83,7 +83,9 @@ enum ScheduleActions {
                 run: EmptyPersonalIntegrationArgs.run, toolClass: .read, reach: .person,
                 macIntegration: .init(MacIntegrationID.scheduler, .read),
                 description: """
-                    List scheduled reads. A watch's last_fire shows when it fired (at) and what woke it (wake: change or clock). EventKit \
+                    List pending scheduled reads and reads awaiting their owner's result. oldest_owed gives the oldest outstanding \
+                    occurrence. next is null when there is no next scheduled time. A watch's last_fire shows when it fired (at) and \
+                    what woke it (wake: change or clock). EventKit \
                     watches show delivery on_change. Calendar's next time is its next window entry when known. The Scheduler has only a \
                     Write switch, so this read needs no switch.
                     """
@@ -104,7 +106,7 @@ enum ScheduleActions {
                 toolClass: .write, reach: .person, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 macIntegration: .init(MacIntegrationID.scheduler, .write),
                 description: """
-                    Cancel future delivery of a scheduled read by its id from schedule.list. Drop an intention with queue.drop. \
+                    Cancel a pending or unsettled scheduled read by its id from schedule.list. Drop an intention with queue.drop. \
                     Requires Scheduler → Write permission (defaults on).
                     """
             ),

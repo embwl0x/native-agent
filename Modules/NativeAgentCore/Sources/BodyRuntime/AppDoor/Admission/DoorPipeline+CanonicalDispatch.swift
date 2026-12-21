@@ -7,7 +7,7 @@ import SenseCore
 import DeskCore
 import MindCore
 import ProviderRouting
-// Blueprint: | `DoorPipeline+CanonicalDispatch.swift` | Route normalized calls through the originating door |
+// Blueprint: | `DoorPipeline+CanonicalDispatch.swift` | Route normalized calls through the originating door and distinguish unbound job requests from contact lookups |
 
 extension DoorPipeline {
     private func namingSavedContact(invocation: ChatToolInvocation, _ tool: String, _ input: [String: JSONValue]) throws -> [String: JSONValue] {
@@ -38,7 +38,8 @@ extension DoorPipeline {
             var turn = turn
             if CanonicalToolNameDispatcher.canonical(tool) == "app", let id = input["action"]?.stringValue,
                let resolved = try await AppActions.resolvedAction(id, dataRoot: dataRoot, turn: turn) {
-                guard let schema = resolved.discovery["args_schema"], case .object = schema else {
+                let schema = resolved.schema
+                guard case .object = schema else {
                     throw ToolFailureError("The action’s argument contract is unavailable.", effects: .none, code: "tool_schema_unavailable")
                 }
                 let given = input["args"]?.objectValue ?? [:]
@@ -46,7 +47,7 @@ extension DoorPipeline {
                 let args = AppToolExecutor.normalizedBoundArguments(resolved.action, binding.args, schema: schema, recordShims: false)
                 if input["args"]?.objectValue != nil { input["args"] = .object(args) }
                 let plural = !invocation.argumentPreflightOnly && (resolved.action.isFold || resolved.action.readOnly(args: args))
-                    ? AppToolExecutor.doorPlural(resolved.action, args, discovery: resolved.discovery) : nil
+                    ? AppToolExecutor.doorPlural(resolved.action, args, schema: schema) : nil
                 if let act = turn.personAct, input != submitted {
                     turn[PermissionLaw.BoundPersonCall.self] = .init(act: act, submitted: submitted, bound: input)
                 }
@@ -101,7 +102,15 @@ extension DoorPipeline {
                                              parametersJSON: tool.schema.parametersJSON)
                     }
                     let verbs = Set(answered.map(\.name))
-                    let result = try await AgentWorkspaceReadiness.withSnapshot(workspace: ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: self.jobStore),
+                    var operation = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: self.jobStore)
+                    operation.readWorkCatalog = { arguments in
+                        if let refusal = await AgentScreen.ownAppRefusal(tool: "app", input: arguments) { return refusal }
+                        let scoped = ChatToolSessionInjection.apply(toolName: "app", input: arguments, sessionId: scope)
+                        var look = turn
+                        look[AgentWorld.IndependentCatalog.self] = true
+                        return try await self.dispatch(tool: "app", input: scoped, surface: surface, turn: look, invocation: invocation)
+                    }
+                    let result = try await AgentWorkspaceReadiness.withSnapshot(workspace: operation,
                         dataRoot: dataRoot) { workspace in
                       try await AgentWorkspace.dispatch(workspace: workspace, input: arguments, scope: scope, dataRoot: dataRoot,
                         catalog: { try await self.endpoint.listAvailableToolSchemas(turn: turn, surface: surface) + answered }) { name, arguments in
@@ -173,7 +182,8 @@ extension DoorPipeline {
         if CanonicalToolNameDispatcher.canonical(tool) == "wait" {
             for key in ["agent", "conversation"] where input[key].map(blank) == true { input.removeValue(forKey: key) }
         }
-        let readWait = tool == "agent_read" ? input.removeValue(forKey: "wait_seconds") : nil
+        let awaitsLines = tool == "agent_read" && input["await_jobs"].map(blank) == false
+        let readWait = tool == "agent_read" && !awaitsLines ? input.removeValue(forKey: "wait_seconds") : nil
         let waitsOnRead: Bool = switch readWait { case .int(let n)?: (1...300).contains(n); default: false }
         if let readWait, readWait != .null, !waitsOnRead {
             throw ToolFailureError("wait_seconds must be an integer from 1 to 300.", argumentPath: "wait_seconds",
@@ -206,8 +216,9 @@ extension DoorPipeline {
             }
         }
         let exactExchange = tool == "agent_read" && input["exchange"]?.nonblankString != nil
-        if !invocation.internalRead || exactExchange, !invocation.dryRun,
-           ["agent_message", "agent_read", "agent_cancel"].contains(tool),
+        let contactCall = (!invocation.internalRead || exactExchange) && !invocation.dryRun
+            && ["agent_message", "agent_read", "agent_cancel"].contains(tool)
+        if contactCall,
            let scope = turn.verifiedSessionID ?? policy.verifiedSessionId ?? Self.contactSession(input),
            !scope.isEmpty {
             return try await AgentConversationSession.dispatch(turn: turn, mac: invocation.macContext(dataRoot: dataRoot),
@@ -216,6 +227,11 @@ extension DoorPipeline {
                     try await self.dispatch(tool: tool, input: input, surface: surface, turn: turn,
                         invocation: invocation.serving(conversation: conversation.internalRead).serving(mac: mac))
                 }
+        }
+        if contactCall, awaitsLines || (tool != "agent_message" && input["job"]?.nonblankString != nil) {
+            let scope = awaitsLines ? "the conversation that started these lines" : "a verified conversation"
+            throw ToolFailureError("This call has no conversation. Retry from \(scope). No job was read, changed or stopped.",
+                argumentPath: "context", accepted: scope, effects: .none, code: "conversation_required", status: .refused)
         }
         return try await dispatchExact(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
     }

@@ -1,8 +1,37 @@
 import Foundation
-// Blueprint: | `StandingBotSchedule.swift` | `StandingBotSchedule` enum; `parse`, `words` |
+import NativeAgentShared
+// Blueprint: | `StandingBotSchedule.swift` | Helper cadence, calendar durations and absolute end times |
 
 public enum StandingBotSchedule {
     public static let weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+    static func end(_ value: String, from now: Date = Date()) throws -> Date? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty || ["forever", "until stopped"].contains(text.lowercased()) { return nil }
+        let problem = invalid("Use a positive duration like 1 day, 2 weeks or 1 month, a future ISO 8601 instant, or until stopped.")
+        if text.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})/#) != nil {
+            guard let date = NativeTimestampFormat.parseISO8601(text), date > now else { throw problem }
+            return date
+        }
+        let words = text.lowercased().split(whereSeparator: \.isWhitespace)
+        guard words.count == 2 else { throw problem }
+        let count = ["a", "an", "one"].contains(String(words[0])) ? 1 : Int(words[0])
+        guard let count, count > 0, count < 1_000_000_000 else { throw problem }
+        let unit: Calendar.Component
+        switch words[1] {
+        case "minute", "minutes": unit = .minute
+        case "hour", "hours": unit = .hour
+        case "day", "days": unit = .day
+        case "week", "weeks": unit = .weekOfYear
+        case "month", "months": unit = .month
+        default: throw problem
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        guard let end = calendar.date(byAdding: unit, value: count, to: now), end > now,
+              calendar.component(.year, from: end) <= 9999 else { throw problem }
+        return end
+    }
 
     public static func parse(_ input: String) throws -> BotCadence {
         let words = input.trimmingCharacters(in: .whitespacesAndNewlines)

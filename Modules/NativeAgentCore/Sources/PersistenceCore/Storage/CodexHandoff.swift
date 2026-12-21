@@ -8,7 +8,8 @@ public enum CodexHandoff {
            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return URL(fileURLWithPath: raw)
         }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("CODEX_HANDOFF_FOR_AGENT.md")
+        let install = InstallPaths.current
+        let file = install.bundleIdentifier == InstallPaths.privateBundleIdentifier ? "CODEX_HANDOFF_FOR_AGENT.md" : "CODEX_HANDOFF_FOR_AGENT.md"
+        return install.home.appendingPathComponent(file)
     }
 }

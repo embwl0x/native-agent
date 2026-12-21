@@ -1,4 +1,4 @@
-// Blueprint: | `HUDMotion.swift` | `HUDMotion`: the one motion every HUD pane shares: arriving and leaving in place (fade and a 0.97 scale on the glide spring, a plain fade under Reduce Motion, ordered out only after; a quiet arrival ordered in behind its level, raising nothing), hold, lift, magnet, ghost, haptic, a drop telling the pane the edge it now rests on, spring settle on the shared settle values, a size change eased on a still stage (staged once over its whole reach; a glide retargeted mid-flight keeps its animator and stage and carries its speed into the new target, its drawn frame kept inside the stage, so a pane following its growing drawing flows rather than steps), chat and page resize |
+// Blueprint: | `HUDMotion.swift` | `HUDMotion`: the one motion every HUD pane shares: arriving and leaving in place (fade and a 0.97 scale on the glide spring, a plain fade under Reduce Motion, ordered out only after, a leaving pane's destinations in place closed before it goes; a quiet arrival ordered in behind its level, raising nothing; the same animator unfolding the places out of the presence card and folding them back, a cross-fade under Reduce Motion), the places' 0.3 s hold grace, hold, lift, magnet, ghost, haptic, a drop telling the pane the edge it now rests on, spring settle on the shared settle values, a size change eased on a still stage (staged once over its whole reach; a glide retargeted mid-flight keeps its animator and stage and carries its speed into the new target, its drawn frame kept inside the stage, so a pane following its growing drawing flows rather than steps), chat and page resize |
 
 import AppKit
 import Observation
@@ -14,6 +14,7 @@ final class HUDMotionLock {
 @MainActor
 enum HUDMotion {
     static let holdDuration: TimeInterval = 1.0
+    static let holdGrace: TimeInterval = 0.3
     static let slop: CGFloat = 8
     static let snapZone: CGFloat = 44
     static let lean: CGFloat = 0.35
@@ -61,6 +62,7 @@ enum HUDMotion {
     }
 
     static func depart(_ panel: HUDPanel, then done: @escaping @MainActor () -> Void) {
+        HUDController.shared.departing(panel.pane)
         stopSettling(panel)
         HUDDrag.drop(panel)
         if !panel.ignoresMouseEvents {
@@ -147,18 +149,15 @@ enum HUDMotion {
 }
 
 extension View {
-    func hudGrip(panel: HUDPanel? = nil) -> some View {
-        background(HUDGripReader(expected: panel))
+    func hudGrip() -> some View {
+        background(HUDGripReader())
     }
 }
 
 private struct HUDGripReader: NSViewRepresentable {
-    weak var expected: HUDPanel?
-
     func makeNSView(context: Context) -> HUDGripView { HUDGripView() }
 
     func updateNSView(_ nsView: HUDGripView, context: Context) {
-        nsView.expected = expected
     }
 
     static func dismantleNSView(_ nsView: HUDGripView, coordinator: ()) {
@@ -167,7 +166,6 @@ private struct HUDGripReader: NSViewRepresentable {
 }
 
 final class HUDGripView: NSView {
-    weak var expected: HUDPanel?
     private var monitor: Any?
     private var drag: HUDDrag?
 
@@ -192,7 +190,6 @@ final class HUDGripView: NSView {
 
     private func handle(_ event: NSEvent) -> NSEvent? {
         guard let panel = window as? HUDPanel, event.window === panel else { return event }
-        if let expected, expected !== panel { return event }
         switch event.type {
         case .leftMouseDown:
             drag?.cancel()
@@ -474,24 +471,32 @@ final class HUDFrameAnimator: NSObject {
 
 @MainActor
 final class HUDPresenceAnimator: NSObject {
-    private let panel: HUDPanel
+    private let window: NSWindow
     private let from: CGFloat
     let to: CGFloat
     private let reduced: Bool
+    private let apply: @MainActor (CGFloat) -> Void
     private let completion: @MainActor () -> Void
     private var link: CADisplayLink?
     private var startTime: CFTimeInterval?
 
-    init(panel: HUDPanel, to: CGFloat, completion: @escaping @MainActor () -> Void) {
-        self.panel = panel
-        from = panel.presence
+    init(on window: NSWindow, from: CGFloat, to: CGFloat, apply: @escaping @MainActor (CGFloat) -> Void,
+         completion: @escaping @MainActor () -> Void) {
+        self.window = window
+        self.from = from
         self.to = to
         reduced = HUDMotion.reduceMotion
+        self.apply = apply
         self.completion = completion
     }
 
+    convenience init(panel: HUDPanel, to: CGFloat, completion: @escaping @MainActor () -> Void) {
+        self.init(on: panel, from: panel.presence, to: to, apply: { panel.setPresence($0, scale: HUDMotion.scale(at: $0)) },
+                  completion: completion)
+    }
+
     func start() {
-        let link = panel.displayLink(target: self, selector: #selector(step(_:)))
+        let link = window.displayLink(target: self, selector: #selector(step(_:)))
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -512,8 +517,7 @@ final class HUDPresenceAnimator: NSObject {
             cancel()
             return completion()
         }
-        let amount = from + (to - from) * CGFloat(progress)
-        panel.setPresence(amount, scale: HUDMotion.scale(at: amount))
+        apply(from + (to - from) * CGFloat(progress))
     }
 }
 

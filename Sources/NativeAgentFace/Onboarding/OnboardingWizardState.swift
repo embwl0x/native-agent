@@ -60,6 +60,12 @@ final class OnboardingWizardState {
     var modelRequired: Bool {
         draftOwner?.providerReadiness == .needsChatModel && providerLoadError == nil && !modelOptions.isEmpty
     }
+    var providerWait: String? {
+        if providersLoading { return "Reading your accounts…" }
+        if savingModel { return "Saving the Chat model…" }
+        if modelRequired { return "Choose a Chat model, then click Use this model." }
+        return nil
+    }
     func reloadProviders(refresh: () async -> Bool) async {
         guard !providersLoading else { return }
         providersLoading = true
@@ -90,7 +96,6 @@ final class OnboardingWizardState {
     }
     var errorMessage: String?
     var pendingRecoveryNeedsReset = false
-    var preservedFiles: [String] = []
     var isLoading: Bool = false
     var profileRepairOnly = false
 
@@ -120,7 +125,7 @@ final class OnboardingWizardState {
         case .identity:
             return missingNamesMessage == nil
         case .provider:
-            return !providersLoading && !savingModel && !modelRequired
+            return providerWait == nil
         case .building, .done, .error, .profileRepair:
             return false
         }

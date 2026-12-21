@@ -101,9 +101,6 @@ extension ChatView {
             if !pairingStore.isPaired {
                 Button { showsChatSetup = true } label: {
                     Text("Connect this iPhone")
-                        .font(.body.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 36)
                 }
                 .alivePrimaryButton()
                 .padding(.top, 10)
@@ -164,15 +161,26 @@ extension ChatView {
         let records = transcriptRecords
         let session = store.selectedSessionID ?? store.mainSessionID
         let live = messages.last { $0.role == .assistant && ($0.isStreaming || store.liveTurnBubbles.values.contains($0.id)) }
+        let ownStates = isChatSample ? [:] : store.ownMessageStates(messages)
+        var waiting = live.map { store.streamingHint(for: $0) } ?? ""
+        if !isChatSample, waiting == ChatWaitStatusPresentation.unacknowledged, let run = live?.runId,
+           let own = messages.last(where: { $0.role == .user && $0.runId == run }) {
+            if let state = ownStates[own.id] {
+                if state.saysMacLacksIt { waiting = "" }
+            } else {
+                waiting = ChatWaitStatusPresentation.macHasIt
+            }
+        }
         return MobileTranscriptInput(
             sessionKey: session ?? "",
             messages: messages,
             records: records,
             liveMessageID: live?.id,
-            waitingLine: live.map { store.streamingHint(for: $0) } ?? "",
+            waitingLine: waiting,
+            ownStates: ownStates,
             approvals: inlineChatApprovals,
             inboxFace: sync.faces["inbox"],
-            exchanges: session.flatMap { sync.chatTranscripts[$0]?.otherRooms } ?? [],
+            exchanges: session.map { sync.otherRooms(for: $0) } ?? [],
             cardsAvailable: transcriptReadError == nil,
             canLoadOlder: store.canLoadOlderHistory,
             isLoadingHistory: store.isLoadingHistory,
@@ -203,12 +211,16 @@ extension ChatView {
         let input = transcriptInput
         return NavigationStack {
             VStack(spacing: 0) {
-                MobileChatBannerLane(banners: chatBanners)
-                if let reason = transcriptReadError {
-                    Text(reason).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                }
-
                 runtimeControlsBar
+                VStack(spacing: NativeAgentSpacing.sm) {
+                    AliveNoticeLane(items: chatBanners)
+                    if let reason = transcriptReadError {
+                        AliveNotice(message: reason, systemImage: "text.bubble", tone: .attention)
+                    }
+                }
+                .padding(.horizontal, AliveMetrics.pageInset)
+                .padding(.bottom, chatBanners.isEmpty && transcriptReadError == nil ? 0 : NativeAgentSpacing.sm)
+                .onChange(of: store.errorBanner, initial: true) { _, banner in ChatNoticeWords.note(banner) }
                 if showsChatSessionTabs {
                     chatSessionTabsBar
                 }
@@ -311,7 +323,7 @@ extension ChatView {
                 NavigationStack {
                     AlivePage(title: "Chat options") { configurationControls }
                         .toolbar { Button("Done") { showsConfiguration = false } }
-                        .hazeTinted()
+                        .aliveTint()
                 }
                 .presentationDetents([.medium, .large])
             }
@@ -367,12 +379,10 @@ extension ChatView {
     private var runtimeControlsBar: some View {
         let online = isChatSample || bridgeClient.connection.holds
         return AlivePageHeader(title: agentDisplayName, line: agentDoing.text,
-                               dot: online ? agentDoing.dot : .away, showsStatus: !isChatSample) {
+                               dot: online ? agentDoing.dot : .away, style: .root, showsStatus: !isChatSample) {
             chatActionsMenu
         }
-        .padding(.horizontal, AliveMetrics.pageInset + 4)
-        .padding(.top, AliveMetrics.rootTop)
-        .padding(.bottom, 6)
+        .aliveTabHeaderInsets()
     }
 
     private var agentDoing: (text: String, dot: AliveStatusDot.State) {
@@ -408,13 +418,13 @@ private struct MobileTranscriptStatusFill: View {
         let shape = RoundedRectangle(cornerRadius: NativeAgentMobileTheme.Radius.composer, style: .continuous)
         Text(text)
             .font(.caption)
-            .foregroundStyle(isError ? Color.red : AlivePalette.secondary)
+            .foregroundStyle(isError ? AlivePalette.trouble : AlivePalette.secondary)
             .textSelection(.enabled)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(NativeAgentMobileTheme.Colors.contentSurface, in: shape)
+            .background(AlivePalette.solidSurface, in: shape)
             .overlay {
-                shape.strokeBorder(NativeAgentMobileTheme.Colors.hairline, lineWidth: NativeAgentMobileTheme.Layout.hairline)
+                shape.strokeBorder(AlivePalette.hairline, lineWidth: NativeAgentMobileTheme.Layout.hairline)
             }
             .padding(.horizontal, NativeAgentMobileTheme.Spacing.lg)
             .padding(.top, NativeAgentMobileTheme.Spacing.sm)

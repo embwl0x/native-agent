@@ -13,7 +13,6 @@ final class FaceVoiceInput {
         guard let operation, let client else { return read(nil) }
         return client.face.slot(.voice(operation)).select(name, as: VoiceFace.self, read)
     }
-    var transcript: String { part("transcript") { $0?.text ?? "" } }
     var isListening: Bool { part("listening") { $0?.phase == .listening } }
     var isStopping: Bool { part("recognizing") { $0?.phase == .recognizing } }
 
@@ -29,6 +28,9 @@ final class FaceVoiceInput {
             value = try voiceReply(await client.act(.voice(.beginDictation(id: id, session: session))), id: id)
         } catch {
             guard operation == id else { return nil }
+            operation = nil
+            isStarting = false
+            self.client = nil
             throw error
         }
         guard operation == id else {
@@ -47,22 +49,25 @@ final class FaceVoiceInput {
         guard let id = operation, let client else {
             throw WireFailure(code: "dictation_not_started", message: "No dictation operation is open.", cause: nil, effects: .none)
         }
+        defer {
+            if operation == id { operation = nil; self.client = nil }
+        }
         let value = try voiceReply(try await client.act(.voice(.finishDictation(id: id))), id: id)
         try Task.checkCancellation()
         guard value.phase == .finished || value.phase == .cancelled else {
             throw WireFailure(code: "dictation_unsettled", message: "Dictation has not returned its final result.", cause: nil, effects: .unknown)
         }
-        if operation == id { operation = nil }
         return value
     }
 
-    func discardListening(expected id: UUID? = nil) {
-        guard let current = operation, id == nil || id == current, let client else { return }
+    func discardListening(finishing: Bool) {
+        guard let current = operation, let client else { return }
         let wasStarting = isStarting
         operation = nil
+        self.client = nil
         isStarting = false
         Task { @MainActor in
-            await discard(current, client: client, allowMissing: wasStarting)
+            await discard(current, client: client, allowMissing: wasStarting || finishing)
         }
     }
 

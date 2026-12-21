@@ -4,7 +4,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `AgentJobStore.swift` | Locked and checked job persistence, report storage, an ended line's reopening and retention. |
+// Blueprint: | `AgentJobStore.swift` | Locked job persistence, report storage, exact return confirmation, reopening and retention. |
 
 public struct AgentJobStore: Sendable {
     public let fileURL: URL
@@ -42,9 +42,8 @@ public struct AgentJobStore: Sendable {
     }
 
     func glances() throws -> [AgentScreen.JobGlance] {
-        try jobs().sorted { $0.startedAt > $1.startedAt }.map { job in
-            AgentScreen.JobGlance(id: job.id, agent: job.agent, name: job.name, own: job.isOwn, state: job.state.rawValue,
-                working: !job.state.isTerminal, brief: job.brief, desk: job.desk, at: job.startedAt, helper: job.helper?.name)
+        try jobs().map(AgentScreen.JobGlance.init).sorted {
+            ($0.state == .needsYou ? 1 : 0, $0.at) > ($1.state == .needsYou ? 1 : 0, $1.at)
         }
     }
 
@@ -71,17 +70,27 @@ public struct AgentJobStore: Sendable {
                     open in Attention could not be read: \(error.localizedDescription)
                     """)
             }
-            for job in before where job.state.isTerminal && job.returnOwed != true && !open.contains("job:" + job.id) { settled[job.id] = job.returnOnce }
+            for job in before where job.state.isTerminal && job.judgment != nil && job.returnOwed != true && !open.contains("job:" + job.id) {
+                settled[job.id] = job.returnOnce
+            }
         }
         try locked {
             var rows = try load()
             guard !rows.contains(where: { $0.id == job.id }) else { throw Failure(message: "Job \(job.id) already exists; nothing was started.") }
+            if let session = job.codexThread ?? job.send?.session,
+               let active = rows.first(where: { !$0.state.isTerminal && ($0.session == session || $0.codexThread == session
+                   || (job.codexThread != nil && $0.send?.session == session)) }) {
+                throw Failure(message: "Session \(session) already has job \(active.id). Read or stop that job first.")
+            }
+            if job.send != nil, rows.filter({ $0.send != nil && !$0.state.isTerminal }).count >= 16 {
+                throw Failure(message: "There are already 16 live sends. Read or cancel a job first.")
+            }
             rows.append(job)
             while rows.count > Self.retained, let oldest = rows.indices.filter({
                 rows[$0].state.isTerminal && rows[$0].returnOwed != true && settled[rows[$0].id] == rows[$0].returnOnce })
                 .min(by: { rows[$0].updatedAt < rows[$1].updatedAt }) { rows.remove(at: oldest) }
             guard rows.count <= Self.retained else {
-                throw Failure(message: "\(Self.retained) jobs are running or awaiting return. Nothing was started.")
+                throw Failure(message: "\(Self.retained) jobs are running, awaiting return or not yet judged. Nothing was started.")
             }
             try save(rows)
             retireFiles(keeping: Set(rows.map(\.id)))
@@ -148,10 +157,10 @@ public struct AgentJobStore: Sendable {
         return owesReturn ? job : nil
     }
 
-    func confirmReturn(_ id: String) throws {
+    func confirmReturn(_ id: String, once: String) throws {
         try locked {
             var rows = try load()
-            guard let i = rows.firstIndex(where: { $0.id == id && $0.returnOwed == true }) else { return }
+            guard let i = rows.firstIndex(where: { $0.id == id && $0.returnOwed == true && $0.returnOnce == once }) else { return }
             rows[i].returnOwed = nil
             try save(rows)
         }
@@ -186,9 +195,9 @@ public struct AgentJobStore: Sendable {
         let life = try DataRootLife.current(in: fileURL.deletingLastPathComponent().deletingLastPathComponent())
         for i in rows.indices where DataRootLife.life(of: rows[i].lifeID) != life {
             rows[i].returnOwed = nil
+            rows[i].restored = true
             guard !rows[i].state.isTerminal else { continue }
             rows[i].state = .stopped
-            rows[i].restored = true
             rows[i].detail = "Stopped (restored): this job ran in an earlier life of this data root. Its session is not resumed."
         }
         return rows

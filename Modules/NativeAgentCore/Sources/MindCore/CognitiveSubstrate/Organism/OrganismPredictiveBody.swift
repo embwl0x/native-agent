@@ -136,7 +136,8 @@ public enum OrganismPredictiveBody {
     ) -> Bool {
         prediction.status = .expired
         prediction.lastUpdatedAt = date
-        guard prediction.horizon == nil, prediction.kind != .semanticExpectation else { return false }
+        guard prediction.horizon == nil, prediction.kind != .semanticExpectation,
+              prediction.kind != .phoneDelivery else { return false }
         prediction.uncertainty = OrganismBodyConfidence.clamp(prediction.uncertainty + 0.12)
         prediction.confidence = OrganismBodyConfidence.clamp(prediction.confidence - 0.10)
         return true

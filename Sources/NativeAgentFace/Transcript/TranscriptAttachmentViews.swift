@@ -11,7 +11,9 @@ struct TranscriptAttachmentRoot: View {
         if let environment = box.environment {
             TranscriptAttachmentFrame(resized: { box.resized() }) { TranscriptAttachmentBody(box: box) }
                 .accessibilityElement(children: .contain)
+                .hudWords(environment.hudInk)
                 .macFaceStyle()
+                .environment(\.pageSheetStage, nil)
                 .environment(\.self, environment)
         }
     }
@@ -31,8 +33,9 @@ private struct TranscriptAttachmentBody: View {
                 .font(ShellType.labelMedium).lineLimit(1).truncationMode(.middle)
                 .padding(.horizontal, NativeAgentSpacing.sm).padding(.vertical, NativeAgentSpacing.xs)
                 .houseInset(in: RoundedRectangle(cornerRadius: NativeAgentRadius.control, style: .continuous))
-        case .waiting(let detail): Text(detail).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
-        case .unavailable(let detail): Text(detail).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                .plateWords()
+        case .waiting(let detail): Text(detail).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
+        case .unavailable(let detail): Text(detail).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled)
         }
     }
 }
@@ -56,7 +59,7 @@ private struct TranscriptResolvedAttachmentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             if let failure = attachment.failure {
-                Text(failure.localizedDescription).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                Text(failure.localizedDescription).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled)
             }
             content
             if let feedback { Text(feedback).font(ShellType.label).textSelection(.enabled) }
@@ -76,11 +79,12 @@ private struct TranscriptResolvedAttachmentView: View {
                 VoiceNoteBubble(id: attachment.id, transcript: transcript, isOwn: role == "user", speaker: attachment.title) {
                     try await TranscriptResource.url(resource)
                 }
-            } else { Text("I'm still getting this voice note and its transcript.").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+            } else { Text("I'm still getting this voice note and its transcript.").font(ShellType.label).foregroundStyle(ShellInk.quiet) }
         case .file: MessageAttachmentChipView(attachment: attachment)
         case .card, .approval, .trouble:
             if let face = attachment.card {
                 FaceView(face: face, door: appModel.pageDoor(page: "inbox", open: open), session: session)
+                    .plateWords()
                     .onAppear { session.notice = { words in feedback = words } }
             } else {
                 Text(attachment.text ?? "I'm still getting this request ready to show; not seeing it doesn't mean it's done.")
@@ -89,6 +93,7 @@ private struct TranscriptResolvedAttachmentView: View {
             }
             if case .card = reference, let card = attachment.secureCard {
                 CardChrome(card: card)
+                    .plateWords()
             }
             if case .trouble = reference {
                 HStack(spacing: NativeAgentSpacing.xs) {

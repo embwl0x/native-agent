@@ -7,6 +7,7 @@ import SenseCore
 
 @MainActor public protocol QuietToolHost: SettingsHost {
     var activeChatSessionId: String { get }
+    var doctorItemReads: [String] { get }
     func pageRead(_ page: QuietToolPage, turn: Turn) async -> [JSONValue]
     func readDocument(_ subject: DocumentSubject, surface: String) async throws -> String
     func pageBody(page: String, item: String, offset: Int, turn: Turn) async throws -> String?

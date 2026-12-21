@@ -3,7 +3,7 @@ import MacNerves
 import MindCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `BotRunConversation.swift` | Helper conversation admission preserves the initiating turn's birth steering |
+// Blueprint: | `BotRunConversation.swift` | Preserve the initiating turn’s steering and recognize a requested check returned whole in its asking turn |
 
 public enum BotRunConversation {
     typealias Dispatch = @Sendable () async throws -> JSONValue
@@ -137,6 +137,63 @@ public enum BotRunConversation {
                 """)
         }
         return .object(fields)
+    }
+
+    static func openedCheck(tool: String, result: JSONValue) -> String? {
+        guard tool == "app" || tool == "shelf_entry", let fields = result.objectValue, fields["status"] == .string("ok") else { return nil }
+        if tool == "shelf_entry", fields["run_status"] == .string("completed") { return fields["id"]?.stringValue }
+        guard tool == "app", fields["execution"] == .string("executed"),
+              let calls = fields["calls"]?.arrayValue else { return nil }
+        let reads = calls.filter { $0.objectValue?["call"] == .string("bot.reply") }
+        guard reads.count == 1, let call = reads.first?.objectValue, call["status"] == .string("ok"),
+              call["execution"] == .string("executed") else { return nil }
+        return call["ids"]?.objectValue?["id"]?.stringValue
+    }
+
+    static func answered(_ calls: [TurnEngineResult.ToolDispatchRecord], in session: String, dataRoot: URL) {
+        for (index, call) in calls.enumerated() where call.ranCall.tool == "bot_run_once" {
+            guard let queued = call.result.objectValue, queued["automatic_return"] == .bool(true),
+                  queued["return_session"] == .string(session), queued["status"] == .string("queued"),
+                  let bot = queued["id"]?.stringValue, let run = queued["requestId"]?.stringValue else { continue }
+            let reads = calls.dropFirst(index + 1).filter {
+                $0.allowsReadBack && openedCheck(tool: $0.ranCall.tool, result: $0.result) == run
+            }
+            guard !reads.isEmpty else { continue }
+            let store = AgentConversationStore(dataRoot: dataRoot)
+            do {
+                try store.locked { rows, committed in
+                    guard let i = rows.firstIndex(where: {
+                        $0.scopeSessionID == session && $0.agent == "bot-run:" + bot && $0.completedCheck?.run.uuidString == run
+                    }), rows[i].shownInline == nil else { return }
+                    let saved = rows[i].sendEvidence
+                    guard saved["reply_truncated"] == .bool(false), saved["artifacts"] == nil, saved["artifacts_truncated"] == nil,
+                          saved["approval_id"] == nil, let answer = saved["reply"]?.nonblankString,
+                          reads.contains(where: { read in
+                              let key = read.ranCall.tool == "shelf_entry" ? "answer" : "returned"
+                              return shows(answer, in: read.result.objectValue?[key])
+                          }) else { return }
+                    rows[i].shownInline = rows[i].operationID + ":ready"
+                    try store.save(rows, committed: committed)
+                }
+            } catch {
+                nativeLog("Requested helper return remains due. Could not record the inline reply: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    private static func shows(_ answer: String, in value: JSONValue?, named: Bool = false) -> Bool {
+        switch value {
+        case .array(let items): return items.contains { shows(answer, in: $0, named: true) }
+        case .object(let fields): return fields["answer"] == .string(answer)
+        case .string(let text):
+            if !named, text == answer { return true }
+            guard text.hasPrefix("{") else { return false }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            guard let quoted = try? encoder.encode(answer) else { return false }
+            return text.contains("\"answer\":" + String(decoding: quoted, as: UTF8.self))
+        default: return false
+        }
     }
 
     private static func bookkeepingFailure(rowID: String, operationID: String, outcome: JSONValue, error: Error) -> ToolFailureError {

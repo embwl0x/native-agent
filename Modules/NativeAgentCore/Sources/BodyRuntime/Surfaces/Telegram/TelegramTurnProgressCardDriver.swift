@@ -112,7 +112,7 @@ actor TelegramTurnProgressCardDriver {
             let (length, overflow) = accumulatedUTF16Length.addingReportingOverflow(chunk.utf16.count)
             if !overflow { accumulatedUTF16Length = length }
         }
-        let next = TelegramTurnPresentationReducer.reduce(
+        let next = TurnPresentationReducer.reduce(
             state,
             progress: event,
             accumulatedUTF16Length: accumulatedUTF16Length,

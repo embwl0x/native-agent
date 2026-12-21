@@ -3,7 +3,8 @@ import MindCore
 // Blueprint: | `ToolResultPageArgs.swift` | Declared arguments for `ToolResultPageArgs` |
 
 struct ToolResultPageArgs: DoorArgs {
-    static let resultHandleField = DoorFieldDescriptor.string("result_handle", "Opaque handle from the bounded_tool_result receipt.", required: true)
+    static let resultHandleField = DoorFieldDescriptor.string("result_handle",
+        "A bounded_tool_result handle or, in a script this turn, a result_handle from observations.", required: true)
     static let pageField = DoorFieldDescriptor.int("page", """
         Zero-based whole-number page index. Omit or null starts at 0; follow next_page while has_more is true. A query's page past \
         the end of its matches answers that query's page 0, saying which page was asked.

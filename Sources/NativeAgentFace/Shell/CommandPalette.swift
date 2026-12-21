@@ -3,7 +3,7 @@ import Observation
 import SwiftUI
 import AppKit
 import NativeAgentShared
-// Blueprint: | `CommandPalette.swift` | Finished global and Desk search results; mounted keyboard navigation |
+// Blueprint: | `CommandPalette.swift` | Finished global and Desk search results; mounted keyboard navigation; one view for both homes, a window's sheet or the HUD's palette pane, its selected row the quiet fill of the ground it sits on |
 
 @MainActor
 @Observable
@@ -27,6 +27,7 @@ private final class CommandPaletteSelection {
 struct CommandPaletteView: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.sheetRoom) private var room
     @Binding var isPresented: Bool
     var desk: DeskPaletteScope? = nil
     @State private var viewID = UUID()
@@ -72,25 +73,29 @@ struct CommandPaletteView: View {
         guard let value = deskPalette, value.query == query else { return [] }
         return value.commands
     }
-    var body: some View {
-        let shown = Reading(query: query, rows: rows, commands: commands, selectedHandle: deskPalette?.selectedHandle,
+    private var reading: Reading {
+        Reading(query: query, rows: rows, commands: commands, selectedHandle: deskPalette?.selectedHandle,
             state: readState, targets: palette?.query == query ? palette?.targets ?? [:] : [:])
+    }
+    var body: some View {
+        let shown = reading
         VStack(spacing: 0) {
             HStack(spacing: NativeAgentSpacing.sm) {
-                Image(systemName: "magnifyingglass").foregroundStyle(NativeAgentShell.secondary)
-                TextField(desk == nil ? "Jump to anything…" : "Find anything — or type close, defer or note", text: $query)
+                Image(systemName: "magnifyingglass").foregroundStyle(ShellInk.quiet).accessibilityHidden(true)
+                TextField("", text: $query, prompt: Text(desk == nil ? "Jump to anything…" : "Find anything — or type close, defer or note")
+                    .foregroundStyle(ShellInk.quiet))
                     .textFieldStyle(.plain).font(ShellType.body).focused($fieldFocused)
                     .onSubmit {
                         guard !committing else { return }
+                        let shown = reading
                         if shown.state == .ready { commitCurrent(shown) }
                         else { pendingCommitQuery = query }
                     }
                 if !query.isEmpty {
-                    Button { query = ""; fieldFocused = true } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.shellGlyph).help("Clear").accessibilityLabel("Clear search")
+                    Button("Clear") { query = ""; fieldFocused = true }
+                        .font(ShellType.labelMedium).buttonStyle(.shellPlain).accessibilityLabel("Clear search")
                 }
             }.padding(NativeAgentSpacing.md)
-            Divider()
             if desk != nil, let command = shown.commands.first {
                 CommandPaletteBanner(
                     command: command.command,
@@ -99,50 +104,55 @@ struct CommandPaletteView: View {
                     rows: shown.rows,
                     selection: selection
                 )
-                .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, NativeAgentSpacing.md).padding(.vertical, NativeAgentSpacing.sm)
-                Divider()
+                .font(ShellType.label).foregroundStyle(ShellInk.quiet)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, NativeAgentSpacing.md).padding(.bottom, NativeAgentSpacing.sm)
             }
             switch shown.state {
             case .waiting(let on)?: ShellLoadingState(text: "Waiting on " + on + "…").padding(.horizontal, NativeAgentSpacing.md)
             case nil: ShellLoadingState(text: "Waiting…").padding(.horizontal, NativeAgentSpacing.md)
             default: FaceReadStatus(state: shown.state).padding(.horizontal, NativeAgentSpacing.md)
             }
-            if let issue { Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled).padding(NativeAgentSpacing.md) }
+            if let issue { Text(issue).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled).padding(NativeAgentSpacing.md) }
             if desk == nil, palette?.query == shown.query, let failures = palette?.sourceFailures {
                 ForEach(failures.keys.sorted(), id: \.self) { source in
-                    if let failure = failures[source] { Text(failure.localizedDescription).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).padding(.horizontal, NativeAgentSpacing.md) }
+                    if let failure = failures[source] { Text(failure.localizedDescription).font(ShellType.label).foregroundStyle(ShellInk.trouble).padding(.horizontal, NativeAgentSpacing.md) }
                 }
             }
             if shown.rows.isEmpty, shown.state == .ready {
                 if desk == nil, palette?.query == shown.query, palette?.sourceFailures.isEmpty == false {
-                    NativeEmptyState(title: "I couldn't search everywhere", detail: "What I couldn't read is listed above.")
+                    NativeEmptyState(title: "I couldn't search everywhere", detail: "What I couldn't read is listed above.", inset: NativeAgentSpacing.md)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    NativeEmptyState(title: "Nothing matches", detail: "Try fewer or different words.")
+                    NativeEmptyState(title: "Nothing matches", detail: "Try fewer or different words.", inset: NativeAgentSpacing.md)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            CommandPaletteRows(rows: shown.rows, selection: selection, committing: committing) { row in
+            CommandPaletteRows(rows: shown.rows, selection: selection, committing: committing,
+                marksFirst: marksFirst(shown)) { row in
                 commit(row, from: shown)
             }
-            Divider()
-            HStack {
-                Text(committing ? "Opening…" : "↑↓ Navigate   ↩ Open   Esc Close")
+            HStack(spacing: NativeAgentSpacing.lg) {
+                if committing {
+                    Text("Opening…")
+                } else {
+                    Text("↑↓ Navigate")
+                    Text("↩ Open")
+                    Text("Esc Close")
+                }
                 Spacer()
                 Text(shown.rows.count == 1 ? "1 result" : "\(shown.rows.count) results")
                     .monospacedDigit()
                     .contentTransition(reduceMotion ? .identity : .numericText(value: Double(shown.rows.count)))
                     .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: shown.rows.count)
-            }.font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary).padding(NativeAgentSpacing.md)
+            }.font(ShellType.caption).foregroundStyle(ShellInk.quiet).padding(NativeAgentSpacing.md)
         }
         .disabled(committing)
         .allowsHitTesting(!committing)
         .interactiveDismissDisabled(committing)
-        .frame(width: 560).houseSheet()
+        .frame(width: min(ShellSheetSize.reading.minimum.width, room?.width ?? .infinity)).houseSheet()
         .background(KeyCatcher(
-            onMoveUp: { move(-1, in: shown.rows) },
-            onMoveDown: { move(1, in: shown.rows) },
+            onMoveUp: { move(-1, in: shown) },
+            onMoveDown: { move(1, in: shown) },
             onEscape: { if !committing { isPresented = false } }
         ))
         .onAppear { mounted = true; fieldFocused = true }
@@ -158,9 +168,15 @@ struct CommandPaletteView: View {
             ? .palette(view: viewID, query: query) : .deskPalette(view: viewID, query: query)))
     }
 
-    private func move(_ delta: Int, in rows: [PartFace.Row]) {
+    private func marksFirst(_ shown: Reading) -> Bool {
+        !(desk != nil && verbOnly(shown))
+    }
+
+    private func move(_ delta: Int, in shown: Reading) {
+        let rows = shown.rows
         guard !committing, !rows.isEmpty else { return }
-        let current = rows.firstIndex { $0.id == selection.id }
+        let marked = CommandPaletteRows.marked(rows, selected: selection.id, marksFirst: marksFirst(shown))
+        let current = rows.firstIndex { $0.id == marked }
         let next = min(max((current ?? (delta > 0 ? -1 : 1)) + delta, 0), rows.count - 1)
         selection.scrollTo(rows[next].id)
     }
@@ -226,7 +242,7 @@ struct CommandPaletteView: View {
             try SettingsLink.route(home?.parent ?? page.item, tab: tab ?? home?.tab)
         case .conversation(let id, let message):
             try await MacFaceLinks.follow(.init(page: "chat", item: nil, session: id, message: message,
-                passage: message == nil ? nil : query.trimmingCharacters(in: .whitespacesAndNewlines)), appModel: appModel)
+                passage: message == nil ? nil : query.trimmingCharacters(in: .whitespacesAndNewlines)))
         case .newConversation:
             _ = try await appModel.createFaceConversation()
             ApplicationLifetime.shared.request(.sidebar(.chat))
@@ -279,14 +295,16 @@ private struct CommandPaletteRows: View {
     let rows: [PartFace.Row]
     let selection: CommandPaletteSelection
     let committing: Bool
+    let marksFirst: Bool
     let onCommit: (PartFace.Row) -> Void
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    let marked = Self.marked(rows, selected: selection.id, marksFirst: marksFirst)
                     ForEach(rows, id: \.id) { row in
-                        CommandPaletteRow(row: row, selection: selection, committing: committing) {
+                        CommandPaletteRow(row: row, selection: selection, isSelected: row.id == marked, committing: committing) {
                             onCommit(row)
                         }
                         .id(row.id)
@@ -302,28 +320,35 @@ private struct CommandPaletteRows: View {
             }
         }
     }
+
+    static func marked(_ rows: [PartFace.Row], selected: String?, marksFirst: Bool) -> String? {
+        rows.first { $0.id == selected }?.id ?? (marksFirst ? rows.first?.id : nil)
+    }
 }
 
 private struct CommandPaletteRow: View {
+    @Environment(\.hudInk) private var hud
     let row: PartFace.Row
     let selection: CommandPaletteSelection
+    let isSelected: Bool
     let committing: Bool
     let onCommit: () -> Void
 
     var body: some View {
-        let isSelected = selection.id == row.id
         HStack(spacing: NativeAgentSpacing.sm) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.hair) {
                 Text(row.title).font(ShellType.labelMedium).lineLimit(1)
-                if let detail = row.detail { Text(detail).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary).lineLimit(2) }
+                if let detail = row.detail { Text(detail).font(ShellType.caption).foregroundStyle(ShellInk.quiet).lineLimit(2) }
             }
             Spacer()
-            if let state = row.value { Text(state).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary) }
+            if let state = row.value { Text(state).font(ShellType.caption).foregroundStyle(ShellInk.quiet) }
         }
-        .padding(.horizontal, NativeAgentSpacing.md).padding(.vertical, NativeAgentSpacing.sm)
-        .background(isSelected ? NativeAgentShell.softFill : Color.clear)
+        .padding(.horizontal, NativeAgentSpacing.sm).padding(.vertical, NativeAgentSpacing.sm)
+        .background(fill, in: RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous))
+        .padding(.horizontal, NativeAgentSpacing.xs)
         .contentShape(Rectangle())
         .onTapGesture(perform: onCommit)
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default, onCommit)
         .onContinuousHover { phase in
@@ -331,6 +356,11 @@ private struct CommandPaletteRow: View {
                 selection.id = row.id
             }
         }
+    }
+
+    private var fill: AnyShapeStyle {
+        guard isSelected else { return AnyShapeStyle(Color.clear) }
+        return hud ? AnyShapeStyle(ForegroundStyle().opacity(HUDGlass.wash)) : AnyShapeStyle(NativeAgentShell.softFill)
     }
 }
 

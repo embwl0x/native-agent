@@ -1,11 +1,9 @@
 import Foundation
 import NativeAgentShared
 import DeskCore
-// Blueprint: | `ConnectorRecord+Face.swift` | Present connector descriptions, access labels and checked status text |
+// Blueprint: | `ConnectorRecord+Face.swift` | Present connector descriptions, access labels |
 
 extension ConnectorRecord {
-    public var connectionStatusText: String { ConnectorFaceState(self).statusText }
-
     var connectionAccessLabel: String? {
         switch riskClass {
         case "network_read": "Reads the web"

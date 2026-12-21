@@ -17,8 +17,8 @@ extension BotActions {
                 description: """
                 Make a standing helper with its own persistent conversation. Required: name and brief. It follows Providers for Chat unless an \
                 explicit provider/model/reasoning_effort choice pins it. bot.list include_models true shows connected choices. Optional schedule \
-                accepts simple timing; omitted timing is manual. Intervals must meet Minimum cadence on the Bots page (1–15 minutes; default 15). \
-                Creation saves the helper; it does not run it. Set paused true to pause scheduled turns from creation. details true includes all \
+                accepts e.g. every 4 hours for a week. Omit for on demand. Without a time limit automatic work continues until stopped. \
+                Use brief_agent_when for private reports to you. Creation saves the helper without running it. details true includes all \
                 settings. Example: {\"name\":\"Research helper\",\"brief\":\"Summarize research when asked.\",\"schedule\":\"manual\"}.
                 """),
             ActionDescriptor(BotUpdateArgs.self, name: "bot_update",
@@ -28,7 +28,7 @@ extension BotActions {
                     try await context.client.impl_standingBots(context, .update(args))
                 }, toolClass: .write, capabilities: [.appDataWrite, .externalSend, .notification, .toolCall],
                 description: """
-                Change a helper and keep its conversation and saved replies. Required: id (helper UUID or exact name) and fields with at least one \
+                Keep the helper and history. Set fields.brief_agent_when for private reports to you. Required: id and fields with at least one \
                 changed setting; unused null fields are ignored. schedule accepts simple timing; intervals must meet Minimum cadence on the Bots \
                 page (1–15 minutes; default 15). Model changes must form a valid provider/model/reasoning_effort choice. provider, reasoning_effort \
                 and fast apply only to a pinned model; followers use Chat's values, and matching submitted values are no-ops with a note. details \
@@ -68,7 +68,7 @@ extension BotActions {
                 run: { context, args in
                     try await context.client.impl_standingBots(context, .list(args))
                 }, toolClass: .read, capabilities: [.externalSend, .notification, .safeRead, .toolCall], description: """
-                See the standing helper bots by name, job, chosen model, schedule and status. Optional id opens one exact helper. include_models true also \
+                See helpers by name, job, model, schedule, status, check counts and latest coverage. Optional id opens one exact helper. include_models true also \
                 shows configured provider accounts with model IDs and supported Think levels, for choosing a helper model without searching \
                 settings or introspecting Chat. It does not change any choice or test a service. details true includes full bot settings and each \
                 helper's notebook.

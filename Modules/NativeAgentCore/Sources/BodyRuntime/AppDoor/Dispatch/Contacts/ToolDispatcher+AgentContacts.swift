@@ -7,7 +7,7 @@ import DeskCore
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `ToolDispatcher+AgentContacts.swift` | Contact discovery, projection and configuration |
+// Blueprint: | `ToolDispatcher+AgentContacts.swift` | Discover and configure contacts, reading each displayed contact's last answer and exchange from one merged history |
 
 extension ToolDispatcher {
     public static func closeACPConnections() async { await AgentACPConnections.shared.closeAll() }
@@ -27,7 +27,8 @@ extension ToolDispatcher {
             if text.lowercased() == "true" { refresh = true }
             else if !text.isEmpty, text.lowercased() != "false" { named = text }
         }
-        let allPeers = try store.list()
+        let roster = try store.rosterIfPresent()
+        let allPeers = roster?.peers ?? []
         func matches(_ handle: String, _ name: String) -> Bool {
             named.map { handle.caseInsensitiveCompare($0) == .orderedSame || handle.split(separator: ":").last.map(String.init) == $0
                 || name.caseInsensitiveCompare($0) == .orderedSame } ?? true
@@ -42,8 +43,13 @@ extension ToolDispatcher {
             bots = allBots
             refresh = refresh || named != nil
         }
-        var contacts = try await contactRows(invocation: invocation, allPeers: allPeers, peers: peers, bots: bots, matches: matches)
-        let connected = Set(peers.compactMap { AgentPeerStore.hostRowID($0.endpoint) })
+        let recipes = roster?.recipes ?? AgentRecipeStore.snapshot()
+        if peers.contains(where: { ChatGPTDotIPCTransport.owns($0, recipes: recipes) }) { _ = await chatGPTDotReadiness() }
+        let dot = dotTransport?.snapshot ?? ChatGPTDotIPCTransport.snapshot(at: dataRoot)
+        let details = args.details == true
+        var contacts = try contactRows(invocation: invocation, allPeers: allPeers, peers: peers, bots: bots, recipes: recipes,
+            dot: dot, details: details, matches: matches)
+        let connected = Set(peers.compactMap { AgentPeerStore.hostRowID($0.endpoint, recipes: recipes) })
         var launch: AgentPeerDiscovery.Launch?
         if refresh, !savedMatch {
             launch = .refused("running a found program needs this app's Full Mac file access on this surface")
@@ -62,10 +68,10 @@ extension ToolDispatcher {
         contacts += found.filter { candidate in
             if twins.contains(where: { $0.0 == candidate }) { return false }
             if let host = candidate.hostID {
-                return AgentHostDirectory.rows.first { $0.id == host }?.requiresWorkspace == true || !connected.contains(host)
+                return recipes.hostsByID[host]?.requiresWorkspace == true || !connected.contains(host)
             }
             return !peers.contains { $0.endpoint == candidate.cardURL || $0.endpoint == candidate.endpoint }
-        }.map(\.projection)
+        }.map { $0.projection(recipes: recipes) }
         var note: String?
         if let named, !savedMatch {
             let hits = contacts.filter {
@@ -76,7 +82,8 @@ extension ToolDispatcher {
             }
             if hits.isEmpty { note = "No contact matches '\(named)'; all \(contacts.count) below." } else { contacts = hits }
         }
-        try readLastAnswered(&contacts, bots: bots, details: args.details == true)
+        let records = peers.isEmpty ? [] : try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: true)
+        readContactHistory(&contacts, peers: allPeers, bots: bots, records: records, recipes: recipes, dot: dot, details: details)
         var listed: [String: JSONValue] = ["status": .string("ok"), "contacts": .array(contacts),
                         "detail": .string("""
                             Last answered is read from the contact's thread; it does not prove availability now. Use details:true for doors and \
@@ -103,15 +110,14 @@ extension ToolDispatcher {
         return .object(listed)
     }
     private func contactRows(invocation: ChatToolInvocation, allPeers: [AgentPeerContact], peers: [AgentPeerContact],
-                             bots: [BotDefinition], matches: (String, String) -> Bool) async throws -> [JSONValue] {
-        if peers.contains(where: ChatGPTDotIPCTransport.owns) { _ = await chatGPTDotReadiness() }
-        var contacts = Self.agentLaneContacts(peers: allPeers, selectedPeers: peers,
-            dot: dotTransport?.snapshot ?? ChatGPTDotIPCTransport.snapshot(at: dataRoot))
+                             bots: [BotDefinition], recipes: AgentRecipeStore.Snapshot, dot: ChatGPTDotIPCTransport.Snapshot,
+                             details: Bool, matches: (String, String) -> Bool) throws -> [JSONValue] {
+        var contacts = Self.agentLaneContacts(peers: allPeers, selectedPeers: peers, dot: dot, recipes: recipes, details: details)
         if let door = invocation.helperDoor, matches(door.name, door.name) {
             contacts.append(.object(["agent": .string(door.name), "name": .string(door.name),
-                "state": .string("available"), "conversation_id": .string(door.conversationID)]))
+                "state": .string("available"), "supports_new_conversation": .bool(false), "conversation_id": .string(door.conversationID)]))
         }
-        let health = try AgentContactHealth.read(dataRoot: dataRoot)
+        let health = try AgentContactHealth.read(dataRoot: dataRoot, peers: allPeers, recipes: recipes)
         contacts = contacts.map { value in
             guard case .object(var row) = value, case .string(let agent)? = row["agent"], let observed = health[agent] else { return value }
             row["reply_path"] = observed.projection
@@ -125,33 +131,22 @@ extension ToolDispatcher {
             }
             return .object(row)
         }
-        let lasts = AgentConversationStore.lastExchanges(peers: peers,
-            records: try (peers.isEmpty ? [] : AgentConversationStore(dataRoot: dataRoot).records()), dataRoot: dataRoot)
-        contacts = contacts.map { value in
-            guard case .object(var row) = value, case .string(let agent)? = row["agent"],
-                  let peer = peers.first(where: { "peer:" + $0.id == agent }),
-                  let last = lasts[peer.id] else { return value }
-            row["last_exchange"] = .string(last.summary)
-            if let replyState = last.replyState { row["reply_state"] = replyState }
-            row["retained_exchanges"] = .int(Int64(last.count))
-            if row["state"] == .string(AgentPeerContactState.setUp.rawValue), peer.transport != .grokBot, !ChatGPTDotIPCTransport.owns(peer) {
-                row["state_detail"] = .string("""
-                    Messages have crossed this connection: \(last.summary). No connection proof is recorded on the route itself, so its state \
-                    word stays set up.
-                    """)
-            }
-            return .object(row)
-        }
         contacts += bots.map {
             .object(["agent": .string("bot:" + $0.id.uuidString.lowercased()), "name": .string($0.name),
                      "state": .string($0.paused ? "paused" : "not_checked"),
                      "kind": .string("bot"), "paused": .bool($0.paused), "readiness": .string("not_checked"),
+                     "supports_new_conversation": .bool(false),
                      "capabilities": .array([.string("message"), .string("read")]), "read_inputs": .array([])])
         }
         return contacts
     }
-    private func readLastAnswered(_ contacts: inout [JSONValue], bots: [BotDefinition], details: Bool) throws {
-        let identity = try AgentContactIdentity(dataRoot: dataRoot)
+    private func readContactHistory(_ contacts: inout [JSONValue], peers: [AgentPeerContact], bots: [BotDefinition],
+                                    records: [AgentConversationRecord], recipes: AgentRecipeStore.Snapshot,
+                                    dot: ChatGPTDotIPCTransport.Snapshot, details: Bool) {
+        let identity = AgentContactIdentity(contacts: peers)
+        lazy var transcripts = Result {
+            try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, archived: ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot))
+        }
         let botHistory: Result<[UUID: [ShelfEntry]], Error> = Result {
             if bots.isEmpty { return [:] }
             return try ShelfStore(dataRoot: dataRoot).entriesByBot()
@@ -159,19 +154,30 @@ extension ToolDispatcher {
         contacts = contacts.map { value in
             guard case .object(var row) = value else { return value }
             let agent = row["agent"]?.stringValue ?? ""
+            let owner = agent.hasPrefix("peer:") ? String(agent.dropFirst(5)) : nil
+            let peer = details ? owner.flatMap { id in peers.first(where: { $0.id == id }) } : nil
             row.removeValue(forKey: "last_reply_in")
             do {
                 let answered: Date?
-                if agent.hasPrefix("peer:") {
-                    let lines = try ContactThread.mergedLines(dataRoot: dataRoot, owner: String(agent.dropFirst(5)), identity: identity)
+                if let owner {
+                    let lines = try ContactThread.mergedLines(dataRoot: dataRoot, owner: owner, identity: identity, transcripts: transcripts.get())
                     answered = lines.last(where: { !$0.mine })?.at
+                    if let peer, let last = AgentConversationStore.lastExchange(in: lines, peer: peer, records: records, recipes: recipes, dot: dot) {
+                        row["last_exchange"] = .string(last.summary)
+                        if let replyState = last.replyState { row["reply_state"] = replyState }
+                        row["retained_exchanges"] = .int(Int64(last.count))
+                        if row["state"] == .string(AgentPeerContactState.setUp.rawValue), peer.transport != .grokBot,
+                           !ChatGPTDotIPCTransport.owns(peer, recipes: recipes) {
+                            row["state_detail"] = .string("This contact's thread shows “\(last.summary)”. The route itself still has no connection proof.")
+                        }
+                    }
                 } else if agent.hasPrefix("bot:"), let id = UUID(uuidString: String(agent.dropFirst(4))) {
                     answered = try botHistory.get()[id]?.last(where: {
                         !$0.actualReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     })?.runAt
                 } else { answered = nil }
                 row["last_answered"] = answered.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null
-                if agent.hasPrefix("peer:") {
+                if owner != nil {
                     row["last_reply_in"] = row["last_answered"]
                     if row["state"] == .string("connected") {
                         row["state"] = .string(answered == nil ? "set up" : "answered")
@@ -181,6 +187,10 @@ extension ToolDispatcher {
                     }
                 }
             } catch {
+                if peer != nil {
+                    row["last_exchange"] = .string("History unavailable: \(error.localizedDescription)")
+                    row["retained_exchanges"] = .int(0)
+                }
                 row["last_answered"] = .null
                 row["state"] = .string("history_unavailable")
                 row["state_detail"] = .string(error.localizedDescription)

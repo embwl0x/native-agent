@@ -6,7 +6,7 @@ import PersistenceCore
 import MindCore
 import DeskCore
 import MacNerves
-// Blueprint: | `TodaySource.swift` | Read distinct Today sources and retain their gaps and destinations |
+// Blueprint: | `TodaySource.swift` | Read Today sources with their gaps and destinations, taking notes and their answers from one Inbox snapshot |
 
 struct TodaySource: Sendable, Equatable {
     var input: [String: JSONValue] = [:]
@@ -60,12 +60,17 @@ struct TodaySource: Sendable, Equatable {
         var source = Self()
         let now = Date(), calendar = Calendar.autoupdatingCurrent
         do {
-            let forPerson = ForPerson.at(engine.dataRoot)
-            let items = try await forPerson.inbox()
+            let (matters, items) = try await ForPerson.at(engine.dataRoot).inboxReading()
+            let asks = items.filter { !$0.hasLinkedApproval && $0.requiresOwnerInput }
+            let askIDs = Set(asks.map(\.id))
+            var answers: [String: [PartFace.Action]] = [:]
             var decided: [String: (kind: String, count: Int?)] = [:]
             var failedIDs: Set<String> = []
             var closedDeliveryRepairs: [String: String] = [:]
-            for matter in try await forPerson.matters() {
+            for matter in matters {
+                if askIDs.contains(matter.id), let actions = NativeAgentEngine.inboxAnswers(for: matter) {
+                    answers[matter.id] = actions
+                }
                 if matter.face?.row?.tone == .failed { failedIDs.insert(matter.id) }
                 if matter.face?.from == "attention.delivery", let phase = matter.owes["repair"]?.phase, phase.isSettled {
                     closedDeliveryRepairs[matter.id] = phase == .accepted ? "Delivery repaired" : "Delivery repair closed"
@@ -75,19 +80,10 @@ struct TodaySource: Sendable, Equatable {
                 decided[matter.id] = (kind: kind, count: count.flatMap { $0 > 0 ? $0 : nil })
             }
             source.input["sourceStates"] = .object(["notes": .string(items.isEmpty ? "empty" : "available")])
-            let asks = items.filter { $0.requiresOwnerInput && !$0.hasLinkedApproval }.sorted { $0.created_at > $1.created_at }
-            var answers: [String: [PartFace.Action]] = [:], answersIssue: String?
-            do { answers = try await engine.inboxAnswers() }
-            catch {
-                let issue = "Answers could not be read: " + error.localizedDescription
-                answersIssue = issue
-                source.unavailable.append(issue)
-            }
             let waiting = asks.map { item -> JSONValue in
                 source.keys["card:" + item.id] = .object(["open": .string("card:" + item.id)])
                 if let actions = answers[item.id] { source.keyed.append(PartFace.Row(id: "card:" + item.id, title: item.title, actions: actions)) }
-                let detail = answersIssue.map { TodayWords.line(item.summary) + " · " + $0 } ?? TodayWords.line(item.summary)
-                return .object(["id": .string("card:" + item.id), "title": .string(item.title), "detail": .string(detail)])
+                return .object(["id": .string("card:" + item.id), "title": .string(item.title), "detail": .string(TodayWords.line(item.summary))])
             }
             let notes = items.filter { $0.isActivityPending && !$0.isSystemLane }.compactMap { item -> JSONValue? in
                 if let at = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(item.created_at) {
@@ -114,7 +110,7 @@ struct TodaySource: Sendable, Equatable {
             source.input["sourceStates"] = .object(["notes": .string("unavailable")])
             source.input["waitingRows"] = .array([])
             source.input["notes"] = .array([])
-            source.unavailable.append("Notes source unavailable: " + error.localizedDescription)
+            source.unavailable.append("I can't read my notes right now: " + error.localizedDescription)
             source.owed = true
         }
         return source
@@ -138,9 +134,8 @@ struct TodaySource: Sendable, Equatable {
 
     static func trials(_ engine: NativeAgentEngine) async -> Self {
         var source = Self()
-        let name = await engine.persona.displayName
         let read = Result { try TrialLevers.read(dataRoot: engine.dataRoot) }
-        source.trials = TrialLevers.section(read, agent: name.isEmpty ? "The agent" : String(name.prefix(40)), now: Date())
+        source.trials = TrialLevers.section(read, now: Date())
         return source
     }
 
@@ -155,7 +150,7 @@ struct TodaySource: Sendable, Equatable {
             source.input["thinking"] = .object(["state": .string("available"),
                 "today": counts(thinking.today), "week": counts(thinking.week)])
         } catch {
-            source.unavailable.append("Thinking source unavailable: " + error.localizedDescription)
+            source.unavailable.append("I can't read my thinking right now: " + error.localizedDescription)
             source.input["thinking"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
         }
         return source
@@ -182,13 +177,8 @@ struct TodaySource: Sendable, Equatable {
         var source = Self(), unavailable = false
         let now = Date(), calendar = Calendar.autoupdatingCurrent
         do {
-            let enabled = try await engine.cognitionView.dreamEnabled()
-            let diary = try await engine.cognitionView.readDreamDiary(limit: 1, enabled: enabled)
-            if (diary.unreadableEntries ?? 0) > 0 {
-                unavailable = true
-                source.unavailable.append("Dream diary has unreadable entries.")
-            }
-            if let entry = diary.entries.first {
+            _ = try await engine.cognitionView.dreamEnabled()
+            if let entry = try await DreamDiary(dataRoot: engine.dataRoot).entries(limit: 1).first {
                 let markdown = entry.text
                 if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     unavailable = true
@@ -256,7 +246,7 @@ struct TodaySource: Sendable, Equatable {
             let intentions = MyQueue.entries(state).compactMap { entry -> JSONValue? in
                 guard entry.step.canRun, !MyQueue.isOver(entry, at: now) else { return nil }
                 let next: Date?
-                guard let condition = MyQueue.when(entry) else { return nil }
+                guard let condition = entry.item.nextMove.when else { return nil }
                 switch condition {
                 case .at(let at): next = at
                 case .every: next = IntentionClock.next(entry.step, after: now)
@@ -272,7 +262,7 @@ struct TodaySource: Sendable, Equatable {
             }
             source.input["intentions"] = .object(["state": .string("available"), "rows": .array(intentions)])
         } catch {
-            source.unavailable.append("Intentions source unavailable: " + error.localizedDescription)
+            source.unavailable.append("I can't read my intentions right now: " + error.localizedDescription)
             source.input["intentions"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
         }
         return source

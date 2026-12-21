@@ -3,32 +3,71 @@ import NativeAgentShared
 import AppIntents
 import SwiftUI
 import Observation
-// Blueprint: | `iCloudSyncEngine+Transcripts.swift` | Version-ordered transcript/history reconciliation; retained fuller text and attachment bytes |
+// Blueprint: | `iCloudSyncEngine+Transcripts.swift` | Versioned transcripts, history and paired Other Rooms eligibility across session and chat publications |
 
 extension iCloudSyncEngine {
+    struct RoomWindow {
+        let generation: Int
+        let start: Date
+        let hasOlder: Bool
+        let publishedIDs: Set<String>
+    }
+
     struct PublishedTranscript: Equatable, Sendable {
-        var records: [ChatMessageRecord]
-        var publishedIDs: Set<UUID> { Set(records.compactMap { UUID(uuidString: $0.id) }) }
+        var records: [ChatMessageRecord] { didSet { indexRecords() } }
+        private(set) var publishedIDs: Set<UUID> = []
+        private(set) var recordMessageIDs: Set<UUID> = []
         var messages: [ChatMessage]
-        var otherRooms: [OtherRoomExchange] = []
+        var otherRooms: [OtherRoomExchange]?
         var generation: Int?
-        var hasOlder = false
-        var historyRecordIDs: Set<String> = []
-        var readError: String? = nil
+        var hasOlder: Bool
+        var historyRecordIDs: Set<String>
+        var readError: String?
+
+        init(records: [ChatMessageRecord], messages: [ChatMessage], otherRooms: [OtherRoomExchange]? = nil, generation: Int?,
+             hasOlder: Bool = false, historyRecordIDs: Set<String> = [], readError: String? = nil) {
+            self.records = records
+            self.messages = messages
+            self.otherRooms = otherRooms
+            self.generation = generation
+            self.hasOlder = hasOlder
+            self.historyRecordIDs = historyRecordIDs
+            self.readError = readError
+            indexRecords()
+        }
+
+        private mutating func indexRecords() {
+            var published = Set<UUID>(), all = Set<UUID>()
+            for record in records {
+                if let id = UUID(uuidString: record.id) {
+                    published.insert(id)
+                    all.insert(id)
+                } else {
+                    all.insert(record.mobileMessageID)
+                }
+            }
+            publishedIDs = published
+            recordMessageIDs = all
+        }
     }
 
     func adoptChatTranscripts(_ incoming: [String: PublishedTranscript], completeSnapshot: Bool = true) {
+        var next = chatTranscripts
+        var events: [String: OtherRoomExchange] = [:]
+        var conflicts = Set<String>()
+        if completeSnapshot { roomWindows.removeAll(keepingCapacity: true) }
         for (session, var published) in incoming {
             if let failure = published.readError {
-                if var current = chatTranscripts[session] {
+                published.otherRooms = nil
+                if var current = next[session] {
                     current.readError = failure
-                    chatTranscripts[session] = current
-                } else { chatTranscripts[session] = published }
+                    next[session] = current
+                } else { next[session] = published }
                 continue
             }
             let isEmpty = published.records.isEmpty && published.messages.isEmpty
             guard !isEmpty || published.generation != nil else { continue }
-            if let current = chatTranscripts[session] {
+            if let current = next[session] {
                 let unversionedToolOnly = published.generation == nil && published.messages.isEmpty
                 if let applied = current.generation {
                     guard let generation = published.generation, generation >= applied else { continue }
@@ -70,15 +109,15 @@ extension iCloudSyncEngine {
                 let history = current.messages.filter {
                     historyMessageIDs.contains($0.id) && !canonicalIDs.contains($0.id)
                 }
-                var firstIdentity: [[String]: Int] = [:]
+                var firstByID: [UUID: Int] = [:]
+                var firstByRun: [ChatMessage.Role: [String: Int]] = [:]
                 for (index, row) in current.messages.enumerated().reversed() {
-                    firstIdentity[[row.id.uuidString]] = index
-                    if let run = row.runId { firstIdentity[[run, row.role.rawValue]] = index }
+                    firstByID[row.id] = index
+                    if let run = row.runId { firstByRun[row.role, default: [:]][run] = index }
                 }
                 for index in published.messages.indices {
                     let row = published.messages[index]
-                    let match = [firstIdentity[[row.id.uuidString]],
-                        row.runId.flatMap { firstIdentity[[$0, row.role.rawValue]] }].compactMap { $0 }.min()
+                    let match = [firstByID[row.id], row.runId.flatMap { firstByRun[row.role]?[$0] }].compactMap { $0 }.min()
                     let local = match.map { current.messages[$0] }
                     let attachments = Dictionary((local?.attachments ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     if let local, row.textExtent.isExcerpt {
@@ -97,18 +136,79 @@ extension iCloudSyncEngine {
                             attachments[id]?.base64
                     }
                 }
-                published.records = historyRecords + published.records
+                if !historyRecords.isEmpty { published.records = historyRecords + published.records }
                 published.historyRecordIDs = current.historyRecordIDs.intersection(published.records.map { $0.id.lowercased() })
                 published.messages = history + published.messages + kept.filter { !historyMessageIDs.contains($0.id) }
             }
-            if chatTranscripts[session] != published { chatTranscripts[session] = published }
+            if completeSnapshot, let rooms = published.otherRooms, let generation = published.generation,
+               let latest = incoming[session],
+               let start = latest.records.first.flatMap({ UserDisplayFormatters.parseISOTimestamp($0.createdAt) }) {
+                let visible = rooms.filter { $0.sessionID != session }
+                roomWindows[session] = RoomWindow(generation: generation, start: start, hasOlder: latest.hasOlder,
+                    publishedIDs: Set(visible.map(\.id)))
+                for event in visible {
+                    if let prior = events[event.id], prior != event { conflicts.insert(event.id) }
+                    events[event.id] = event
+                }
+            } else {
+                roomWindows[session] = nil
+            }
+            published.otherRooms = nil
+            next[session] = published
         }
         if completeSnapshot {
             let active = Set([ChatStore.shared.transcriptSessionKey]
                 + ChatStore.shared.pendingExchanges.values.map { $0.sessionID ?? ChatStore.nilQueueSessionKey }
                 + ChatStore.shared.queuedSends.map { $0.sessionID ?? ChatStore.nilQueueSessionKey })
-            chatTranscripts = chatTranscripts.filter { incoming[$0.key] != nil || active.contains($0.key) }
+            next = next.filter { incoming[$0.key] != nil || active.contains($0.key) }
+            acceptedOtherRooms = events.values.filter { !conflicts.contains($0.id) }.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
         }
+        projectRooms(into: &next, full: completeSnapshot)
+        if next != chatTranscripts { chatTranscripts = next }
+    }
+
+    func refreshRoomEligibility() {
+        guard !roomWindows.isEmpty else { return }
+        var next = chatTranscripts
+        projectRooms(into: &next)
+        if next != chatTranscripts { chatTranscripts = next }
+    }
+
+    private func projectRooms(into next: inout [String: PublishedTranscript], full: Bool = false, paged: String? = nil) {
+        let previous = Set(chatTranscripts.compactMap { $0.value.otherRooms == nil ? nil : $0.key })
+        guard !roomWindows.isEmpty || !previous.isEmpty else { return }
+        var eligible = Set<String>()
+        if !roomWindows.isEmpty, snapshotPairingIsCurrent {
+            for session in sessions where session.archived != true {
+                guard let window = roomWindows[session.id], let chat = next[session.id],
+                      chat.generation == window.generation, chat.readError == nil,
+                      (session.transcriptGeneration ?? window.generation) <= window.generation else { continue }
+                eligible.insert(session.id)
+            }
+        }
+        let changed = eligible != previous
+        guard full || changed || paged != nil else { return }
+        for session in previous.subtracting(eligible) { next[session]?.otherRooms = nil }
+        var shared = Set<String>()
+        for session in eligible {
+            if let window = roomWindows[session] { shared.formUnion(window.publishedIDs) }
+        }
+        for session in eligible {
+            guard let window = roomWindows[session], let row = next[session],
+                  full || !previous.contains(session) || session == paged || (changed && !row.historyRecordIDs.isEmpty) else { continue }
+            guard let first = row.records.first.flatMap({ UserDisplayFormatters.parseISOTimestamp($0.createdAt) }) else {
+                next[session]?.otherRooms = nil
+                continue
+            }
+            next[session]?.otherRooms = acceptedOtherRooms.filter { event in
+                event.sessionID != session && (window.publishedIDs.contains(event.id)
+                    || (window.hasOlder && event.at >= first && event.at < window.start && shared.contains(event.id)))
+            }
+        }
+    }
+
+    func otherRooms(for session: String) -> [OtherRoomExchange] {
+        chatTranscripts[session]?.otherRooms ?? []
     }
 
     func transcriptRead(for sessionID: String?) -> MacTranscriptRead {
@@ -133,7 +233,7 @@ extension iCloudSyncEngine {
                     out[clean] = PublishedTranscript(
                         records: records,
                         messages: try ChatMessage.projectChatRecords(records, legacyExcerpt: .snapshotExcerpt),
-                        otherRooms: row.otherRooms ?? [],
+                        otherRooms: row.otherRooms,
                         generation: row.transcriptGeneration,
                         hasOlder: row.hasOlder ?? false,
                         readError: row.readError)
@@ -195,8 +295,12 @@ extension iCloudSyncEngine {
                 }
             }
             current.historyRecordIDs.formUnion(incomingRecordIDs)
+            if current.generation != generation { roomWindows[sessionID] = nil }
             if let generation { current.generation = generation }
-            chatTranscripts[sessionID] = current
+            var next = chatTranscripts
+            next[sessionID] = current
+            projectRooms(into: &next, paged: sessionID)
+            chatTranscripts = next
         } else {
             adoptChatTranscripts([sessionID: .init(records: records, messages: messages,
                 generation: generation, hasOlder: hasOlder)], completeSnapshot: false)

@@ -122,6 +122,14 @@ public struct Pursuit: Sendable, Equatable {
     public var abandonCondition: String
     public var privateName: String?
     public var lastWorkedAt: String?
+    struct Ending: Sendable, Equatable {
+        let handle: String
+        let opID: String
+        let sources: [String]?
+        let outcome: String?
+    }
+
+    var ending: Ending?
     public var retiredSessionsByDay: [String: Int]
     public var retiredSessions: Int { retiredSessionsByDay.values.reduce(0, +) }
     public func sessionsUsed(in attempts: [DeskWorkAttempt]) -> Int {
@@ -170,6 +178,12 @@ public struct Pursuit: Sendable, Equatable {
         ]
         if let privateName, !privateName.isEmpty { obj["privateName"] = .string(privateName) }
         if let lastWorkedAt, !lastWorkedAt.isEmpty { obj["lastWorkedAt"] = .string(lastWorkedAt) }
+        if let ending {
+            var fields: [String: JSONValue] = ["handle": .string(ending.handle), "opID": .string(ending.opID)]
+            if let sources = ending.sources { fields["sources"] = .array(sources.map(JSONValue.string)) }
+            if let outcome = ending.outcome { fields["outcome"] = .string(outcome) }
+            obj["ending"] = .object(fields)
+        }
         if !retiredSessionsByDay.isEmpty {
             obj["retiredSessionsByDay"] = .object(retiredSessionsByDay.mapValues { .int(Int64($0)) })
         }
@@ -199,7 +213,7 @@ public struct Pursuit: Sendable, Equatable {
                 retiredSessionsByDay[day] = count
             }
         }
-        let pursuit = Pursuit(
+        var pursuit = Pursuit(
             why: why,
             evidence: evidence,
             doneLooksLike: doneLooksLike,
@@ -210,6 +224,13 @@ public struct Pursuit: Sendable, Equatable {
             lastWorkedAt: obj["lastWorkedAt"]?.stringValue,
             retiredSessionsByDay: retiredSessionsByDay
         )
+        if let saved = obj["ending"] {
+            guard let fields = saved.objectValue, let handle = fields["handle"]?.stringValue,
+                  let opID = fields["opID"]?.stringValue, !handle.isEmpty, !opID.isEmpty,
+                  let sources = DeskJSON.strings(fields["sources"]), DeskJSON.optionalStringsAreValid(fields, keys: ["outcome"]) else { return nil }
+            pursuit.ending = Ending(handle: handle, opID: opID, sources: fields["sources"] == nil ? nil : sources,
+                                    outcome: fields["outcome"]?.stringValue)
+        }
         return pursuit.validationError() == nil ? pursuit : nil
     }
 }

@@ -337,6 +337,15 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
         return snapshot.operations.first { $0.operationId == operationId && (admissionID == nil || $0.admissionID == admissionID) }
     }
 
+    public func settleBySight(operationId: String) async throws {
+        try await mutate(ifChanged: true) { snapshot in
+            guard let index = snapshot.operations.firstIndex(where: { $0.operationId == operationId }),
+                  snapshot.operations[index].state == .completed, snapshot.operations[index].verification == .unverified else { return }
+            snapshot.operations[index].verification = .notRequired
+            snapshot.operations[index].expectedNextEvidence = nil
+        }
+    }
+
     @discardableResult
     public func recoverInterruptedOperations() async throws -> Int {
         do {

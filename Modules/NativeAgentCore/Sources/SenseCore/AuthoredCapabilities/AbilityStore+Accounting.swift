@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AbilityStore+Accounting.swift` | Ability accounting, durable run evidence, scheduled wake claims and learned input projection |
+// Blueprint: | `AbilityStore+Accounting.swift` | Ability accounting, durable run evidence shared with repair, scheduled wake claims and learned input projection |
 
 extension AbilityStore {
     public enum WakeOrigin: String, Codable, Sendable { case schedule, signal }
@@ -107,6 +107,19 @@ extension AbilityStore {
         return usage
     }
 
+    static func acceptedNames(_ shape: JSONValue?) -> Set<String> {
+        var names: Set<String> = []
+        if let fields = shape?.objectValue {
+            for (key, value) in fields {
+                if key == "properties", let accepted = value.objectValue { names.formUnion(accepted.keys) }
+                names.formUnion(acceptedNames(value))
+            }
+        } else if let items = shape?.arrayValue {
+            for item in items { names.formUnion(acceptedNames(item)) }
+        }
+        return names
+    }
+
     @concurrent public func settleRun(id: String, version: String, receipt: JSONValue, input: JSONValue?, dependencySnapshot: JSONValue? = nil,
         turn: Turn?, at: Date = Date()) async -> JSONValue {
         return await settle {
@@ -130,10 +143,14 @@ extension AbilityStore {
                             }
                             fields["dependencySnapshot"] = .object(snapshot)
                             if !changed.isEmpty {
-                                fields["refreshed"] = .array(changed.map { .string("""
-                                    refreshed: \($0) schema changed; this ability's statically readable calls still fit; computed arguments are checked \
-                                    at the door
-                                    """) })
+                                fields["refreshed"] = .array(changed.map { action in
+                                    let prior = before[action].flatMap { $0 == .null ? nil : $0 } ?? sealed[action]
+                                    let added = Self.acceptedNames(snapshot[action]).subtracting(Self.acceptedNames(prior)).sorted().prefix(6)
+                                    return .string("""
+                                    refreshed: \(action) schema changed\(added.isEmpty ? "" : ", now also accepts " + added.joined(separator: ", ")); \
+                                    this ability's statically readable calls still fit; computed arguments are checked at the door
+                                    """)
+                                })
                             }
                         }
                         let recorded = try recordRunEvidence(id: id, version: version, receipt: .object(fields), input: input, nativeSense: nil, turn: turn)
@@ -431,10 +448,13 @@ extension AbilityStore {
         upgrade: String?,
         part: Bool) {
         return try Self.withLock {
-            guard let current = try readFile(id: id, slot: .current) ?? nativeSense.map({
-                try File(id: id, kind: .sense, metadata: ["record": $0, "version": $0.objectValue?["version"] ?? .int(1)], body: "", pathExtension: "js")
-            }) else { return (false, nil, false) }
-            let previous = try readFile(id: id, slot: .previous)
+            let files = try readFiles(id: id) { file -> (File, File?)? in
+                guard let current = try file(.current) ?? nativeSense.map({
+                    try File(id: id, kind: .sense, metadata: ["record": $0, "version": $0.objectValue?["version"] ?? .int(1)], body: "", pathExtension: "js")
+                }) else { return nil }
+                return (current, try file(.previous))
+            }
+            guard let (current, previous) = files else { return (false, nil, false) }
             let currentIdentity = identity(current), previousIdentity = previous.flatMap(identity)
             let file: File
             if currentIdentity == version { file = current }
@@ -481,12 +501,15 @@ extension AbilityStore {
             if file.kind == .sense, outcome == "ok", fields["read"] == .bool(true) {
                 evidence["reads"] = .int(try Self.increment(evidence["reads"], field: field + ".reads"))
             }
+            let witnessed: RepairDebt.AbilityRun
             if let input {
-                let calls = (fields["calls"]?.arrayValue ?? []).map {
+                let reached = fields["calls"]?.arrayValue ?? []
+                let calls = reached.map {
                     JSONValue.object(($0.objectValue ?? [:]).filter { ["call", "line", "status", "effects"].contains($0.key) })
                 }
+                let inputDigest = SHA256Hex.of(try input.serializedData(pretty: false))
                 let scope: JSONValue = .object([
-                    "input_digest": .string(SHA256Hex.of(try input.serializedData(pretty: false))),
+                    "input_digest": .string(inputDigest),
                     "calls": .array(calls),
                 ])
                 let digest = SHA256Hex.of(try scope.serializedData(pretty: false))
@@ -496,6 +519,15 @@ extension AbilityStore {
                 let result = outcome == "ok" ? "completed" : outcome
                 operation[result] = .int(try Self.increment(operation[result], field: field + ".operations.\(digest)." + result))
                 operation["at"] = .string(at); operation["last_run"] = .int(count); operation["last"] = .string(result)
+                let returned = receipt.objectValue?["returned"]?.objectValue ?? receipt.objectValue?["result"]?.objectValue?["returned"]?.objectValue
+                let fault = fields["error"]?.objectValue ?? fields["stopped"]?.objectValue
+                let completed = outcome == "ok" && fields["effects"] != .string("unknown") && fields["effects"] != .string("partial")
+                    && returned?["ok"] != .bool(false) && (returned?["status"] == nil || returned?["status"] == .string("ok"))
+                witnessed = RepairDebt.AbilityRun(id: id, version: version, input: inputDigest, calls: reached,
+                                                  fault: fault?["n"]?.integer, completed: completed)
+                if let needs = returned?["needs_me"], needs != .null, needs != .bool(false) {
+                    operation["asked_judgment"] = .int(try Self.increment(operation["asked_judgment"], field: field + ".operations.\(digest).asked_judgment"))
+                }
                 operations[digest] = .object(operation)
                 if operations.count > CapabilityLifecycle.inputLimit {
                     operations = Dictionary(uniqueKeysWithValues: operations.sorted {
@@ -505,7 +537,7 @@ extension AbilityStore {
                     }.suffix(CapabilityLifecycle.inputLimit))
                 }
                 evidence["operations"] = .object(operations)
-            }
+            } else { witnessed = RepairDebt.AbilityRun(id: id, version: version) }
             versions[selected] = .object(evidence)
             let owedVersions = Set(try pendingSurpriseWindow()?.folds.filter { $0.part == id }.map(\.version) ?? [])
             versions = versions.filter { $0.key == currentKey || $0.key == previousKey || owedVersions.contains($0.key) }
@@ -535,8 +567,9 @@ extension AbilityStore {
             }
             if outcome == "ok" { row["lastCleanVersion"] = .string(version) }
             state[id] = .object(row); try writeState(state, changedIDs: [id])
+            turn?[RepairDebt.RunCapture.self]?.record(witnessed, act: turn?.act, stamp: receipt.objectValue?["ability_run"])
             if file.kind != .turn { turn?.abilityRounds?.ran(id: id, version: selected) }
-            if let input {
+            if input != nil {
                 let operation = "part." + id
                 let run = "part-run:" + UUID().uuidString.lowercased()
                 let remedy = fields["stopped"]?.objectValue?["remedy"] ?? fields["remedy"]
@@ -550,15 +583,15 @@ extension AbilityStore {
                         words: TurnSecretRedactor.redactText(detail) + (file.kind == .turn
                             ? " Tell the user: NativeAgent's turn part failed; preserve its versions and reconcile prior effects."
                             : " Revise code/source in next_call through " + (file.kind == .sense ? "sense.make" : "ability.save")
-                                + ", keep that version, reconcile any prior effects, then perform the failed operation again."),
+                                + ", keep that version and reconcile prior effects. Do only what remains. Never repeat effects for proof."),
                         lever: file.kind == .sense ? "sense.make" : file.kind == .part ? "ability.enable" : nil,
                         nextCall: try repairCall(file), tap: file.kind == .turn ? """
                             Report NativeAgent's turn-part execution defect at \(source), version \(version), to the user; preserve every retained version \
                             and prior effect.
-                            """ : nil)
+                            """ : nil, run: witnessed)
                 } else if outcome == "ok" {
-                    RepairOwed.settle(dataRoot, operation: operation, evidence: .init(source: "abilities/state.json", id: id + ":" + selected + ":" + String(
-                        count)))
+                    RepairOwed.settle(dataRoot, operation: operation,
+                        evidence: .init(source: "abilities/state.json", id: id + ":" + selected + ":" + String(count)), run: witnessed)
                 }
             }
             return (true, upgrade, file.kind == .part)

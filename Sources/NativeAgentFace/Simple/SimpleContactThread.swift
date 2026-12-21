@@ -23,13 +23,13 @@ struct SimpleContactThread: View {
                 SimpleThreadHeader(title: name, subtitle: slot.select("subtitle", as: ContactThreadFace.self) { $0?.subtitle } ?? "Conversation") {
                     if let contact = appModel.face.slot(.contacts).select("contact." + contactID, as: ContactsFace.self, {
                         $0?.contacts.first { $0.id == contactID }
-                    }) { SimpleAvatar(contact: contact, size: 36) }
+                    }) { SimpleAvatar(contact: contact, size: NativeAgentShellLayout.avatarLargeSize) }
                 }
                 VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
                     FaceReadStatus(state: slot.select("state", as: ContactThreadFace.self) { $0?.state })
                     linkedChats
                     if let empty = slot.select("empty", as: ContactThreadFace.self, { $0?.emptyText }) {
-                        Text(empty).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                        Text(empty).font(ShellType.label).foregroundStyle(ShellInk.quiet)
                     }
                 }.simpleRoomColumn()
             }.padding(.bottom, NativeAgentSpacing.md)
@@ -41,7 +41,7 @@ struct SimpleContactThread: View {
                 SimpleContactPendingStrip(slot: slot)
                     .simpleRoomColumn()
                 if let restriction = slot.select("restriction", as: ContactThreadFace.self, { $0?.sendRestriction }) {
-                    Text(restriction).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).padding()
+                    Text(restriction).font(ShellType.label).foregroundStyle(ShellInk.quiet).simpleRoomColumn().padding(.vertical, NativeAgentSpacing.lg)
                 } else {
                     SimpleComposer(thread: contactID, placeholder: "Message \(name)", recipient: name, note: note) { text in
                         await send(text)
@@ -130,7 +130,7 @@ private struct SimpleContactPendingStrip: View {
                 SimpleThreadPendingRow(slot: slot, kind: "queued", id: id)
             }
             if let receipt = slot.select("receipt", as: ContactThreadFace.self, { $0?.receipt }) {
-                Text(receipt).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                Text(receipt).font(ShellType.caption).foregroundStyle(ShellInk.quiet)
             }
         }
     }
@@ -158,14 +158,14 @@ struct SimpleThreadActions: View {
     @State private var busy = false
     @State private var issue: String?
     var body: some View {
-        HStack {
+        HStack(spacing: NativeAgentSpacing.sm) {
             if let command {
                 Button(command.label) { perform(command) }
                     .buttonStyle(.shellPlain)
                     .font(ShellType.labelMedium)
                     .disabled(busy)
             }
-            if let issue { Text(issue).font(ShellType.caption).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
+            if let issue { Text(issue).font(ShellType.caption).foregroundStyle(ShellInk.trouble).textSelection(.enabled) }
         }
     }
 

@@ -36,11 +36,11 @@ requests offer it alone. The schema is defined in
 | `app {}` | Home's current rooms, places and glance-derived sections, then page descriptions and the action IDs that work on every page; `pages_version` identifies the page/action catalog. `find` supplies permission blockers. |
 | `app {"page":"home"}` | The agent's work, arrivals, conversations and places. |
 | `app {"item":"<name or ref>","args":{…}}` | Open or act on a name returned by the glance, home or one of its rooms. Message arguments are `text`, optional `conversation` and `expects_reply`. Named fields go in an action's `args`. |
-| `app {"page":"home","find":"<words>"}` | Discover matching pages, actions and skills, just like find alone. |
+| `app {"page":"home","find":"<words>"}` | Discover matching pages and actions, just like find alone. |
 | `app {"page":"context","item":"<conversation id>"}` | Read Context for a conversation. Omit `item` to read the one on screen. |
-| `app {"page":"<page>","item":"<optional item>"}` | Read a page or one of that page's items. Page reads return content first, then a version and `page_actions` (action ids plus a catalog link). Bound row actions carry their exact calls. |
+| `app {"page":"<page>","item":"<optional item>"}` | Read a page or one of its items. Page reads return content first, then a version and `page_actions` with the page's own action IDs and a full catalog link. Abilities without a page stay in Tools, search and the catalog. Bound row actions carry their exact calls. |
 | `app {"page":"<page>","item":"actions"}` | Read the page's action catalog for signatures, descriptions and blockers, independently of the page content. |
-| `app {"find":"<words>"}` | Discover matching pages, actions and skills. The result schema shows what each action returns. |
+| `app {"find":"<words>"}` | Discover matching pages and actions. The result schema shows what each action returns. |
 | `app {"action":"find","args":{"what":"<words>"}}` | The same discovery reader; `query` is an alternative to `what`. |
 | `app {"action":"<id>","args":{…}}` | Run one registered action. |
 | `app {"script":"<JavaScript>"}` | Compose permitted app calls in JavaScriptCore. |
@@ -51,6 +51,9 @@ Context reports `waiting` for an accepted turn awaiting its snapshot. Unreadable
 evidence or an ended accepted turn without a snapshot reports `unavailable`.
 
 Seen means shown. Home and its rooms tell what changed since the agent last looked, and a look counts as seeing a thing only when the page printed that thing's name: a row past a section's cap, or a change Home did not list, stays unseen and is told again. An older look never replaces a newer one.
+[Ongoing work](agent-communication.md#ongoing-work) shares the current job
+reading with Home and the turn glance. Only the work rows that reach model
+input advance their scoped marks. Seeing a return leaves its judgment open.
 
 `pane.show` takes `view:"steps"`, `"screen"`, `"make"` or `"table"`, with an
 optional Make `ref`. `view:"table"` opens the independent table window with its
@@ -78,10 +81,14 @@ face code has `kit`, whose `kit.draw` returns finished canvas pieces and whose `
 `kit.gauge`, `kit.table` and `kit.timeline` return the compositions and `kit.view` a view, and `pane.show`'s
 guide carries the composition and canvas craft. A composition is a finished block the agent
 fills with data (`{kind:"stat"|"gauge"|"table"|"timeline", key, <kind>:{…}}`: one leading
-number, a bounded value with its range (and optional `warn` and `critical` lines in it, with
-`low_is_bad` when lower is worse: past warn its bar turns amber, past critical red), a status
+number (its `tone` and which way is `better`), a bounded value drawn as a dial, ring or bullet bar
+(`form`) with its range, optional `warn` and `critical` lines (with `low_is_bad` when lower is
+worse: when its exact value is past warn its arc turns amber, past critical red, each zone drawn
+beside the track by weight and pattern too, its state word under the figure, named by `zones` if
+the agent likes) and a `target` marker printed and said exactly, a status
 table whose status is `calm`, `trouble` or `needsYou` (optional `columns` head its label and
-value columns), ordered events), so a fixed face of them needs no code: its `bind` maps a field to a
+value columns), ordered events (each with an optional `tone` and an optional `end` making it a span: the same kind
+as its time, instant or clock time, never before it, every span in one timeline of one kind)), so a fixed face of them needs no code: its `bind` maps a field to a
 path into the pane's reads (`reads.<name>.value.<key>…`; `[]` after a list's key gives a table's
 rows or a timeline's events one element each, every field from that one list, in place of literal
 rows), resolved on CPU each time the face draws, only from the same masked input face code reads,
@@ -91,7 +98,8 @@ first) draws as a quiet line beneath its figure once it holds three. One given o
 neither whose `value` binds a read's `value` traces that read's `past`; and a pane's stat with
 none of these (a figure face code computes) traces its own drawn values, carried from the
 pane's last published drawing (`PartFace.traced(after:)`). The view keeps no trace of its own.
-A line, bar, area or point chart's series may bind in place of `points`: `{name, bind:{y, x?}}`, each a path taking every
+A line, bar, area or point chart's series may bind in place of `points`: `{name, bind:{y, x?, low?, high?}}` (low and high, both or neither, its uncertainty band, taken only
+on a line, point, or single or grouped area chart; a row whose low lies above its high draws no band and is named among the misses), each a path taking every
 element of one list (`reads.cpu.past[].value.percent`), at most 512 drawn. Only an `x` left
 out counts the elements in order; a bound `x` that does not resolve, is neither number nor
 words, or is not the kind every other x of the chart is (all numbers or all words) leaves that
@@ -251,7 +259,7 @@ app's data whenever it is shown or placed. Closing it ends its presence, not the
 knowledge of it: when it closes (the user's Close, the agent's `close:true` or `pane.hide`,
 one not yet back included) its ask stays in `panes.json` marked closed, the newest 12 closed
 panes kept across conversations; it is forgotten when its conversation is archived or Keep
-makes its id a page. A pane shown with `until:"turn"` keeps no ask, open or closed. Like an
+makes its id a page. A timed pane or one shown with `until:"turn"` keeps no ask, open or closed. Like an
 open ask, a closed one is not touched when a memory is forgotten. `pane.room` (as `closed`,
 each by id and the title the agent gave it, if any) and `{view:"face"}` alone list this
 conversation's closed panes, never one whose id is now a kept page; `pane.show
@@ -274,38 +282,48 @@ ask; one that will not show is dropped, and `pane.room` names it with the reason
 same id replaces that pane in place with a fresh revision, and a new id adds a pane
 beside the others. `{view:"face", id}` alone shows it again with its existing live
 feed and reads it back as prose with each read, its causes and its last answer's
-time or error; `{view:"face"}` alone lists this conversation's panes and changes
+time or error (`pane.read` reads its declaration back as a value, below); `{view:"face"}` alone lists this conversation's panes and changes
 nothing. `close:true` retires the pane `id` names, or without `id` every pane of
-this conversation; `pane.hide {id}` retires one and `pane.hide {all:true}` every
+this conversation. `pane.hide {id}` also looks only in this conversation. A
+[scheduled thought](INTENTIONS.md) can run in a different conversation, so
+give a temporary pane its deadline when showing it. `pane.hide {all:true}` retires every
 pane the agent holds in any conversation (`pane.hide` with neither closes the Work
 pane, as before). Closing a pane that is not open succeeds with `changed:false` and
 `effects:"none"`, saying it is already closed, and asks the window only to read the room, so a
 pane reopened meanwhile is never closed by it. A close answers with verb `close`, naming each pane closed; pane
 actions answer and refuse with target `pane`. A pane ends with the app (one kept until
 closed comes back with the HUD), when its conversation is archived, when
-it is closed, or, in the HUD, when its `until` turn ends and the user does not have
-hold of it; each end withdraws its reads.
-`until` names how a shown face lives (`ConversationPanes+Until.swift`): `closed`
-keeps it until the user or the agent closes it; `turn` settles it to its final
-state when the newest turn that showed it ends, then in the HUD it leaves unless
-the user has hold of it (in the Work pane's Pane tab it settles and stays). A pane the user asked to see stays (`closed`); a pane the agent
-makes to show its work as it goes passes `turn`. With no `until`, a re-show
-(`{view:"face", id}`, or the same id with a face or code) keeps the pane's own,
-and a new pane takes the user's standing choice, `hud.set {pane_until}`,
-`closed` unless the user chose otherwise; an explicit `until` always wins, on a
-re-show too. An id-only re-show in a later turn binds a `turn` pane to that turn,
-so it leaves with the newest turn that showed it, and rebinds its `turn.record`
-reads to that turn, reading them once through it and serving them anew. Every
-show's answer, an id-only re-show's included, says which: "In the HUD it leaves
-when this turn ends, unless the user has hold of it (in the Work pane it settles
-and stays); until:"closed" keeps it open." or "It stays until it is closed."
-It is checked once when the call is admitted: any other value refuses
-`bad_until` naming the two, and `until` on anything but `view:"face"` with its
-face, code or id refuses `until_without_face`.
+it is closed, or when its turn or deadline ends and the HUD lets it go.
+Each end withdraws its reads.
+
+`until` names how a shown face lives (`ConversationPanes+Until.swift`).
+
+- Use `until:"closed"` for a pane the user asked to see. It stays until the user or the agent closes it.
+- Use `until:"turn"` to show work in progress. The pane settles when the newest turn that showed it ends.
+- For a temporary HUD pane, pass `until:"in 15 minutes"` on the show. The same call
+  with just `{view:"face", id, until:"in 15 minutes"}` gives an existing pane a deadline.
+  Use a positive duration in seconds, minutes, hours or days from admission, or
+  `until:"at <ISO time with offset>"` for a future instant. The answer gives the
+  resolved time in UTC. No queue step or model run is needed.
+
+At a deadline the pane stops interval reads, keeps hearing signals and publishes
+the current drawing as leaving, with the same hold check as a turn ending below.
+In Work it settles and stays. The deadline belongs to the exact conversation,
+id and showing. Closing, keeping or showing it again cancels that deadline.
+Changing only its glass keeps the showing and its deadline. A dry try sets none.
+
+An explicit `until` wins. With none, a re-show keeps `closed` or `turn`. A new pane
+or a new showing of a timed pane takes the user's standing choice,
+`hud.set {pane_until}`, `closed` by default. An id-only re-show in a later turn
+binds a `turn` pane to that turn and rebinds its `turn.record` reads, reading them
+once through it and serving them anew. The show reports when the pane leaves.
+An invalid or past time or unknown value refuses `bad_until` at admission.
+Giving `until` without a face show by face, code or id refuses `until_without_face`.
+
 A pane's `turn.record` read, its action resolved as the door resolves it,
 always reads the turn that showed it and hears `turn.step` and `turn.plan`; one
 naming another turn refuses `turn_record_other_turn`, so every re-read and a
-Keep stay on that turn. When that turn's record settles (its terminal trace
+Keep stay on that turn. For `until:"turn"`, when that turn's record settles (its terminal trace
 persisted, its lifecycle gone or ended, or its conversation gone; a turn already
 settled when the pane is registered settles it then), the pane's `every`
 interval reads stop (one that also names signals keeps hearing them), its
@@ -315,13 +333,13 @@ settles on is the finished turn's, and that drawing is published as leaving
 (`PartFaceSnapshot.leaving`, on the same `version` the window draws); a pane
 whose turn had already ended when it was shown is settled but not marked leaving.
 The leave is that one fact, decided once, on the main actor, by the HUD window
-drawing that version: unless the user has hold of it (the pointer is over its
-window, its window is key, it is being dragged or resized, or the user moved,
+drawing that version: unless the user has hold of it (the pane would receive a
+click at the pointer, its window is key, it is being dragged or resized, or the user moved,
 resized or acted in it, Keep included, since it opened), it closes through the
 same Close the user's tap makes, which retires the pane and forgets its frame;
 held, it stays settled in place until the user or the agent closes it, and that
 version's mark is not looked at again. A re-show publishes a new version with no
-mark, so an older turn never closes it, and a close begun on the leaving version
+mark, so an older turn or deadline never closes it, and a close begun on the leaving version
 is checked against that version at each try, so a replacement ends it. With the HUD off (the Work pane's Pane
 tab) or no window, nothing reads the mark and the pane stays settled in place.
 Leaving with a line under the conversation that shows it again is not built.
@@ -524,13 +542,26 @@ page owner, including `page_claim_conflict` for competing claims. A successful
 inventory read with no matching claim returns `no_page`. The pane lookup
 covers this conversation's panes; `id` may be left out only while it holds one, and
 otherwise refuses `pane_id_required` naming them.
-`pane.read {id?}` (a read) reads each view in the pane as the window holds it: a source
+`pane.read {id?}` (a read) reads the pane back. Its answer key is `declaration`: what
+`pane.show` last accepted for the pane, as a value the agent can pass back (`view`, `id`, the
+title the agent gave, `face` or `code`, `reads` and `keys` as given, `until`, the pane's own
+`glass`, and for a pane kept until closed the `place`, `x`, `y`, `width` and `height` it last
+gave), masked as the turn's trace masks arguments (`TurnTraceRedactor`), whole
+(`declaration_has_more:false`), needing no window (`ConversationPanes+Declaration.swift`).
+`revision` is the presentation identifier that `pane.show` also returns. A re-show gives a new
+one. Live redraws, glass-only changes and the user's moves can keep it as the content changes.
+When masking changed any part, `declaration_masked` is true and those parts must be given again, not passed back. `pane_state` is `open`,
+`closed` (a pane kept until closed, from its ask in `panes.json`, with `closed_at` and no
+revision) or `waiting` (kept until closed and not back since launch: it comes back with the
+HUD); an id nothing holds refuses `no_pane`, since a pane shown until its turn or a time keeps
+no declaration once it closes. Then it reads each view in an open pane as the window holds it: a source
 that failed to load or play after admission says why, and each live page gives, from one
 snapshot of the page the pane was admitted with, the address it is on after the user's
 clicks, its title and the text in its viewport, or why it could not be read (refused, not
 seen, an earlier source still in the window, failed); every field and the words built from
 them pass the redactor `browser.read_text` uses, an address loses its user and password, and
-the answer is marked as web content; with no window process it refuses `no_window`.
+the answer is marked as web content; with no window process the views are said unread
+(`views_unread`) beside the declaration.
 `pane.set {id?, controls:{row: value}}` moves controls as the user's hand does
 (the control state is kept, the face drawn again, reads untouched) under
 `pane.show`'s gate and fence, never carding; a row that is no control, or a
@@ -625,10 +656,11 @@ fully, each supplied `expect` held, and each step without one supplied a read to
 later step. In a script, the script returned normally and every call it made
 landed in its ledger (`ok`, no card, no side effect, nothing stopped, unknown or
 owed), and the host's own receipt of each call, as it came back before the ledger
-recorded it, is a complete read: not partial, open, unknown in effect or waiting.
+recorded it, is a complete fresh read. A held observation, a partial or open
+answer, an unknown effect or a wait leaves the words unproven.
 A script's calls carry no `expect`, so a call that changed something, or a script
 that made no call, keeps the words from standing. What the script computed or
-returned never fills a slot or proves anything: beside a script, `with` binds
+returned never fills a `then_say` slot or proves anything: beside a script, `with` binds
 from those receipts by call number, in the order the script made the calls
 (`{found: "2.title"}`, the batch's path syntax over its step results), and with
 one call a `{slot}` that `with` leaves out is `1.<slot>`, as a batch of one takes
@@ -650,8 +682,27 @@ the user waiting at settlement, or an arrival the turn has
 joined or a person waiting when the turn takes the words. The words can stand
 while a peer's message waits. Unfilled `{slot}` words never reach the user. The shipped turn says standing
 words and ends with no further model call when the round's only call is the
-single action, batch or script that requested them. See the
+single action, batch or script that requested or returned them. See the
 [turn anatomy](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool).
+
+A script may end the turn in the words it formed. With no `then_say` beside it,
+a script whose returned object carries `say` as text that is not blank offers
+those words, trimmed, as the agent's closing words. The script holds the real
+results as values and its own code checks them, so the same judge settles its
+words by one rule: nothing happened that the script did not account for. They
+need no slot, no complete read and no call, and a script that changed something
+or only read may say them. They stand when it is not a preview; the script
+settled as above (it returned normally and every call it made landed in its
+ledger, with nothing stopped, unknown, partial, waiting or owed); no call is
+marked `irreversible: true`; no arrival or waiting person keeps them; they are not
+blank, no longer than one result page, and carry nothing that reads as a secret;
+and no Stop was raised while they were judged. Only the turn's own script is
+judged: a script run as a batch step or from another script returns `say` as an
+ordinary field. The result carries
+`then_say: {stands: true, words}` or `then_say: {stands: false, because}` as for
+requested words, and `returned` still carries `say`. Braces in the words are said
+as written. `then_say` given beside a script keeps the rules above and wins over
+a returned `say`.
 
 A readable, untainted message from the user waiting in this conversation
 hands an `actions` batch back before its next step, including a read
@@ -675,7 +726,9 @@ always keeping one row (a detail too large for one answer comes clipped); its `n
 `before` and `skip` without naming an anonymous row, covering every match once.
 An exact `id` adds `history`: each obligation's phases in order with their `at`
 and `attempt`, and the outcome's `at`, collected in the read's own checked replay. In a turn an untrusted peer steers, both reads keep to that turn's own conversation: a readable row from another conversation is left out, and an unreadable row, whose conversation cannot be verified, is an anonymous gap without its id or words. Missing storage fails
-without initializing it.
+without initializing it. For repeated work, `record.read` can follow a trace kind in
+commit order with `review_for`. [Work reviews](EXPERIENCE.md#work-reviews) defines page coverage,
+the explicit acknowledgment on `desk.note` and why reading alone never advances it.
 
 `turn.plan {steps:["Read the brief","Make the change","Check the result"]}`
 shows the user a plan for work of several steps they will wait through. Pass
@@ -722,6 +775,20 @@ end move it says `turn.step` once on the live faces' bus, and `turn.plan` when
 its plan moves (no payload); a turn settles its record when its terminal trace
 is persisted, its lifecycle ends or leaves, or its conversation goes.
 
+`turn.assembly {text, surface?, without?}` lets the resident agent read what
+would reach it for an opening in the current conversation. It is the agent's
+own action wherever the agent itself is working; in a conversation with another
+agent or a turn someone else steers it answers `resident_turn_required` and
+reads nothing, and a helper or bot has no such action. The surface
+defaults to `chat`. It uses normal context preparation and returns character
+counts for the persona and its rendered sections, the pins, recall text,
+current facts, packet text, and the turn program's history size. Recall and
+packet text each stop at 12,000 characters and carry their own truncation flag.
+Pass up to 64 exact whole lines or paragraphs in `without`. Each is removed
+from this call's assembled persona in order and reported by zero-based index
+with `found` and `removed`. The read needs no card and the opening earns no
+delivery credit. The calling turn keeps the read in its ordinary records.
+
 `chat.working_memory {text:"…"}` holds one private choice or unspoken plan in
 the serving conversation. The agent reads it in its live context each turn while it is held; the action's
 receipt contains no choice text. The session is transport-bound, never selected
@@ -730,9 +797,17 @@ source refuses it. [Turn anatomy](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-th
 owns delivery and privacy.
 
 `claude.worklog` reads the writer's real `~/.claude/state/claude-worklog.jsonl`
-tail. Missing, unreadable or malformed source
+tail. A shortened summary ends at a word boundary and carries `cut:true` and
+a `read_with` locator. Pass `time` alone, exactly as listed, to read the
+complete entry across the file. A missing or ambiguous timestamp is unavailable.
+Missing, unreadable or malformed source
 returns unavailable with its cause and repair path, never a claim that Claude
 has done no work.
+
+`app {page:"chat"}` reads the selected conversation once for its message count,
+tool folds and saved cards. The count and folds include the same live rows as the
+display. This text read leaves each window’s loaded range alone. Attachment previews
+belong to visual readers. A failed transcript read makes the page incomplete.
 
 `app {page:"chat", item:<conversation id>}` reads saved chat and bridge sessions
 and contact conversation ids through their existing owners; it does not select
@@ -740,6 +815,38 @@ the user's conversation. The [conversation contract](session-conversations.md)
 owns resolution, bounded history and reply eligibility. A failed or incomplete
 read part makes the page `partial` while retaining that part's cause; a readable
 page shell never labels a failed conversation read `ok`.
+
+`chat.search` returns an array in `hits` on every page, including empty pages.
+With a time bound (`after`, `before` or `since`) across conversations, no query and
+no message filter (`role`, `author`, `speaker`, `relay` or `attribution`),
+`mode:"day_digest"` groups matches into one hit per conversation. Otherwise each hit is a
+message with its exact-message locator. This includes reading one conversation
+(`session_id` or `scope`), with or without a time bound, or
+using `role` or `author` with `sort`. `hit_count` counts matching messages before
+grouping. `returned_count` counts rows on this page. Follow `next_call` to continue.
+
+To find who said something, use `speaker` with `owner`, `peer:<id>`, `myself`,
+`helper:<id>` or `unknown`. Only the speaker recorded on that message can match.
+A trusted contact quoting the user remains the speaker of the report.
+`speaker:"owner"` finds the user’s own words. `speaker:"unknown"` finds a
+recorded unknown speaker. Use `attribution:"missing"` without `speaker` or
+`relay` to find messages with no attribution.
+
+`relay` matches every supplied field exactly. Give one or more of `surface`,
+`via`, `contactID` and `conversationID`, with or without `speaker`. For example,
+`relay:{contactID:"abc"}` also finds messages that contact delivered with an
+unknown speaker. With no query, `speaker`, `relay` or `attribution` returns
+messages newest first unless you ask for `sort:"oldest"`.
+
+When a message has recorded `attribution`, its `chat.search` hit shows the same
+evidence as `chat.message`. A read that withholds the words withholds attribution.
+`speaker` identifies who wrote the words, `relay` records how they arrived and
+`evidence` says how the speaker was identified. A known relay can carry an
+unknown speaker. When a contact name resolves, `speaker.peer.name` accompanies
+`speaker.peer.id` and `relay.contactName` accompanies `relay.contactID`, each
+from its own ID. Existing author, authorship and origin fields keep their
+meanings. A message without attribution gains no field. The agent can read
+the same evidence on the [heard experience](EXPERIENCE.md#who-spoke).
 
 Assistant rows from Chat items, `chat.message` and `chat.search` can include
 `based_on`, the turn's outcomes from its retained dispatch receipts
@@ -764,7 +871,7 @@ bridge entity links the seed to the associated memory.
 An unreadable transcript remains a named coverage gap, never proof of absence.
 
 For actions, `preview:true` reports proposed effects without performing them.
-Native preflight checks policy and selected targets. An authored preview passes
+Native preflight decodes the arguments the way the run will (every check the action makes on its arguments refuses a preview too), then checks policy and selected targets. An authored preview passes
 the ability's own admission. An `ability.save` preview runs the save's own parse
 and refuses with the parser's message and line. Registered reads run live when their arguments are
 read-only and serving them preserves read positions, learning and follow-ups.
@@ -790,6 +897,9 @@ meaning, and two targets, a collision or an unresolved name leave the call
 unchanged for admission to refuse. The receipt says what was understood;
 normal validation, Trust and effect gates still judge the bound call.
 Authored calls use the same binding at inspection and execution.
+An action receipt presents the underlying tool's `$.field` as `args.field`,
+using the public argument name and keeping nested fields and list indices.
+The same spelling appears in its remedy and list of argument errors.
 A `why` in args is the agent's own reason: when an action neither declares it nor
 names it as an alias, the shared binder drops it before anything else, so it never
 fills a missing argument or travels on, and the call is not refused for it.
@@ -805,7 +915,11 @@ Approval replay keeps secret characters only in memory under those same bound na
 
 Resolved-action receipts, refusals included, carry one compact `argument_form`
 line rendered from the exact admitted `args_schema`, never a handwritten
-signature. There is no per-turn copy of the catalog. Suggested actions
+signature. When showing a successful script to the model, a successful executed
+or held call can share the previous such call’s byte-identical form for that action
+within the same ledger. The app omits only that repeated field. Failed calls,
+other execution states, action results, continuation arguments and saved receipts
+retain their details. There is no per-turn copy of the catalog. Suggested actions
 list read-only ones first and each names its `effects`, so taking the first
 suggestion never posts, sends or changes anything by accident. An unknown
 action id is read as intent words and ranked by the same checked semantic
@@ -819,6 +933,12 @@ ambiguity, a name not found) and nothing changed, it answers with
 its `remedy` and `try_instead`. An owner's repair remedy,
 and any result after partial work or settlement, keeps the failure shape and its
 effect evidence, so owed repairs still file.
+
+An [ability repair](EXPERIENCE.md#repair-is-owed) on **OWED** needs evidence that the
+failed operation succeeded. A different branch, changed input or missing operation record
+leaves the repair open for judgment. Read the comparison on Home and reconcile earlier effects.
+Never repeat an effect for proof. To release the repair deliberately, use `repair.let_go`
+with its id and a reason.
 
 When a result leaving the door already determines the next call and that call
 is a read, the agent's body makes it. At the shared top-level slot return, an owned
@@ -841,7 +961,9 @@ A refused, `effects:"none"` answer to a call that was itself a read, or an
 result, its notes naming the agent's call and the call it ran as. Otherwise
 every original field and its error verdict stays intact, with the read beside
 it (`TurnEngine+DeterminedReads.swift`). Writes, user decisions and
-terminal results stay as returned. The model sees only results that leave a choice.
+terminal results stay as returned. A Stop that cancels the followed read leaves
+the step its own original result, at the top level and in a script or batch
+step alike, and a batch stops there. The model sees only results that leave a choice.
 
 Inbox cards read through `app {page:"inbox", item:"<card id>"}` with their details
 and answers. Today and Inbox share one resolver, so every spelling of a card's
@@ -849,14 +971,54 @@ id reaches the same Inbox card, and the approval page names resolve to Inbox
 (`AppDoorNames.swift`). Today and Desk open that Inbox item directly; a Desk item of
 its own keeps its own read.
 
-`trace.recent` receipt pages show one line per dispatch, with their coverage
-explicit (`ToolDispatcher+ContextTrace.swift`). Absence from an incomplete
-page proves nothing. A read that its restrictions empty names, in `emptied_by`,
-how many rows in its window each restriction alone shut out, the completed-turn
-selection recomputed without the restriction being counted; a restriction the
-underlying read applied (since, session, receipt_id, kind when pushed into the
-read, and `turn_id` on an exact settled-dispatch read) is reported with
-`matches_without_it:null`. A returned receipt carrying `message_facts` gains
+`trace.recent` rejects blank selectors. An event row lists its available payload
+keys. Requested fields appear in `payload` when present. The selection for one
+row uses the full 8 KiB field budget. If it fits only on a fresh page, that row
+starts the next page. `payload_truncated` marks fields that exceed the per-row
+budget or a withheld nested trace result. A single summary too large to page
+reports an error without advancing the cursor.
+The calls view takes the same conversation filters as receipts, requires one action and returns kept arguments in `calls`.
+For dispatch events across actions, omit the view and select `kind:"tool.dispatch"`.
+Receipt pages show one line per dispatch, with their coverage
+explicit (`ToolDispatcher+ContextTrace.swift`); they never show a dispatch's
+`called`, which only the calls view gives back ([scripts](#scripts)). Absence from an incomplete
+page proves nothing. Receipt matches count before pagination. An offset beyond
+the last match returns an empty page and preserves the match count. A read
+that its restrictions empty names, in `emptied_by`, how many rows in its window
+each restriction alone shut out. The completed turns are selected once for
+the permitted scope. Restrictions applied by storage (since, before, session,
+receipt_id, kind when pushed into the read, and exact `turn_id`) report
+`matches_without_it:null`.
+For a named action or receipts with an explicit `since` and no kind, exact
+turn, receipt ID or completed-turn filter, the source window holds only
+`tool.dispatch` rows. The scanned count, missing rows and filter diagnostics
+describe that window. Names and aliases still match within those rows.
+When bounded, the read applies the session, turn and inclusive `before` cutoff
+before selecting the newest rows. A continuation keeps its time boundary
+and the actual conversation when Trust narrowed the original read. A turn
+restricted to its own conversation gets a refusal if it lacks a conversation
+or requests another one. An empty result requires a completed read of the
+permitted window.
+
+Within one script, the next page of a dated action lookup can reuse up to 256
+matching dispatches from one complete selection. Each page checks access again
+and binds the action, conversation, data root and both time boundaries.
+Detail rows are appended with increasing sequence numbers and can expire.
+A new row within the window advances its highest sequence, even when dated
+earlier. Removal alone lowers the count. The reader checks both in one database
+read before reuse and keeps the original scan count. Receipt views, selections
+with message witnesses and incomplete reads always use the current records.
+Page limits, field selection and read references are applied afresh.
+An event recorded later with an earlier time can still change that window.
+An exact turn miss leaves the candidate lists empty. An exact receipt uses
+the closing dispatch index. When `completed_turns` also applies, a separate
+read selects terminal events in the same scope through the same cutoff.
+Either read can establish incomplete coverage. A later write with an earlier
+timestamp can appear between those reads. For an exact receipt or
+turn showing message facts, the reader can look up later observations of
+those message IDs within the same scope and time boundary. It reports
+incomplete coverage when that additional window reaches its limit.
+A returned receipt carrying `message_facts` gains
 `later_facts` from the later receipts in the same scanned window that carry its
 id: for each fact, the latest observed state when it differs from the send's,
 with its evidence id, `at` and the witnessing `receipt_id`, never the answer's
@@ -923,30 +1085,61 @@ through the shared settings projection, alongside the integration's actions.
 This is the same setting shown on `mac_integration`, with the same authority
 and write checks.
 
-Action discovery gives exact action IDs first priority, then the actions of a
-page or Mac integration the words name whole, then semantic evidence over
-lexical-only matches; each action appears once, and `-<action id>` excludes
-one. Discovery shares ordinary memory's relative standout threshold
+In a search such as `find my Codex sessions`, a standalone leading `find`
+introduces the search. It does not count as a word match or return the search
+action itself. Asking for `find` alone still shows its contract.
+In deliberate searches the full phrase still drives meaning, names and exact IDs.
+Word matching uses memory's English plural handling and skips its common
+function words. This keeps phrases like “on my” from favoring a longer label.
+Action discovery gives exact action IDs first priority, then actions for a
+named contact or helper in order of semantic similarity. A contact name or
+taken conversation label points to the general contact actions and the session
+actions its contact advertises. A shared name gathers the supported actions of
+each matching contact. Only names attached to the Claude Code route also
+identify the Claude worklog. This identifies candidates, never the recipient
+or permission to send. The roster and its host recipes come from one checked read.
+
+Naming just a page or Mac integration brings all its actions forward. With more
+words, only its actions matching those words in the ID or label get that priority.
+Semantic matches come before lexical-only matches. Warning text counts toward
+lexical matches. Each action appears once, and `-<action id>` excludes one.
+Discovery shares ordinary memory's relative standout threshold
 (`ContextSelectionConfiguration.memoryStandoutDeviations`). The default `0.05`
 relevance floor applies to memory selection when fewer than three relevance
 scores are available. Pages rank by meaning with the discovery index and
-threshold. Active authored abilities, enabled skills and current on senses
+threshold. Active authored abilities and current on senses
 share this ranking and appear in
 `actions`, not separate lists. `AppActions+Ranking.swift` owns the order, and
 `AppToolExecutor+DoorReading.swift` the rows a find returns: an exact-id find
 carries the action's `args_schema`, example and `result_schema`. An action that
 declares examples (`examples:` on its `AppAction`, calls it accepts) shows its
-first as `example` and, when it declares several forms, every one in `examples`;
-a refused call's proposed form starts from the one sharing the most supplied
-arguments. A row the
-carries the action's `args_schema`, example and `result_schema` (so do the best match and any
-id the words name), every other row its line and `result_schema`, the line an action's short
-discovery line where it declares one (`brief`: `pane.show`'s names what it shows and points to
-its whole contract and `guide:pane.show`, whose composition craft only the full contract and the
-guide carry), and a row the
-agent has called before carries `gave_back`, the shapes its results had (keys
+first as `example` and, when it declares several forms, every one in `examples`.
+A refused call's proposed form starts from the one sharing the most supplied
+arguments. The best match and any action ID the words name also carry the
+schema and example. Other rows give the line and `result_schema`. An action with
+a `brief` uses that short discovery line. For example, `pane.show` names what it
+shows and points to the full contract and `guide:pane.show` for composition details.
+An action the agent has called before carries `gave_back`, the shapes its results had (keys
 and type names, never values). Known service blockers are saved setup
 verdicts, not network-health checks, and do not change execution admission.
+
+Every action line the door prints (a `find` row, a page's `actions` item, a
+`guide:` read, the reads that come to mind for an ask, the hand's most used
+actions and a refusal that quotes the line) ends with what the action answers,
+as `→ items[{is_directory, name, size_bytes}], has_more`: field names only,
+one level down for a list of rows (a declared object shows its declared
+fields; one only seen shows `{…}`), the declared answer key first
+(alternatives joined by ` / `), then fields holding objects or lists, then the
+rest, about 160 characters with `…` for what is left out
+(`ActionAnswers.swift`). What the action declares comes first (its answer keys
+and its result schema's own fields); the names of the successful answers it
+gave at the door fill in what the declaration leaves out, top level or inside
+a script, single valued, never a preview, a batch receipt or one of the
+agent's own abilities. They are kept per action in `chat/answers.json`: names
+only, identifier shaped, none that reads as a secret, added to and never
+narrowed by a shorter answer, written when they grow, read once and held and
+checked by the same rule when read. A new agent starts with the declared names
+and learns the rest by living.
 
 Discovery requires the checked semantic index and embedder; their failures return
 the source cause and repair, with no word-only search. Lookup, page actions,
@@ -968,7 +1161,7 @@ Page item descriptions live in `AppDoorNames.swift`.
 A saved helper keeps what it learns. A helper at work (its standing session, or a line
 of the agent's commissioned `as` it) keeps a note with `bot.learn {text}`; only the agent writes a note to a helper or clears its
 notebook, with `bot.update {id, fields:{notebook}}` (an empty string clears; a helper
-at work is pointed to `bot.learn`). A note holds up to 600 characters. The notebook
+at work is pointed to `bot.learn`). Writable runs see the enforced 600-character limit. Steered runs see read-only guidance. The notebook
 is whole dated notes on the helper's saved definition, the newest kept within 4,000
 rendered characters, the oldest whole notes dropping. Every note records the run and
 conversation that wrote it; a `bot.learn` note is refused, saying why, when the helper was
@@ -1007,17 +1200,28 @@ The agent's hand is the verbs a hand is born knowing (`AppActions.bornKnowing`) 
 everything the agent's record still holds of what the agent's own mind has done,
 native and authored together, each once, as its `id(args)` form from the
 current admitted schema, the form every receipt's `argument_form` carries.
-What the app runs by itself holds no admitted model and never
-enters the agent's hand: a runner's ability, a part's wake or carried habit, the user's
-tap, a page's own read (a live face's reads among them: read-only, the app's
-authority, only while its page is on screen). One predicate (`TurnTracePersistLane`'s `Deed`) answers
-for the record and for each row as it is written. The record's detail horizon
-is the window: no second number is kept here. A verb the agent stops using
-fades from its hand the next time the hand is drawn.
+Successful direct calls by the model count. An ability the agent calls directly inside a top-level
+`app` script or `actions` batch counts once when both calls close successfully.
+Both receipts must carry the model, belong to the same turn and link the
+child's parent ID to that exact wrapper. Calls the ability makes underneath
+earn no place of their own. Previews, automatic calls and incomplete outcomes
+earn none. This keeps out a runner's ability, a part's wake or carried habit,
+the user's tap and a page's own reads. A live face reads under the app's
+read-only authority only while its page is on screen.
+`TurnTracePersistLane.Deed` recognizes the wrapper and its immediate children
+for both the hand and [carried habits](HABITS.md#learning-a-handling).
+The hand keeps only the action ID. The record's detail horizon is the window.
+The two dozen hand actions the agent has used most, counted once at launch over
+the same record's successful calls with calls inside scripts included, end with
+what they answer, as their action lines do; the hand is drawn once, so these
+stay fixed for the life of the process.
+A verb the agent stops using fades the next time the hand is drawn.
 
 The door reads the record for past deeds through `TurnTracePersistLane.doneVerbs`.
 A failed read is reported and the next request tries again. A successful read completes
-the in-memory set, which also keeps each deed as its row is written. A turn's catalog is
+the in-memory set. A committed direct call updates it immediately. When either
+side of a possible pair closes, the next read checks that turn's committed
+receipts by the same rule as a fresh drawing. A turn's catalog is
 collected once (`modelSchemas`, which the dispatcher serves) and that turn's
 rounds keep it. **Once the door has drawn forms, its tool schema is frozen for
 the process. Abilities added, changed, removed or disabled after launch are
@@ -1064,8 +1268,48 @@ A newborn agent's hand is
 what it was born knowing; an unreadable record, an unread inventory or an
 unrendered verb is traced as `app.hand` and never fails a turn. Checked schemas
 and examples still arrive through discovery. Each turn's context also carries
-the read actions, pages and write call forms the ask touches, ranked as `find`
-ranks them ([ANATOMY_OF_A_TURN §3](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel)).
+the read actions, pages and write call forms the ask touches. They use the same
+index as `find` with stricter evidence for an automatic suggestion. A page's
+`+N more` in this list counts only omitted matches
+([ANATOMY_OF_A_TURN §3](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel)).
+The personal ability list uses that same ranking plus explicit names. It keeps
+relevant last-run problems. An empty list stays out of the turn, while the
+preview still counts abilities that run on their own. A form already in the working set appears
+again only when its row has last-run problem evidence. The volatile catalog
+appendix still carries the current forms and IDs described above.
+The turn's contact glance keeps each name and its Trust and Table grants.
+Full rows cover the sender, contacts named in the message, displayed waking
+or due Desk work, or selected resident-work evidence in the context packet.
+Contacts with delivery limits or current health problems also get full rows.
+The Agents page offers `app {action:"agent.contacts", args:{details:true}}`
+to read the roster with details in one action. See [Agent conversations](agent-communication.md#agent-facing-actions).
+For [local Codex sessions](agent-communication.md#codex-sessions), use
+`codex.sessions` and `codex.read` to identify a chat. `agent.job` starts a
+new Codex chat or takes one turn in `codex_thread`. The separate
+`codex.queue` and `codex.stop` actions address the chat's own client.
+An optional `pickup_by` on the queue asks for a single notice if the
+exact submission is still waiting at the requested time.
+For [local Claude Code sessions](agent-communication.md#claude-code-sessions),
+`claude.sessions` lists live and saved sessions, `claude.read` reads saved
+conversation text, and `claude.send` reaches a loaded session through its
+own inbox. A [live send](agent-communication.md#live-session-jobs) commissions
+a job before dispatch. An observed request for a decision reaches the
+commissioning conversation through that job. Its ending returns once with
+the permitted question, evidence and exact read. An unwatchable or
+unconfirmed send reports the uncertainty through that same return.
+After relaunch the job checks the original turn and resumes observation
+if needed, without sending again. If the watch can no longer establish
+the outcome, the return says sight was lost. Verified delivery remains
+separate from the watch outcome. Read the receipt's `job` with `agent.read`.
+A Claude job with a saved relay result includes its initial `relay_delivery`.
+An unbound job read or cancellation without a peer scope returns
+`conversation_required`. [Job scope](agent-communication.md#jobs) also
+governs waits for the agent's own lines.
+`agent.cancel {job}` stops a live observation or releases
+an unjudged ending. [Judgment](agent-communication.md#ongoing-work) also
+travels with the next act on the commission.
+Use `codex.stop` to withdraw queued input or interrupt a running Codex turn.
+The receipt's `read_with` reads the remote session.
 
 Settings propagate unavailable model/account catalogs, Trust/Slack policy, helper
 definitions, shelf and trigger reads. Thinking levels come only from the selected
@@ -1093,7 +1337,11 @@ capture error rather than presenting the watch as switched off.
 
 `chat.post` reads the current conversation and optional Telegram route before
 posting; `session_id` names another open conversation with the user instead,
-such as one the agent just opened, and anything else under that name refuses. These are bounded recent reads, independent of total transcript size;
+such as one the agent just opened. Preview and execution both check that a named
+session still exists, is open and belongs to a conversation with the user.
+A successful named preview returns `checked_session_id`. Preview leaves the
+default destination unresolved and sends nothing.
+Route reads are bounded recent reads, independent of total transcript size;
 the [conversation contract](session-conversations.md) owns their bounds and
 field-level evidence gaps. A route-read failure stops the post instead of
 substituting another destination. A Telegram route outside the recent tail is
@@ -1127,19 +1375,61 @@ their containing folders without letter case, including destinations not yet pre
 The `mac.look` and `mac.act` action descriptions (`MacActions+Perception.swift`,
 `MacActions+Act.swift`) own the verbs, forms and options; the laws:
 An empty named-app look is a successful observation; it launches nothing and
-creates no window. Acts keep their preconditions.
+creates no window. Acts keep their preconditions, except that an act naming an
+app that is not open opens that app behind, through `mac.go`'s application opening
+(`MacFourVerbs.openApplication`), and acts only once it has landed verified on the
+app's process, by its bundle id, raising it as for a running app; the reply says
+"Opened <app> first" only when the opening launched it, and an opening that fails or
+does not land verified is the act's reply with nothing sent to the app. A resumed
+stopped batch does not reopen its app (`MacFourVerbs+Foreground.swift`,
+`MacFourVerbs+Navigation.swift`).
 A look finds an app by a partial name too; an act takes a running app's exact
 name, bundle id or bundle path, or an installed app's name (`MacAppActGate.swift`). A successful look, menu read or
 windowless look names the app it read and the identity an act takes: its bundle
 id when that alone picks out the read process under the act's rule, otherwise
 that no name picks it out (`MacAppActGate.actingLine`).
+A look and an act take `window`, one of the app's windows by its title (a panel
+such as Fonts), and read or act there instead of its focused window; a missing
+title is answered with the titles on screen. A look's first lines name the app's
+other titled windows ("Also open: …") and which of the app's windows the agent's own
+acts opened ("Windows you opened in this app: …"), held by window number for the
+app's life through tab merges and title changes. A window is the agent's only when it
+appears, during an act by name or by handle or a `mac.go`, in a process the act's input was
+delivered to: a key down, a press or a release (a pointer move or drag does not
+count), a completed accessibility action or window raise, or the app the act
+launched or brought forward; a window of any other process never is. An app
+launched during an act may restore old windows, so the windows it shows are named
+as of unknown origin ("Not known whether you opened: …"), never as the agent's,
+except the one new window of a `mac.go` whose requested document arrived, which is the agent's;
+the look names only what was settled and never says which windows the agent did
+not open. An act that closes a shown window, titled or not, of a process it acted
+in says whose it was: the agent's ("Closed: "Report" (you opened it)"), or not known,
+since what the agent opened before the app started is not held; a window inventory that could not be read
+whole, or an acted process whose window list could not be read, changes nothing
+(`MacOwnWindows.swift`). An act in a named window is by name, or at
+a point of that window's picture: a point lands where the picture shows it, so a
+point on a floating panel over the document goes to the panel, while a key or
+another hand gesture by name lands on the window in front and is refused, and a
+batch of steps takes no window (`MacControl+SemanticLook.swift`,
+`MacFourVerbs+SemanticAct.swift`).
 `mac.go` on an installed `.app` path opens it through the same application
 resolver as a name. An app landing is read from the process the open returned,
 bound before reading, so another process's window is never the landing; a path
 landing also needs that process to own the window read and still run that
 bundle. `verified` and `verification` say whether it landed; activation is
 reported apart as `activation_verified` (`MacFourVerbs+Navigation.swift`,
-`MacControl+SemanticLook.swift`, `MacApplications.swift`).
+`MacControl+SemanticLook.swift`, `MacApplications.swift`). A file or web address
+lands only when it arrives as the receiving app's document, read from the process
+the open returned, whose window alone the reply shows: a file when that app's focused
+or main window's AXDocument is the same file, a web address when the connected
+browser's active tab, read since the request, or else the window's AXDocument or
+AXURL equals it after scheme and host case and a trailing literal slash of the encoded
+path. A redirect, another address or a file whose identity cannot be read stays
+unresolved, never matched; `app_arrived` and `document_arrival` (`arrived`,
+`elsewhere`, `awaiting`, `unreadable`) say the app's and the document's arrival apart
+from activation. The wait goes on while the app is still launching, its window is new
+during this go or the connected browser's tab has not answered; an established window
+that exposes no address ends it at its first read (`MacFourVerbs+DocumentArrival.swift`).
 A requested visual read that fails, or has no capture timestamp, remains
 unavailable with its cause and repair alongside any structural evidence.
 Structural evidence never substitutes for a successful visual observation.
@@ -1154,8 +1444,9 @@ identity and frame; if the captured window changes or cannot be confirmed,
 `mac.point` is speech, not a hand: in a turn the user began (`Turn.askedByUser`),
 it rings one control or spot a look found (`frame_id` with `handle` or `at`)
 with a one-line label, by reads alone. It takes no driver lease, moves no
-pointer, raises no app and types nothing; a stale look, a moved or covered
-control, a secret field or NativeAgent's own window refuses with "look again".
+pointer, raises no app and types nothing; a stale look, a moved, changed or
+covered control (for an image point, by the same rule as an act's image point),
+a secret field or NativeAgent's own window refuses with "look again".
 NativeAgent's own windows stay unseen: to show one of its own controls the agent
 gives `own` with a name from a fixed vocabulary (`OwnControlName`: send, stop,
 trust, the pane's Send/Keep/Close…) instead of a look, and the window process rings
@@ -1167,20 +1458,307 @@ the screen or the rest of the app and no frame `mac.act` or `mac.point` can aim 
 The ring stays until the user clicks, scrolls or switches app, or the agent acts
 or points again; `clear:true` takes it down (`ToolDispatcher+MacPoint.swift`,
 `MacPointMark.swift`, `AgentMark.swift`). The user's mirror lever is "What is
-this?" (⌃⌥⌘W by default, `nativeagent.whatIsThisShortcut`): it sends a turn
-naming the redacted control under the pointer with a picture of that spot,
-and refuses with nothing sent over NativeAgent's own windows, an excluded app
-or while secure input is on (`PointerAsk.swift`, `MacPointerSight.swift`).
+this?" (⌃⌥⌘W by default, `nativeagent.whatIsThisShortcut`). It asks about the
+redacted control under the pointer with a picture of that spot, in the
+conversation selected when the shortcut was pressed. It refuses if a different
+conversation is selected at send. It also refuses over NativeAgent's own
+windows, over an excluded app, or while secure input is on. It checks app
+exclusions before looking and after collecting the pointer details and picture
+(`PointerAsk.swift`, `MacPointerSight.swift`).
 
 Unknown, noneditable or secure focus refuses typing. Point objects take only
 `x` and `y`. An undeclared field in a batch step or its points refuses the batch
 before any act runs. Batch handle steps re-resolve the recorded identity live,
 stop when it cannot be confirmed or the declared effect mismatches, and judge
-each effect from a fresh before-read.
+each effect against the current before-observation. The post-action observation
+supplies the next act's view of that window while the owner, foreground state,
+focus, window geometry, document and frame lifetime still match. A pointer
+move or press travels there first, from where the agent's hand last was, along
+one deterministic minimum-jerk path in 70 to 260 ms, and the on-screen agent
+pointer shows that path; the pointer passes over everything on the way without
+an event, so the user's cursor is not moved by the reach, and a press posts one
+move at its target inside the window it lands in. A hover keeps the cursor at its
+point through its dwell, as a resting hand does, so a menu item stays lit and opens
+its submenu and a tip can show; the user's cursor comes back when the dwell ends
+([event-mac-control.md](designs/event-mac-control.md#the-pointer-travels)).
+Pointer input rechecks the live window and any named accessibility target at the
+point of emission. A gesture in flight belongs to its press: once a button is down,
+the moves it carries and a plain release go where the press went and are not checked
+again (the menu a right-click opens does not obstruct its own release), and a drop's
+release is checked against what lies under it, with what the press raised (its menu,
+its drag image) set aside. A gesture stopped before its release lets the button go
+where it was pressed, so a refused or stopped drop drops nothing. A drop is let go
+once the app shows its drag in flight, so a busy app does not take the release for
+a click. A drag pressed on a window's title text takes the window by the nearest
+open part of its title bar, keeping the asked travel. A system layer above the window (the Dock's full-display
+window, the menu bar) is an obstruction only where input at that place reaches
+it. A point that another window covers while its own window is in the
+background is refused as `needs_front`: a pointer lands on whatever is on top,
+so the reply says the act needs the screen and names `front:true`; a point
+covered while its window is in front stays `target_point_obstructed`. A drag
+checks live obstructions and secure controls. A drag may drop into another
+on-screen window of the same app named by that window's title; that window is
+not raised, and the drag goes ahead while either of its two windows is the app's
+focused window with the app in front. A drop on a window lands on its open ground,
+never on an item inside it nor where another window covers it. An image point
+on a control the look recognized (its role and label read back at that point)
+is judged at each input, the wheel of a scroll included and after the act's own
+earlier steps too: the same control in the same frame goes ahead; anything else is
+refused (`stale_frame`), naming what is there now and, when exactly one readable
+control like it stands elsewhere in the window and a hit test at its center finds
+it, where it is now (`"Play" moved to screen point 420,310: act there or look
+again`). The point is never moved to follow it. A point where the look recognized
+no control (a canvas, an unread surface) stays a coordinate
+(`MacImageCapture+Provenance.swift`). An image point
+takes a scroll like any pointer verb, the wheel turning over that point. A
+triple_click is three clicks at one point, as a person selects a line or
+paragraph, and a double or triple click is judged by the text it selects once
+the selection has the gesture's shape (a word, a whole paragraph). A window's
+tabs read by their names, as a person reads them, and a tab is pressed by its
+name: macOS window tabs take no synthetic click. A press whose name matches
+several controls asks among those controls alone, and a key's effect includes
+its window's title changing, as a page loads. A type into a web page's field
+goes by real keystrokes, as a page hears only those, and typed text the app
+recased (auto-capitalization) reads as arrived once the field changed; a field already holding the
+text in another case is still typed. A chord presses its modifier keys
+around its key, as a person does, so cmd+tab switches apps. The front is where the
+keys go: a system panel raised above the windows that holds the keyboard (Spotlight,
+an open menu-bar panel) is the front a look reads and typed keys bind to, and typed
+keys go on while the same window holds the focus and its document, however the window
+moves or grows (as Spotlight's results do). A point
+on a whole-desktop picture that falls on the menu bar or on a Dock item stands as
+the screen shows it where the picture showed no window there, so a click there lands
+as a person's does, even when the app in front shows no window (its window minimized,
+restored from the Dock); where the picture showed a window and chrome now lies over
+the point, it is refused as `window_drifted`, naming what covers it, when input there
+would reach a process other than that window's owner, and is judged as any image
+point when it still reaches the owner; a
+point on a Dock icon follows that icon where it is now when the Dock has shifted, and is
+refused when the icon is gone; and its answer reads back: an app come forward, a window back on screen, a menu or panel
+opened or closed. A whole-desktop picture shows the system's own surfaces (the menu
+bar, the Dock, Mission Control) as the screen does, and Mission Control's window
+thumbnails show when they are drawn too small to read (under 0.3 pixels per point
+of the window's content) or when none of the windows they could be holds a secret
+field; a
+click on a thumbnail lands as a person's does. An arrow or
+function key carries the Fn and keypad flags a keyboard sends, so system shortcuts
+such as Mission Control answer. A key's effect, or a click's on the window's own title-bar buttons, includes its window
+minimizing, entering or leaving full screen, moving or resizing. A key, sent to a
+focused window or to a focused element alone (a menu-bar panel), is answered by the
+first change it makes: those window effects, another app or window coming forward
+(as a double-click's is), or the focus, the focused element's value or its selection
+moving, which is said as observed (`verification` `not_required`, `verification_scope`
+`readout_only`), never as the effect asked for verified, and is not counted as a
+verified effect of repeated keys. A change is two successful reads that differ; a
+failed read never counts, and a field's value is read only once its role and subrole
+read as not secure. A key that changes none of them waits at most a second
+(`MacControl+HandGestures.swift`, `MacFocusAnswer.swift`). A window's picture shows the app's own pop-ups over it (a list, a menu), as a
+person sees them, and a point in one is a point on what the picture showed; a
+click on a pop-up's item waits for the pop-up to close before the after-look, so
+the reading shows what the item did; letters typed while the app's menu is open go
+to the menu as type-ahead, with no text field asked for. A
+drag from an image point may end beyond the picture, as a person drags a
+window's corner or title past its edge; its release over the window it moved or
+resized is the drag's own and is not judged again. A named
+click on a thing that offers no press is done by hand at the thing, and a named
+open in the window in front is a double-click by hand, as a person clicks what
+they see; a double-click waits, for at most a second, for the window or app it
+opens to come forward before it is judged. Neither needs a readable enabled state:
+the app itself ignores a click on what is disabled. A thing drawn by another
+process inside the window, such as a file in an Open panel, is under the pointer
+when the hit test stops at the view that holds it and the point is inside it. Matches of one name nested
+one inside another, such as a row and the text written in it, are one thing,
+and the act goes to the innermost. With no window, a menu path goes to the app
+that owns the menu bar. The reading of a focused text shows what is selected in
+it. A key
+burst uses its initial observation to establish attention, checks focus after
+keyboard clearance, and observes once at the end or when a change stops it.
+An act's result says what the body saw after the input, in `detail.saw`:
+`changed` (the window changed, and the words show what it now shows),
+`unchanged` ("Nothing in the window's reading changed."), `elsewhere` (another
+window is in front, and the words name it) or `now` (there was no earlier look
+to compare). What was seen is the act's answer: the act is `acted` and ok.
+An accessibility action that was sent but answered with an error, as a panel
+drawn by another process does, is judged the same way: if the window changed
+or another came to the front, the act is `acted` and ok. Input that may or may not have gone out, or input after which the window
+could not be read, is `outcome_unknown`, and so are the held doubts below. A declared expectation (`after`, the
+exact typed text, a save panel's placement, an answer readout) is judged apart
+in `detail.expectation`: `met`, `unmet` (`acted_mismatch`) or `unread`, which
+leaves a seen act ok with one sentence naming the check that could not be read.
+Typed text that reads unchanged or different (`text_unchanged`,
+`text_differs`) and an unread or unchanged answer (`answer_unreadable`,
+`answer_unchanged`) keep their verdicts and stay unknown. In a batch, unconfirmed keys, typing
+and clicks name the dispatched input and what to inspect before repeating it,
+both per step and in the batch message.
+For literal typing and a completed burst of printable keys without `after`,
+the same focused editor can verify the insertion. Its complete value must
+match the prior text with the characters inserted at the caret or replacing
+the selection. A burst reads the value and selection at keyboard focus
+before input and makes one final comparison. It reports the match without
+quoting the insertion.
+
+One top-level `after` judges a single act, all `steps` or all repetitions
+after the last input. When the task explicitly requests `front:true`, the app
+comes forward before the act and `after` runs before foreground restoration.
+With a top-level `handle`, omit `front:true` because the foreground retry
+cannot carry the condition. An `after` object excludes `again:true`; the plain text `after` takes it. `after` excludes native surface
+targets. A step carries no `after` of its own; its `until` is a wait (below).
+A refusal or mismatch still stops the movement.
+The easy form is plain text: `after: "Saved"` means that text is on the window
+the act was admitted for, after the act; a number is turned into its text at the
+door, before anything keeps it. With a top-level `handle` that window is the
+handle's look's window; an act whose admission names no window (a named or key
+act on the app) takes it from a read of the app before anything is sent. A window
+that cannot be established refuses `after_target_unavailable`, nothing sent.
+Inside the act and before any restoration the body waits for the text on that
+window as `mac.wait` does, up to two seconds: `met` (showing the view that
+matched and its `frame_id`) or `unmet` (`MacFourVerbs+WorkspaceControl.swift`,
+`judgingAct`). If that window is gone or another window of the app is selected,
+the expectation is `unread`, neither met nor unmet, and a blind last read gives
+no `frame_id`. Text matches only what the window itself shows (its title,
+labels, values and static text as the reader saw them), never words the reader
+writes around them. Expected text that contains text the same call types (its
+`text` or any step's) is called "the typed text" in every result, record and
+trace, and text that is itself secret- or OTP-shaped is withheld. A takeover's
+remedy for an act with a plain `after` or a step's `until` carries no
+`next_call`: send the original call again.
+Every other form of `after`, and everything about `cleanup`, `again`, `front`,
+frame ids, handles, targets, secrecy and identity, is admitted, refused and
+judged as it was before the plain form: an `after` object the body cannot read
+refuses the act with nothing sent.
+For `after: {expect: "text", text}`, write the complete expected text plainly
+(on one type into a `handle` that replaces, `after: {expect: "text"}` alone expects the text typed; on any other act, a type at the keyboard focus (which inserts at the caret; cmd+a first replaces there, and a select-all waits for the app to apply it before it is judged, as a key whose window change has not shown yet waits for its window to close or its sheet to come or go) or with `steps`, it is refused as a bad argument before anything runs);
+`value` takes its lowercase SHA-256 instead. Omit `target` for the editor with keyboard focus
+at the end, or name an editor or readout handle from the same look. A match
+verifies the whole movement even when individual inputs were unconfirmed.
+A different reading gives `acted_mismatch`. An unavailable reading gives
+`expectation: unread` whether or not the act was seen: a seen act stays ok and says the check could not be
+read. With `cleanup` declared that rule does not apply: an unread check fails the
+act as before the plain form, and cleanup runs as it did. The verdict names the location and the readable result
+is in `answer.value`. Missing enabled state does not prevent a read. When
+the label is unreadable, the look must show the complete editor value
+byte for byte. A value equal to the declaration is not a secret from the agent:
+when the description is the only attribute that could not be read, the
+comparison reads the real value even where the shape rule withholds it, and a
+match returns it in `answer.value`; a different value withheld that way gives
+`acted_mismatch` saying the reading is withheld, and is published nowhere. That
+read is never made when the title, help, placeholder, caption or a nearby label
+names a secret, for any other withheld shape, or for a text restore. A field
+secret by what it is (a secure role or subrole, a secret entry or record, a
+withheld label, an unread title, caption or subrole) is never compared and
+its expectation stays unread. Only a single exact
+handle type/replace can add `cleanup: {verb: "restore_text", when: "mismatch"}`.
+Restoration requires an observed mismatch on the acted field while it still
+holds the write. Name that handle in `after.target` to check it even when focus
+moves elsewhere. Stop skips cleanup.
+
+When an image-targeted act or thin accessibility leaves the result dependent on
+sight, or no check of the effect was met, the result can carry a masked crop in
+`detail.result_image` and its delivery verdict in `detail.pixels`. The result
+names the picture in one clause: its ID, its size, the screen area it covers,
+and its pixels per point only when that is not one. How a picture's pixels map
+to the screen, and that `reply.attach {image}` shows one to the user, is said
+once in the act's description. Every act
+result names the latest look in `detail.frame_id`. In a script, an act whose
+outcome is unknown throws `outcome_unknown` with unknown effects, never
+a failure with none. Such a call has still answered: any call that ran
+(`execution: executed` or `attempted`) with its outcome unknown throws with
+`answer`, what it returned (for an act, its text with the look taken after the
+movement, and its detail), on the caught `AppError` and in an uncaught script
+error as `error.answer`. It is the host's own receipt of that call, never
+fetched again, and it is redacted and paged with the rest of the script's
+result; a call that did not run (refused, blocked, held, previewed) carries
+none. When the act's look was taken, its words say the window as it is now is
+in the answer instead of sending the agent to `mac.look`. A batch
+carries the crop from its latest step that needed visual evidence and names
+that step in the delivery verdict. Comparable masked images can identify the
+changed area and its surroundings. When a change cannot be localized, the
+picture can show the aimed area or the available window view. When the
+before and after pictures the act already took compare, the result says in
+words how large an area clearly changed and where its nearest clear change is
+from the act's point: at it, just beside it (within 64 points, naming the
+side), or elsewhere in the window. A difference too faint to be a clear change
+is named as no clear change with its area; when no sample differs it says no
+difference was detected in the picture at the sampled resolution, never that
+the window is unchanged. The same reading is in `detail.picture_change`
+(`changed`, `changed_area` or `faint_area` in screen points, `nearest_change`,
+`relation`), and the attached picture is cropped to the whole changed area;
+the change is evidence to read, not a target, and pointing into that picture
+goes through the picture's own checks. When a stopped batch's later look
+replaces the picture, the interrupted step's own comparison is kept. No capture
+is added for it. Mechanical evidence of the declared effect needs no
+attachment.
+Screen Recording, window identity and the normal masking checks govern the
+picture. Visual evidence by itself never meets a declared expectation: a
+changed picture is evidence beside the receipt, never its verification.
+A drag of a named element the accessibility reading identifies says how its
+frame moved between the look before and the look after ("It moved 84 right,
+12 down; still selected."), with both frames in `detail.dragged`; a drag whose
+input stopped after the button went down reports the same beside its failure,
+and a batch carries each step's drag in `detail.dragged` as a list naming its
+step. A move too large to count says only that it moved.
+Result images take an explicit image ID for pointing and leave the session's
+implicit look image in place. A stopped batch preserves that original image
+identity for its remaining implicit points. A handle step without `frame_id` is
+read on the latest look when its call is admitted and is recorded without that
+look, so an identical call resumes after the step that went out instead of
+sending it again. Its remaining handle steps are read on the latest look then,
+when that look is of the window the stopped batch recorded (same app process,
+kind, title and document); any other window refuses them with nothing sent. A
+call that is refused before any step leaves a stopped batch as it was.
 A batch holds every look and image its steps name before step one; one no
 longer held refuses the whole batch with nothing sent, and live geometry is
-still checked before each emission. A batch that ran every step reports its
-execution and its effect apart: any step whose effect is unconfirmed makes it
+still checked before each emission. Waiting is part of a movement: any step may
+carry `until: "<text>"` (`within` seconds, default 5, at most 15, and only
+beside a nonblank `until`; a blank `until` or a `within` without one refuses the
+act with nothing sent; a step's wait is short because the act holds the hand
+while it waits, so a longer value waits 15 seconds and its timeout names
+`mac.wait`, which holds no hand), and after that step's input the body waits, by
+the same event-paced wait as `mac.wait` (`MacFourVerbs+Wait.swift`), until the
+text is on the movement's window, then runs the next step. A movement holds one
+window: the window of its last sighting, or else the window of the wait's own
+first read; if that window closes or another window of the app is selected, the
+wait ends `window_changed`, the flow stops there and later steps are not run.
+`{verb: "wait", until, within?}` is a step that only waits and takes nothing
+else: without `until` the whole act is refused with nothing run; `sleep`,
+`pause` and `delay` are not steps, and their refusal points at that form or
+`mac.wait`. The wait ends at once on Stop, a hand-back, the person's own
+input (the driver's input generation moving) or the turn's cancellation. One
+absolute deadline, taken once when the wait begins, covers its signal pacing
+and every read, the first included: no read starts after it, each read ends by
+it (a browser's renderer admission and a picture's secret-field inspection
+included), a text wait's signalled change is read before it passes, and a wait
+for quiet keeps its settling interval. What a completed read shows is judged
+as read; a read that ends blind at the deadline reports the window unread,
+never an earlier sighting. It ends before what is
+left of the act's time with the settlement reserve outside it, so its receipt
+always settles. The window it last read is the act's
+current evidence and picture; when that last read is blind, so is the result,
+and it publishes no earlier `frame_id`. Text not seen in time stops
+the movement there like any stopped flow, with the window as it is and the step
+that waited; done steps are reported done, and a resumed flow waits again for
+the last kept step's text before the next step is looked for. The act's
+deadline grows by the waits its steps declare, to at most 180 seconds. Awaited
+text that contains text the call types is called "the typed text", and an OTP-
+or secret-shaped value is withheld. A movement stopped at a wait, or whose
+expectation was not met, says `effects: occurred` only when every step was seen
+and input left the hand (events emitted or accessibility delivered); a write the
+field already held sends nothing and is not `occurred`. A step's
+`within` is kept in the flow's record as declared (up to 60), so a flow stopped
+under an earlier build is still recognised and nothing is sent again. A step
+seen after its input is done (`verification: not_required`), its own operation
+record (a standalone act's too) settles so at that verdict, before any declared result judges the reply,
+and the flow goes on; a settlement that fails is carried as
+`operation_record_error` in the step's and the batch's result; a step whose effect stays unconfirmed
+(no read after it, or a held doubt about typed text or an answer) stops the
+flow there (`step_unconfirmed`) with the window as it is, before any later step
+runs, and a resumed flow stops the same way at every kept unconfirmed step that
+is not the last. Whether Return follows a write is judged on the next step that
+sends input, past any wait-only step, so an inserted wait never turns a refused
+background write into an allowed one. A batch that
+ran every step reports its
+execution and its effect apart. Without a declared result, a last or kept step
+whose effect is unconfirmed makes it
 `status: outcome_unknown`, `execution: executed`, `verification: unverified`,
 naming `first_unverified_step`; an absent optional step is skipped, never
 counted complete (`steps_skipped`); in a door batch, as one unverified act, it blocks
@@ -1197,7 +1775,8 @@ when input already went out it adds that the input was not sent again and the
 state must be established before acting again. The dispatch receipt of every
 `mac.act` keeps a compact `verdict`, read from the final result after its
 outcome projection (deadline and continuation refusals included): reason,
-status, verification, world, effects, the given app, handle, frame or image and
+status, verification, what was seen (`saw`), how a declared expectation was
+judged (`expectation`), world, effects, the given app, handle, frame or image and
 target, and the step and event counts, each a redacted scalar of at most 160
 bytes, kept inside the receipt's bound (`MacFourVerbs+Act.swift`,
 `MacFourVerbs+Batches.swift`, `ChatToolDispatchTracer+MacActVerdict.swift`).
@@ -1206,13 +1785,14 @@ control additions or removals as evidence. AX truncation and omitted affordances
 each make that coverage incomplete. An affordance cap alone leaves independent
 modal and readout evidence available. Readout evidence keeps each element's
 identity through the comparison, even when another readout displays the same words.
-A change outside the acted control verifies nothing on its own: an exact handle
-act establishes its effect where it lives by naming one other readout from its own
-look as where its answer arrives (`after: {expect: "answer", target}`); a
+A change outside the acted control verifies nothing on its own. An act,
+sequence or burst can name one other readout from its own look as where
+its answer arrives (`after: {expect: "answer", target}`). A
 structured look lists the handles of readouts eligible for this in
-`controls.readouts`. That readout's native element is held before emission and
+`detail.controls.readouts`. A label such as `display` cannot stand in for a handle.
+That readout's native element is held before emission and
 read again after, within the act's own budget, with every app notification
-judged; its change verifies the act. The receipt returns the new reading only as
+judged. Its change verifies the movement. The receipt returns the new reading only as
 `answer.value`, which retained records keep redacted, and its verdict sentence
 never quotes readout text. A secret, withheld or unreadable readout is refused
 before anything is touched (`MacControl+ActAnswer.swift`). A handle scroll is
@@ -1282,7 +1862,10 @@ or per-session active-tools store. Installed schema updates apply next turn.
 `ToolNameAliases` binds current internal executors to app actions and translates
 only their declared public/internal argument names; [`ToolNameAliases.canonical`](../Modules/NativeAgentCore/Sources/DeskCore/ToolRegistry/ToolNameAliases.swift)
 is the single name declaration. Retired tool-call names, action spellings and
-discovery/load names are unknown calls. Argument interpretation belongs to the
+discovery/load names are unknown calls, except the action spellings
+`ToolNameAliases.retiredActions` still names: `mind.pin_concern` answers as
+`mind.care`, the agent moving a care of its own
+([Subconscious](SUBCONSCIOUS.md#a-thought-about-a-care)). Argument interpretation belongs to the
 shared action binding described above; provider-safe wire names remain a
 separate transport encoding.
 
@@ -1297,7 +1880,10 @@ wire boundary, before the host adds session and execution metadata. An unavailab
 unreadable contract refuses execution. Runtime-supplied public fields are declared
 by the receiving schema too. Folding an action does not add a second input
 contract; authored wakes receive `input.wake`, and native actions they reach
-still check their own args.
+still check their own args. A resident part returning `needs_me` on
+[`held`](skill_manifest_spec.md#wake-signals) asks for judgment once per
+delivery through an owed `body` happening. The run's peer provenance
+travels with the request, which grants no authority.
 
 Contact reads retain unavailable state and its cause; a failed peer read never
 becomes an empty directory or an old contact binding. If an effect committed
@@ -1329,6 +1915,9 @@ provider selection.
   selection, paging, source receipt and failure codes are declared by its
   action (`BrowserActions.swift`, `ReadPageArgs.swift`) and served by the
   research fetch (`ResearchFetchRecord.swift`).
+  The source receipt records the read. Pruning runs separately. Only an
+  outstanding pruning failure adds `receipt_retention` to the live answer,
+  with its cause and remedy. A successful pass clears it.
   A web read reports the whole text only when both transfer and extraction
   are complete and the selection returns everything retained.
   Stop releases the fetch immediately even while synchronous DNS is outstanding;
@@ -1355,6 +1944,30 @@ provider selection.
 - `maps.search` and `maps.route` declare their query split, steps and timing
   in `ToolDispatcher+MacIntegration.swift`; route timing states
   `traffic:"not_included"` and never claims a traffic-aware ETA.
+- `persona.write {kind, content}` returns `content_digest`, the SHA-256 of the words
+  it committed. `persona.read {kind}` returns `content_digest`, the SHA-256 of the
+  words it read, alongside `content` and `size_bytes`; `persona.doc {doc}` reads
+  SOUL, USER, AGENTS, VOICE, GROWTH, MEMORY or `surface:<surface>` the same way.
+  The self is what the agent holds in mind, and it lives nowhere else
+  ([the self](AGENT_IS_THE_APP.md#the-self)): a write, append or rest is one
+  change in mind, and no result carries a `path`. USER is the agent's picture of the
+  user; it comes from pinned memories, and these verbs do not write it.
+  `persona.append {kind, title, content, from}` takes optional `from`, the ids of
+  memories the section takes into mind; they leave recall as graduated and the
+  result adds `held_from` (the ids that graduated) and, when any stayed recalled,
+  `still_recalled` (`{id, why}`). An id not recalled now refuses with
+  `memory_not_recalled` and changes nothing. `persona.rest {kind, passage, because}`
+  rests one paragraph, or consecutive paragraphs, exactly as held: they leave mind
+  and become one memory, still recalled. It returns `status:"rested"`, `memory_id`,
+  `held_since`, `content_digest` and `bytes_rested`; it refuses with
+  `passage_empty`, `passage_not_held`, `passage_held_more_than_once`,
+  `passage_rest_unfinished` (an earlier rest saved part of it; rest that part
+  first) or `passage_not_kept` (memory does not keep it), changing nothing, and
+  fails with `passage_rest_pending` while memory has not finished admitting it or
+  `passage_still_held` when the document changed underneath (the memory is kept
+  and the passage stays held; a retry rests into it). A rested GROWTH line REM
+  approved is not offered again. Resting is not removing
+  ([the self](AGENT_IS_THE_APP.md#the-self)).
 - Grow executable abilities with `ability.save`; `ability.enable` keeps a draft
   or turns an ability back on. Run it as `authored.<id>` or its declared
   `face.action`; read it with `ability.read`. A part whose header declares
@@ -1377,9 +1990,11 @@ provider selection.
   catalog's shipped ids and `native-` are reserved for new parts; installed
   shipped abilities can be revised through normal admission. Turn records are
   a separate kind. Future shipped parts use `native-`. See the
-  [manifest spec](skill_manifest_spec.md).
-- Skills are built-in guidance, found and read through `ability.list` and
-  `ability.read`; they never run. Executable authored work is an ability.
+  [manifest spec](skill_manifest_spec.md). A [practice note](HABITS.md#h3--keep-what-repeats-not-what-happened-once)
+  can name active authored abilities whose current versions completed the same
+  consecutive calls. A familiar read sequence can match a whole run, and a distinctive
+  opening can bring one ability to mind while work remains. The agent decides whether
+  to reuse it, keep a sibling or continue by hand. A match never runs an action.
 - A line of the agent's own (`agent.job {agent:"self"}`) is shaped at birth
   through the same action, no other door: `as` a saved helper (its words and
   pinned model, the agent's whole turn with that helper at work, a fresh
@@ -1421,6 +2036,26 @@ answers never ranks below that seed's class (send stays send, irreversible stays
 integration switch gates it as the native verb's did: before any card, at preview and at the part's run, with the user's inline grant request;
 a verb that reads the user's files with no app switch over them needs admitted Full Mac and is refused without a card.
 
+The Memories page and `memories.search` include [what my hands learned](MEMORY_SYSTEM_MAP.md#what-my-hands-learned).
+Read the item's `memory:hands-…` key on `page:"memories"` for the actions behind it.
+`memory.forget` accepts that key or its `hands-…` ID. These items have no pin or rewrite action.
+An explicit `page.show` or `pane.show` bypasses learned restraint and leaves the existing host and user holds in force.
+
+`memory.rewrite` takes an `id` and can change `text`, `pinned`, `restore`, `roots`
+or `context_topics`. On a correction, instruction or preference, `context_topics`
+replaces the whole set with up to eight phrases of 1–120 characters each.
+An empty list clears the scope. Omit the field to keep the current topics.
+The receipt returns the saved `context_topics` when the field is supplied.
+A rewrite of the same set writes nothing when there are no other changes.
+The receipt's `effects` is `occurred` when the memory changed and `none` when
+nothing was written; a committed `memory.forget` answers `effects: occurred` with its `id`.
+Topic equality ignores order and case. The first spelling of a repeated phrase is kept.
+A peer-steered turn cannot restate topics. Saving the same words with
+`memory.commit` merges topics into the kept set, with the kept topics first.
+The [memory commit receipt](MEMORY_SYSTEM_MAP.md#writing-memories) reports which
+supplied topics fit, which replacements landed and whether the saved memory
+awaits vector admission or is archived.
+
 ## Scripts
 
 `AppScriptRunner` binds the door to [`OwnedProgramRunner`](../Modules/NativeAgentCore/Sources/SenseCore/AuthoredCapabilities/OwnedProgramRunner.swift) for fresh JavaScriptCore execution with
@@ -1439,12 +2074,107 @@ Script composition has no effect class of its own: each nested call reaches
 admission with its own class and the held request ceiling. Read-only requests
 can compose reads; any write, send or destructive step is refused before it runs.
 Each write retains its gates and receipt. A refused call throws `AppError`,
-which the code can catch. A call that raises an approval card, like
+which the code can catch. When a top-level `app` script (not a script inside
+a batch, an ability or a part) ends on a `TypeError` of its own code after calls landed, its
+result can carry up to six entries in `answered`. Each distinct landed action gives
+field names for its answer in this run. A successful read of a held observation
+counts within those six, keyed by `result.page` and its handle, with the source's
+coverage. Its fields come only from the page the script received, after checking
+the same authority and observation again in the script that received it.
+A typical field list is `items[{name, size_bytes, …}], has_more`. A declared answer key comes first
+only if it is among that answer's safe field names. Nothing remembered fills it, and a call
+whose answer holds a redaction anywhere is left out. If every call was a successful read
+and the script changed nothing, the generic recovery instruction points to up to six
+still-authorized observations by call number, `result.page` handle and original coverage.
+Specific remedies, including those for approvals and uncertain effects, take precedence.
+A call that raises an approval card, like
 `card.request`, is held for the user: the script stops there with the card's
 pending receipt. What Full Mac runs without a card, and what still asks or stays
 the user's, is stated under [authority and receipts](#authority-and-receipts).
 Home may be read;
 use named actions for its items. Secret arguments still require a single action.
+
+A script that did the work and checked it returns `{say: "<the answer>"}` to end
+the turn in its own words, judged as described beside `then_say`: when they stand
+they are said and the turn closes with no further model round; otherwise the
+result comes back to the agent with `then_say.because`.
+
+Object answers from the app door in scripts, saved abilities and parts carry
+`form`. `form.covers` names the answer's field and `form.value` is that same value:
+the action's declared answer key, the first group after the arrow in its action line,
+when the answer holds it; otherwise the one plainly named field of the answer that holds
+its rows (a non-empty list of objects), leaving out receipt, paging, coverage and part-run fields. When no declared key
+is present and no such field or several stand, `form.covers` is null and `form.value`
+the whole answer. Coverage and `r.more()` read the same way for either key; only a
+declared key has a declared whole-by-nature verdict. For the supplied arguments, `form.complete`
+is `true` when the owner confirms the value is whole, `false` with `form.why`
+when the owner reports a cut or more remains, and `null` with `form.why` when
+the owner gives no verdict. An owner confirms it in the answer's own markers,
+or in its action's declaration for an answer that is whole by nature (a time
+reading, a returned id) or whole unless named fields of that answer say
+otherwise (a helper's read when its status is ok and no further cursor is given). When the owner marks the cause, `form.why` names it:
+the field that was cut, bytes dropped at retention, a limit reached, items left
+out or the gaps its coverage lists. `form.next` is null unless a declared read has
+owner evidence of more of the same answer and different arguments for another
+read of the same action. In that case, `r.more()` makes the call through the usual gates
+and limits. Both properties are non-enumerable. The handover computes the
+form on live and replayed calls. Serialized answers, receipts and journals omit it.
+
+A call the agent made that landed is a value it keeps. The closing `tool.dispatch`
+record of one action's call, top level or inside a script or batch, keeps `called`:
+the call's own arguments exactly, written only when the call landed (not a preview,
+not automatic), no redactor would alter them, its action declares no secret argument
+and writes no credential, and they fit 16 KiB; otherwise the call is not a value.
+`trace.calls {action, limit?, before?, scope?, session_id?}` gives them back newest first as `{action, args, at}`
+(limit 1 by default, at most 20), with `why` when none is kept. A call made earlier
+in the same turn is already there. Calls span all conversations by default.
+Use scope "conversation" for the verified calling conversation or name one
+with session_id. A scoped read without a verifiable conversation fails.
+The conversation and the inclusive `before` cutoff apply before the limit. Calls remain unavailable under untrusted steering.
+`app.past(action)` in a script is the newest kept call, an ordinary nested
+`trace.calls` call, and throws `AppError` when none is kept; `app.past(action, n)`
+is an array of up to `n`. Each call value, wherever a `trace.calls` answer reaches
+script code, carries a non-enumerable `again(changes)` that makes
+`app.call(action, {...args, ...changes})` under the ordinary gates, cards and
+receipts: it grants nothing, and serialized answers, receipts and journals omit it
+as they omit `form`. A turn an untrusted voice steers gets no past calls: they can
+hold the user's words.
+
+Each successful read-only call in a live top-level script, including `app.read`
+and `app.find`, leaves an entry in the script receipt's `observations` even if
+later code throws. Match `n` to `calls`. Each new read has its own short
+`result_handle`, `observed_at`, `coverage`, byte count and one-line `shape`,
+written as an action line's answer is (`items[{name, …}], has_more`), or as a
+type and count when the answer is not an object with named fields. The same
+ordering as `answered` keeps a primary list such as `traces` ahead of
+bookkeeping fields in the one-line budget.
+Calling the source again always runs it and keeps the two answers separate.
+
+In another script this turn, use the handle from the receipt.
+
+```js
+const before = app.result.page({result_handle: "oa12b34-1"})
+return [before.held.observed_at, before.value.record.title]
+```
+
+`value` is the original structured script answer with the door's masking and
+redaction. `source_call` gives the redacted call and arguments. Add
+`select:"record.title"` for `selected` or `page:0` for sections. The usual
+`query`, `pages`, `raw` and `next_call.input.args` rules apply within the same
+script scope. Paging cannot complete a partial or clipped source. Reuse is
+marked `held` with the original handle, time and coverage. It creates no new
+observation, proves no closing words, grants no authority and supplies no
+current version check. A write still meets the live gates and version check.
+
+Only live top-level scripts in the same turn under the same authority,
+steering and audience can use these names. If a script adds a steering
+source, its receipt withholds new handles from before that change and gives
+the reason in `not_held`. Reads made under the final sources keep their
+handles. These names expire at settlement or process loss. The turn keeps up to 256 whole observations and 8 MiB of
+encoded answers and calls. The entry that needs room lists oldest names
+released in `dropped`. An answer too large to keep whole, or one that cannot
+be held safely, says why in `not_held`. An unavailable name refuses without
+calling the source.
 
 `setting.set` takes `setting`, `value` and optional `because`. The Settings rows for
 the agent's mind say the agent can set them both ways; they need no quoted request
@@ -1452,7 +2182,7 @@ or Trust posture. The agent can also set `settings.sidebar_hidden` (Boolean) and
 `personality.user_name` (1 to 80 characters after trimming, without control
 characters) without a quoted request or card. The sidebar follows the saved
 value live. The preferred name updates `memory/profile.json.userName` and
-preserves Desk's existing name for matching waits on the user.
+preserves earlier names for exact matches on existing Desk waits.
 For other settings below Full Mac, a turn the user started
 runs on its ask; any other model turn's `because` quotes at least three words
 of the user's or trusted agent's request, unless restoring the agent's previous
@@ -1488,7 +2218,7 @@ Program returns stay whole until the shared
 [result boundary](ANATOMY_OF_A_TURN.md#5-the-model-answers-or-requests-a-tool) retains and bounds the
 model view; a program receives each step's whole answer, and each journaled
 step's answer stays in the private journal ([receipts](#authority-and-receipts)).
-A long result names its `result_handle` and `next_call`; `result.page` pages,
+A long provider result names its durable `result_handle` and `next_call`; `result.page` pages,
 joins or selects fields from the retained body (`ToolResultPageArgs.swift`,
 `ProviderToolResultRecoveryStore+Paging.swift`). The paging call in `next_call`
 carries its page and read mode across turns and relaunches, and it is the only
@@ -1503,7 +2233,9 @@ refused with `page_out_of_range` and their page count. The read is limited
 to the retained body and preserves the call's receipt, settlement and trace
 (authorized 11-26 as a field projection; built on `result.page` so it cannot
 change what a call recorded). Retention failures are explicit and do not
-establish the action's outcome.
+establish the action's outcome. An unavailable handle offers a scoped
+`trace.recent` lookup, using the receipt ID when available. The global
+preflight scan and its unsupported expiry claim are retired.
 
 ## Authority and receipts
 
@@ -1568,9 +2300,6 @@ verifies the sender before supplying the user's act. A tainted write-capable
 wake ends before dispatch. A traced call settles its terminal event on the
 originating bus, including after Stop.
 
-Registry discovery fails explicitly if its required `ability.read` action is
-missing; it cannot publish a skill inventory without that canonical reader.
-
 Every action and internal executor declares its effect where it is defined: class (read, write, send, destructive), reach (the agent's or the user's), capabilities and an argument policy.
 The forms carry the common case: a read is a safe read; a door action is a read when it says `read:`, else a write to app data unless it says otherwise.
 The security profile projects that declaration, and argument policy only narrows it; nothing is inferred from an action's or executor's name.
@@ -1624,8 +2353,9 @@ unread residue identified separately.
 **A receipt shows only what its call's own output is allowed to show.** A nested
 call (a row of a script's, ability's or part-backed action's `calls`) keeps its
 identity and outcome, never its raw result; a generated image appears only
-when the enclosing output names its path. Raw answers live only in
-the run's private replay journal; a stopped strict run's receipt names it by
+when the enclosing output names its path. A top-level script can reach its
+redacted [observations](#scripts) during the turn. The private replay journal
+is separate. A stopped strict run's receipt names it by
 `journal_ref` and never carries it, so no trace, transcript or experience holds
 it. `CallLedger` is the
 allowlist: the journal publishes its ledger through it, and a reader of a row
@@ -1661,6 +2391,9 @@ arguments, that already returned an identical answer in that turn gains
 `repeat:n` and a note that nothing has changed. An explicitly requested call
 still runs; this information neither refuses nor caps work. The repeat owner
 compares retained answers before adding the annotation to the provider result.
+Fresh script comparisons ignore the observation listing. A script that used a
+held observation gets no unchanged-world annotation or repeated-call practice
+signal. Its actual writes still count.
 
 An ability's run receipt uses the broker's recorded per-call `read_only`
 classes, not its declared permissions: an all-read run reports `effect:read`
@@ -1700,16 +2433,39 @@ at or past its returned version, or on refusal or failure. The table queues no
 documents and does no rebasing. The agent places and moves elements with `table.put`.
 
 Tools reads the bounded `ability.list` projection (`Parts+Reading.swift`).
-Full source reads continue through `ability.read {id,offset}`, rather than
-reconstructing raw result pages. Retained-result recovery names searched,
+Follow `source.next_call` for full source; for an executable part or the turn program
+it continues at the same digest. `ability.read` gives an executable part's source and declarations,
+including its verb arguments, from its latest version. Use `ability.read-version {id,version}` with
+a retained executable part's candidate digest to read its exact source and
+declarations, including its verb arguments, or with the turn program's current or previous
+body digest to read that exact turn source. That read carries the same digest
+in `source.next_call`. Retained-result recovery names searched,
 matching, displayed and remaining section counts separately.
 
+The [Desk](DESK.md#my-queue-and-waits) returns ordinary unassigned work to the agent in
+free time. An open pursuit returns once on the agent's own turn when its
+[last live step ends](INTENTIONS.md#when-the-last-pursuit-step-ends), unless another step or wait takes its place.
+`queue.add` defaults to `own_turn`. For either a board item or a queue
+step use `desk.wait {handle, on, note?}`. Set `on:"agent"` to take work back,
+`on:"owner"` to hold for the user's answer, or give another party's name to
+hold for them. The user's next verified message shows owner waits for judgment.
+It releases none by itself. `waiting_on_user:true` lists those waits. Message
+and presence triggers alone are events.
+
 The Desk's MY QUEUE holds what the agent promised or still owes the user.
+A promise's quoted source carries its own session and turn when known.
+On an exact Desk read, `record.step_ref` locates the step in `linked_evidence`.
+Use its `sourceSession` and `turn` together for `trace.recent {session_id, turn_id}`.
+When the step is off the page, `record.heard_in` carries the same pair as
+`session_id` and `turn_id`. The read keeps the caller's normal access limits.
 `app {action:"queue.list"}` and `desk.read {query:"my queue"}` list open queue entries, one compact
-row each (name, words, what it waits on, what brings it back); `desk.read {handle}` reads one whole.
-Find closed work still on the live Desk with `work.context {query}`. Search archived
-work with `desk.read {query, include_archived:true}` or read it by stable handle with
-`desk.read {handle, include_archived:true}`.
+row each (name, words, what it waits on, what brings it back) in `items`.
+For any live Desk item, `app.desk.read({handle}).record` is the selected item.
+Its `children`, `notes` and `linked_evidence` are separate arrays beside `record`.
+Without a handle, `desk.read` lists results in `items`. See [Desk](DESK.md) for paging.
+Find closed work still on the live Desk with `work.context {query}`. With
+`include_archived:true`, `desk.read` returns archived matches in `archives.items`.
+Use `query` to search or a stable `handle` for one archived item.
 
 `agent.introspect` separates `identity` from `launch` (ids that change on
 relaunch). Its `context_window` names the route from the admitted turn only.
@@ -1720,8 +2476,8 @@ an early compaction percentage. Its `effective_tokens` is the input room the
 conversation fills: the window less the response allowance, at most 200,000 tokens. The composer ring reports the last matching
 provider request's observed input; missing usage/window measurements remain
 unavailable. The [conversation context contract](conversation-context-history.md)
-owns verbatim replay, a held whole-turn boundary that advances in half-budget
-jumps only at the bound (a full release lasts one turn), exact sent-context accounting and retained tool-result pointers.
+owns verbatim replay, half-budget cuts at the input limit (a full release lasts one turn),
+exact sent-context accounting and retained tool-result pointers.
 There is no compact command or compaction setting. Effort is routing context,
 not a window multiplier.
 
@@ -1737,9 +2493,23 @@ Today folds notes only with the producer's durable `related_delegation_id`;
 notes without that identity remain distinct, including earlier notes.
 Unknown workflow, capability, trace and connector status stays unknown; enabled
 configuration alone does not establish health. Connector rows use measured health
-for Connected or Ready; set-up routes with missing or unknown health say
-Set up · Not checked. Connector actions without a registry record retain absent
-health, auth and enabled values; Capabilities draws absent health as Not set up.
+for Connected or Ready; routes with missing or unknown health say Not checked
+(a set-up one says so in the row's detail), and a proof past its window says
+Check due with when it was last checked. Connector actions without a registry record retain absent
+health, auth and enabled values; such an action needs no connector, so Capabilities
+draws it as Built in. Capabilities carries no guardrail readout: autonomy, mode and
+guardrails are Trust's to show.
+A capability the app defines carries two faces, each written once where it is
+defined (`FeatureSurfaceRecord`, `ConnectorActionDescriptor`): the model's `name`
+and `description`, which `capabilities.lookup` and every model-facing read return
+unchanged, and the user's `userTitle` and `userLine`. The Capabilities page is one
+face for both readers: its rows show the user's title and line, and
+`app {page:"capabilities", item:"capability.<id>"}` returns the title, the line and,
+under "What I'm told about it:", the model's name and description. A capability
+with only one text (abilities, bundled or grown, and other tools) shows its name and
+that whole description under the same label, as does each tool in an opened
+chat-tool group. Receipts read as
+outcomes (Done, Cancelled, Failed), never as readiness.
 The Latest check row and its Check trust action name the same trust evaluation.
 The agent card and Today rail still show when it is unknown whether the user's
 attention is needed.
@@ -1773,6 +2543,8 @@ An explicit request's `read_only` ceiling reaches canonical Trust admission
 before consent and blocks every effectful action class, including changes inside
 the agent's own workspace or data, regardless of broader saved permission or
 approved replay. Folded actions and authored calls re-enter that same admission.
+A card's approval admits the approved call and, once, the ability body that call runs: the body's re-entry is the
+same act the user decided, not a second ask.
 The request binds before expansion and conversation coordination, so a refused
 send cannot leave queued work. Nested dispatch, replay and resume intersect
 ceilings; `none` and `read_only` can hold together without a new wire mode.
@@ -1889,6 +2661,12 @@ Argument names bind against the current action contract as described above;
 an unresolved name refuses with the field and its accepted names. Advice
 requiring a changed call points to discovery when its proposed arguments would
 repeat the failed call. A read never drops an unresolved argument.
+`memory.recall` by `memory_id` of a memory that was forgotten answers
+`status:"ok"` with `forgotten:true`, so a check after `memory.forget` reads as
+the forgetting it confirms; an id that never existed is `not_found`. That
+answer is given only where any memory may be read (every surface that reads
+local-private memories); elsewhere a forgotten id stays `not_found`, as a
+memory that surface could not read always was.
 A read honours the amount it is asked for wherever its reading permits:
 `memory.recall` searching with `max_characters` spends it as all the memory
 text it returns (capped at 12,000; no separate previews), in rank order. A hit
@@ -1898,8 +2676,24 @@ text; either way it keeps its id and its `read_more` by `memory_id`. Only
 (`ToolDispatcher+MemoryRecall.swift`).
 An exact read of a memory that is no longer current names its current
 replacement as `replaced_by`, followed through at most 32 later replacements,
-with `changes_to_current` counting them; a replacement withheld from the reading
-surface ends the walk with neither ([memory map](MEMORY_SYSTEM_MAP.md)).
+with `changes_to_current` counting them. The `temporal_note` distinguishes the
+earlier understanding from that current ID. A withheld hop ends the walk
+without a replacement ID or count ([memory map](MEMORY_SYSTEM_MAP.md)).
+Omit timing on `bot.create` for a helper that waits to be asked. Set
+`schedule` to `manual` to return to that mode. For a standing job, use
+`every 4 hours for a week` or give the time limit separately in `until`
+with a schedule, cadence or event trigger. Use a positive count of minutes,
+hours, days, weeks or months, or a future ISO 8601 instant with its zone.
+A creation without a limit is open-ended. An edit without a limit keeps the
+existing end unless switching to manual only. Set `until` to `until stopped`
+to remove a limit. `automaticUntil` gives the saved end instant when set.
+Afterward `scheduler_status` is `ended` and manual requests still work.
+
+`bot.create` and `bot.update` (under `fields`) accept `brief_agent_when`.
+Use a condition in words or `always` for private scheduled and event reports
+to the agent. Choose one recipient. To switch, clear the previous condition
+(`notify_condition` for the person or `brief_agent_when` for the agent)
+with an empty string in the same edit. See [helper returns](session-conversations.md).
 When `bot.replies` is given a reference that uniquely names a saved agent
 contact, it reads that contact's conversation through `agent.read` with that
 action's own authorization, and says so in `read_as`; an authored ability may
@@ -1964,7 +2758,7 @@ saw the image.
 Pixels delivered by a tool are visible to the agent. To show them to the user,
 call `reply.attach {image:"<id>"}` with the image ID named by the result;
 attaching saves its bytes in `generated_images` and adds the file to the reply.
-An unavailable ID leaves the reply unchanged. `reply.attach {path:"<file>"}` attaches an
+A generated image already goes with the reply at full size, and its thumbnail says so and needs no attach. An unavailable ID leaves the reply unchanged. `reply.attach {path:"<file>"}` attaches an
 existing image through the Trust workspace fence. A turn steered by an untrusted
 peer can attach images by ID from that turn.
 

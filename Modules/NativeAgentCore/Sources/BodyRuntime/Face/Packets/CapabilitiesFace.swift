@@ -8,7 +8,6 @@ import DeskCore
 
 enum CapabilitiesFace {
     static let notifications = [AbilityStore.WakeUsage.didChange, SensesHub.DidBecomeReady.name]
-    static func paths(_ root: URL) -> [URL] { [defaultPersonaRoot(dataRoot: root).appendingPathComponent("skills/bodies")] }
 
     @MainActor static func reader(_ engine: NativeAgentEngine) -> PartFaces.Read {
         let changed: @MainActor @Sendable () async -> Void = { [weak pages = engine.pages] in
@@ -52,23 +51,11 @@ enum CapabilitiesFace {
             let abilities: [String: Ability] = if case .success(let read) = grown { read } else { [:] }
             sections += inventory(CapabilityRecord.displayRecords(summary.records), abilities: abilities, stale: state.summaryError != nil)
         }
-        sections.append(await catalog(engine.trust))
         sections += await senses()
+        sections += guidance()
         sections += await chatTools(engine)
-        sections += await guidance(engine.tools)
-        do {
-            let kernel = try await RuntimeReadouts.getAutonomyKernel(dataRoot: engine.dataRoot)
-            let summary: [PartFace.Row] = [
-                .init(id: "autonomy", title: "Autonomy", detail: kernel.disabledReason, value: kernel.status, tone: tone(kernel.status)),
-                .init(id: "autonomy-mode", title: "Mode", value: kernel.mode ?? "Mode unavailable"),
-            ]
-            sections.append(.init(id: "guardrails", title: "Guardrails", style: .values, rows: summary + kernel.guardrails.map {
-                .init(id: $0.id, title: $0.title, value: $0.status, tone: tone($0.status))
-            }))
-        } catch {
-            sections.append(issue("guardrails", "Guardrails", error.localizedDescription))
-        }
         sections += await actionSections(engine)
+        sections.append(await catalog(engine.trust))
         return (.init(title: "Capabilities", line: line(state.summary, error: state.summaryError), sections: sections), epoch)
     }
 
@@ -89,6 +76,7 @@ enum CapabilitiesFace {
         var waiting: [PartFace.Row] = [], ungrouped: [PartFace.Row] = [], builtIn: [PartFace.Row] = [], switchedOff: [PartFace.Row] = []
         var groups: [String: (title: String, rows: [PartFace.Row])] = [:]
         for record in records {
+            if record.id.hasPrefix("connector_action:") { continue }
             if let ability = abilities[record.id] {
                 if ability.off { switchedOff.append(ability.row) }
                 else if ability.waits { waiting.append(ability.row) }
@@ -124,16 +112,23 @@ enum CapabilitiesFace {
     }
 
     nonisolated private static func capabilityRow(_ record: CapabilityRecord) -> PartFace.Row {
-        .init(id: record.id, title: CapabilityRecord.title(for: record), detail: CapabilityRecord.description(for: record),
-            value: "\(kindLabel(record.kind)) · \(riskLabel(record.riskClass)) · \(statusLabel(record.status))",
-            tone: tone(record.status))
+        let kind = kindLabel(record.kind) + ", " + riskLabel(record.riskClass).lowercased() + "."
+        let told = record.description.flatMap { $0.isEmpty ? nil : toldWords + "\n" + $0 }
+        let words = record.userLine ?? told ?? (record.kind == "tool" ? "An additional tool I can use for your tasks." : nil)
+        return .init(id: record.id, title: CapabilityRecord.title(for: record),
+            detail: [words, kind].compactMap { $0 }.joined(separator: "\n"),
+            value: statusLabel(record.status), tone: tone(record.status),
+            open: record.userLine == nil || record.description == nil ? nil : capabilityLink(record.id))
     }
+
+    nonisolated static func capabilityLink(_ id: String) -> String { "page:capabilities/capability." + id }
+
+    static let toldWords = "What I'm told about it:"
 
     nonisolated private static func kindLabel(_ kind: String?) -> String {
         guard let kind else { return "Kind unavailable" }
         switch kind.lowercased() {
         case "feature", "feature_surface": return "Built in"
-        case "skill": return "Ability"
         case "tool": return "Tool"
         case "connector": return "Connector"
         case "connector_action": return "Connector action"
@@ -141,7 +136,7 @@ enum CapabilitiesFace {
         }
     }
 
-    nonisolated private static func riskLabel(_ riskClass: String?) -> String {
+    nonisolated static func riskLabel(_ riskClass: String?) -> String {
         guard let riskClass else { return "Risk unavailable" }
         switch riskClass.lowercased() {
         case "manifest_setup": return "Setup"
@@ -166,14 +161,16 @@ enum CapabilitiesFace {
         }
     }
 
-    nonisolated private static func statusLabel(_ status: String?) -> String {
+    nonisolated static func statusLabel(_ status: String?) -> String {
         guard let status else { return "Status unavailable" }
         switch status.lowercased() {
         case "active": return "Active"
         case "installed": return "Installed"
         case "ready": return "Ready"
         case "configured": return "Configured"
-        case "ok", "passed", "succeeded", "completed": return "Ready"
+        case "ok", "passed", "succeeded", "completed", "healthy", "connected": return "Ready"
+        case "needs_auth": return "Needs sign-in"
+        case "unknown": return "Not checked"
         case "trusted": return "Trusted"
         case "running": return "Running"
         case "disabled", "off": return "Off"
@@ -186,6 +183,18 @@ enum CapabilitiesFace {
         case "pending_approval": return "Pending approval"
         case "untrusted": return "Untrusted"
         case "unavailable": return "Unavailable"
+        default: return status
+        }
+    }
+
+    nonisolated static func outcomeLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "ok", "passed", "succeeded", "completed", "done": return "Done"
+        case "cancelled", "canceled": return "Cancelled"
+        case "dry_run": return "Dry run"
+        case "failed", "error": return "Failed"
+        case "blocked": return "Blocked"
+        case "running": return "Running"
         default: return status
         }
     }
@@ -226,10 +235,10 @@ enum CapabilitiesFace {
     nonisolated static func tone(_ status: String?) -> PartFace.Tone {
         guard let status else { return .quiet }
         switch status.lowercased() {
-        case "active", "installed", "ready", "configured", "ok", "passed", "succeeded", "completed", "trusted": return .done
+        case "active", "installed", "ready", "configured", "ok", "passed", "succeeded", "completed", "trusted", "healthy", "connected": return .done
         case "running": return .live
         case "failed", "error", "blocked": return .failed
-        case "review", "proposal", "draft", "drafted", "needs_setup", "pending_approval", "untrusted", "unavailable": return .attention
+        case "review", "proposal", "draft", "drafted", "needs_setup", "needs_auth", "pending_approval", "untrusted", "unavailable": return .attention
         default: return .quiet
         }
     }

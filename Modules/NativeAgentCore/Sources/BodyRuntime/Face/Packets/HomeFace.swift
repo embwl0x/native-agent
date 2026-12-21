@@ -151,7 +151,7 @@ package enum HomeFace {
         "queue": ["desk", "queue evidence", "owed to me", "reviews", "people", "contacts", "owed"],
         "working": ["work"], "people": ["contacts", "people", "health", "delegations", "found"],
         "helpers": ["bots", "running helpers"], "senses": ["senses"],
-        "elsewhere": ["elsewhere", "contacts"], "places": ["desk"], "mac": ["windows"],
+        "elsewhere": ["elsewhere", "contacts"], "places": ["desk", "work"], "mac": ["windows"],
     ]
 
     private static func packet(_ world: AgentWorld, dataRoot: URL, layout: SurfaceLayoutAvailability, attention: JSONValue,
@@ -179,8 +179,8 @@ package enum HomeFace {
         let working = component("working", from: ["work"], world: world, components: &components, keys: &keys) { keys in
             .array(world.work.filter(\.working).prefix(10).map { job in
                 keys.add("job:" + job.id, actions: [(PartFace.Call("agent.read", ["job": .string(job.id)]), false)])
-                return fact(["key": .string("job:" + job.id), "title": .string(AgentScreen.clip(AgentScreen.firstLine(job.brief), 100)),
-                    "name": .string(AgentScreen.clip(job.name, 60)), "state": .string(job.state), "at": .string(clock(job.at))])
+                return fact(["key": .string("job:" + job.id), "title": .string(job.title),
+                    "name": .string(AgentScreen.clip(job.name, 60)), "state": .string(job.status), "at": .string(clock(job.at))])
             })
         }
         var gaps: [String: JSONValue] = [:]

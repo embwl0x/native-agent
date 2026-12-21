@@ -5,6 +5,7 @@ import PersistenceCore
 
 public enum MemoryManagerAction: String, Codable, Sendable, Equatable {
     case add
+    case extend
     case update
     case skip
 }

@@ -4,24 +4,15 @@ import Observation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `OnboardingClient+Reset.swift` | Durable reset intent, exact-byte backups and recovery; backups precede completion evidence removal |
+// Blueprint: | `OnboardingClient+Reset.swift` | Durable reset intent and recovery: the self leaves mind into its history, then completion evidence is removed |
 extension OnboardingClient {
-    struct OnboardingResetTargetIntent: Codable, Sendable {
-        let role: String
-        let contentBase64: String
-        let sha256: String
-        let backupFileName: String
-    }
     struct OnboardingResetTransactionManifest: Codable, Sendable {
         let schemaVersion: Int
         let transactionID: String
         let createdAt: String
-        let backupStamp: String
-        let personaRoot: String
         let dataRoot: String
         let completionManifestSHA256: String?
         let sentinelSHA256: String?
-        let targets: [OnboardingResetTargetIntent]
     }
     var resetTransactionManifestPath: URL {
         dataRoot.appendingPathComponent(NativeAgentPublicSafety.resetIntentPath)
@@ -32,58 +23,19 @@ extension OnboardingClient {
         }
         return try await DurableFiles.withFileLock(transactionManifestPath) {
             let manifest: OnboardingResetTransactionManifest
-            if let pending = try Self.loadResetTransactionIfPresent(
-                at: resetTransactionManifestPath,
-                personaRoot: personaRoot,
-                dataRoot: dataRoot
-            ) {
+            if let pending = try Self.loadResetTransactionIfPresent(at: resetTransactionManifestPath, dataRoot: dataRoot) {
                 manifest = pending
             } else {
                 manifest = try await prepareResetTransactionLocked()
             }
-            return try await commitPreparedResetTransaction(
-                manifest
-            )
+            return try await commitPreparedResetTransaction(manifest)
         }
     }
     func reconcilePendingResetLocked() async throws {
-        guard let pending = try Self.loadResetTransactionIfPresent(
-            at: resetTransactionManifestPath,
-            personaRoot: personaRoot,
-            dataRoot: dataRoot
-        ) else { return }
+        guard let pending = try Self.loadResetTransactionIfPresent(at: resetTransactionManifestPath, dataRoot: dataRoot) else { return }
         _ = try await commitPreparedResetTransaction(pending)
     }
     private func prepareResetTransactionLocked() async throws -> OnboardingResetTransactionManifest {
-        try ensureDirectoryExists(personaRoot)
-        let transactionID = UUID().uuidString.lowercased()
-        let backupStamp = Self.utcStamp()
-        var targets: [OnboardingResetTargetIntent] = []
-        for definition in Self.resetTargetDefinitions {
-            let source = personaRoot.appendingPathComponent(definition.fileName)
-            let intent: OnboardingResetTargetIntent? = try await DurableFiles.withFileLock(source) {
-                guard FileManager.default.fileExists(atPath: source.path) else { return nil }
-                let data: Data
-                do {
-                    data = try Data(contentsOf: source)
-                } catch {
-                    throw OnboardingError.ioFailure(
-                        "read \(definition.fileName) for reset failed: \(error.localizedDescription)"
-                    )
-                }
-                return OnboardingResetTargetIntent(
-                    role: definition.role,
-                    contentBase64: data.base64EncodedString(),
-                    sha256: SHA256Hex.of(data),
-                    backupFileName: Self.resetBackupFileName(
-                        sourceFileName: definition.fileName,
-                        backupStamp: backupStamp,
-                        transactionID: transactionID
-                    )
-                )
-            }
-            if let intent { targets.append(intent) }
-        }
         let sentinel = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionMarkerPath)
         let sentinelSHA256 = try await DurableFiles.withFileLock(sentinel) {
             try Self.fileHashIfPresent(sentinel, label: ".onboarded")
@@ -94,14 +46,11 @@ extension OnboardingClient {
         )
         let manifest = OnboardingResetTransactionManifest(
             schemaVersion: 1,
-            transactionID: transactionID,
+            transactionID: UUID().uuidString.lowercased(),
             createdAt: NativeTimestampFormat.fractionalZulu(Date()),
-            backupStamp: backupStamp,
-            personaRoot: Self.canonicalPath(personaRoot),
             dataRoot: Self.canonicalPath(dataRoot),
             completionManifestSHA256: completionManifestSHA256,
-            sentinelSHA256: sentinelSHA256,
-            targets: targets
+            sentinelSHA256: sentinelSHA256
         )
         try Self.writeTransaction(manifest, to: resetTransactionManifestPath, encodingContext: "onboarding reset transaction")
         return manifest
@@ -109,29 +58,8 @@ extension OnboardingClient {
     private func commitPreparedResetTransaction(
         _ manifest: OnboardingResetTransactionManifest
     ) async throws -> OnboardingResetResult {
-        for target in manifest.targets {
-            let backup = personaRoot.appendingPathComponent(target.backupFileName)
-            try await DurableFiles.withFileLock(backup) {
-                try Self.ensureResetBackup(target, at: backup)
-            }
-        }
-        for target in manifest.targets {
-            guard let definition = Self.resetTargetDefinitions.first(where: { $0.role == target.role }) else {
-                throw OnboardingError.ioFailure("reset transaction contains unknown role '\(target.role)'")
-            }
-            let source = personaRoot.appendingPathComponent(definition.fileName)
-            try await DurableFiles.withFileLock(source) {
-                try Self.ensureResetFileRemoved(
-                    expectedSHA256: target.sha256, at: source, label: source.lastPathComponent
-                )
-            }
-        }
-        for target in manifest.targets {
-            let backup = personaRoot.appendingPathComponent(target.backupFileName)
-            try await DurableFiles.withFileLock(backup) {
-                try Self.ensureResetBackup(target, at: backup)
-            }
-        }
+        let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        try await storage.removeAllSelf(by: .user, reason: "reset")
         try Self.ensureResetFileRemoved(
             expectedSHA256: manifest.completionManifestSHA256,
             at: transactionManifestPath,
@@ -154,26 +82,10 @@ extension OnboardingClient {
                 "clear onboarding reset transaction failed: \(error.localizedDescription)"
             )
         }
-        return OnboardingResetResult(
-            ok: true,
-            backedUp: manifest.targets.map {
-                personaRoot.appendingPathComponent($0.backupFileName).path
-            }
-        )
-    }
-    static var resetTargetDefinitions: [(role: String, fileName: String)] {
-        PersonaEngine.onboardingPersonaDocuments.map { ($0.role, $0.filename) }
-    }
-    static func resetBackupFileName(
-        sourceFileName: String,
-        backupStamp: String,
-        transactionID: String
-    ) -> String {
-        "\(sourceFileName).pre-reset-\(backupStamp)-\(transactionID).bak"
+        return OnboardingResetResult(ok: true)
     }
     static func loadResetTransactionIfPresent(
         at path: URL,
-        personaRoot: URL,
         dataRoot: URL
     ) throws -> OnboardingResetTransactionManifest? {
         guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else { return nil }
@@ -194,37 +106,11 @@ extension OnboardingClient {
             )
         }
         guard manifest.schemaVersion == 1,
-              manifest.personaRoot == canonicalPath(personaRoot),
               manifest.dataRoot == canonicalPath(dataRoot),
-              !manifest.transactionID.isEmpty,
-              !manifest.backupStamp.isEmpty else {
+              !manifest.transactionID.isEmpty else {
             throw OnboardingError.ioFailure(
                 "onboarding reset transaction belongs to a different root or schema"
             )
-        }
-        let definitions = Dictionary(uniqueKeysWithValues: resetTargetDefinitions.map { ($0.role, $0.fileName) })
-        let roles = manifest.targets.map(\.role)
-        guard Set(roles).count == roles.count,
-              roles.allSatisfy({ definitions[$0] != nil }) else {
-            throw OnboardingError.ioFailure("onboarding reset transaction target set is invalid")
-        }
-        for target in manifest.targets {
-            guard let fileName = definitions[target.role] else {
-                throw OnboardingError.ioFailure("onboarding reset transaction target role is invalid")
-            }
-            let expectedBackup = resetBackupFileName(
-                sourceFileName: fileName,
-                backupStamp: manifest.backupStamp,
-                transactionID: manifest.transactionID
-            )
-            guard target.backupFileName == expectedBackup,
-                  URL(fileURLWithPath: target.backupFileName).lastPathComponent == target.backupFileName,
-                  let content = Data(base64Encoded: target.contentBase64),
-                  SHA256Hex.of(content) == target.sha256 else {
-                throw OnboardingError.ioFailure(
-                    "onboarding reset transaction evidence is invalid for '\(target.role)'"
-                )
-            }
         }
         for markerHash in [manifest.completionManifestSHA256, manifest.sentinelSHA256].compactMap({ $0 }) {
             guard markerHash.count == 64,
@@ -245,42 +131,6 @@ extension OnboardingClient {
             return SHA256Hex.of(try Data(contentsOf: path))
         } catch {
             throw OnboardingError.ioFailure("read \(label) during reset failed: \(error.localizedDescription)")
-        }
-    }
-    private static func resetContent(_ intent: OnboardingResetTargetIntent) throws -> Data {
-        guard let data = Data(base64Encoded: intent.contentBase64), SHA256Hex.of(data) == intent.sha256 else {
-            throw OnboardingError.ioFailure("reset evidence hash mismatch for '\(intent.role)'")
-        }
-        return data
-    }
-    static func ensureResetBackup(
-        _ intent: OnboardingResetTargetIntent,
-        at backup: URL
-    ) throws {
-        let intended = try resetContent(intent)
-        if FileManager.default.fileExists(atPath: backup.path) {
-            let existing: Data
-            do {
-                existing = try Data(contentsOf: backup)
-            } catch {
-                throw OnboardingError.ioFailure(
-                    "read reset backup \(backup.lastPathComponent) failed: \(error.localizedDescription)"
-                )
-            }
-            guard SHA256Hex.of(existing) == intent.sha256 else {
-                throw OnboardingError.ioFailure(
-                    "reset backup \(backup.lastPathComponent) changed outside the pending transaction"
-                )
-            }
-            try DurableFiles.syncDirectory(backup.deletingLastPathComponent())
-            return
-        }
-        try atomicWriteData(intended, to: backup)
-        let persisted = try Data(contentsOf: backup)
-        guard SHA256Hex.of(persisted) == intent.sha256 else {
-            throw OnboardingError.ioFailure(
-                "reset backup \(backup.lastPathComponent) failed post-write verification"
-            )
         }
     }
     static func ensureResetFileRemoved(

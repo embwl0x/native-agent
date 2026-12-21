@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentCore
 import PersistenceCore
 
 // Blueprint: | `ContextCorrectionScope.swift` | `ContextCorrectionScope`: canonical scope gates and the standing agreements a scope admits, never authority |
@@ -44,8 +45,12 @@ public enum ContextCorrectionScope {
         let subjectWords: [String]
         let isPersonal: Bool
         let isTaste: Bool
+        let plainReadings: [[Float]]
+        let fingerprint: String?
+        let floor: Double?
 
-        public init(message: String, recentTurns: [String], subjectEntities: Set<ContextEntity> = []) {
+        public init(message: String, recentTurns: [String], subjectEntities: Set<ContextEntity> = [],
+                    plainReadings: [[Float]] = [], fingerprint: String? = nil, model: String? = nil) {
             let messageWords = ContextCorrectionScope.words(message)
             var haystacks = [messageWords]
             if ContextCorrectionScope.isReferentialFollowup(tokens: messageWords) {
@@ -58,17 +63,27 @@ public enum ContextCorrectionScope {
             self.subjectWords = ContextCorrectionScope.words(subjectText)
             self.isPersonal = ContextCorrectionScope.isPersonalTask(tokens: messageWords)
             self.isTaste = ContextCorrectionScope.isTasteJudgmentTask(tokens: messageWords)
+            self.plainReadings = plainReadings
+            self.fingerprint = fingerprint
+            self.floor = ContextSelectionConfiguration().memorySemanticFloor(forModel: model)
+        }
+
+        init(_ need: NeedSignal) {
+            self.init(message: need.message, recentTurns: need.recentTurns, subjectEntities: need.extractedEntities,
+                      plainReadings: [need.queryEmbedding, need.ownWordsQueryEmbeddings?.first].compactMap { $0 },
+                      fingerprint: need.queryEmbeddingModelFingerprint, model: need.queryEmbeddingModelID)
         }
     }
 
-    public static func applies(
-        _ atom: ContextAtomDraft, message: String, recentTurns: [String],
-        subjectEntities: Set<ContextEntity> = []
-    ) -> Bool {
-        applies(atom, in: TurnScope(message: message, recentTurns: recentTurns, subjectEntities: subjectEntities))
+    public static func applies(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
+        occasion(atom, in: scope, byCloseness: true)
     }
 
-    public static func applies(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
+    public static func protects(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
+        occasion(atom, in: scope, byCloseness: false)
+    }
+
+    private static func occasion(_ atom: ContextAtomDraft, in scope: TurnScope, byCloseness: Bool) -> Bool {
         let isEngineering = atom.entities.contains { engineeringEntityKinds.contains($0.kind) }
         if isEngineering {
             let titles = atom.entities
@@ -80,6 +95,9 @@ public enum ContextCorrectionScope {
         guard let scopingKind = scopingEntityKind(for: atom) else { return true }
         let topics = scopingTopics(atom, kind: scopingKind)
         guard !topics.isEmpty else { return true }
+        if atom.kind == .memory, scopingKind == entityKind, isStandingAgreement(atom) {
+            return named(topics, in: scope) || byCloseness && close(atom, in: scope)
+        }
         if scopingKind == entityKind,
            scope.isPersonal,
            topics.contains(where: isPersonalTopic) {
@@ -90,8 +108,14 @@ public enum ContextCorrectionScope {
             || mentions(topics, haystacks: [scope.subjectWords])
     }
 
-    static func names(_ atom: ContextAtomDraft, message: String, recentTurns: [String]) -> Bool {
-        mentions(scopingTopics(atom, kind: entityKind), haystacks: TurnScope(message: message, recentTurns: recentTurns).haystacks)
+    private static func named(_ topics: [String], in scope: TurnScope) -> Bool {
+        let terms = Set(topics.filter { mentions([$0], haystacks: scope.haystacks + [scope.subjectWords]) }.map { words($0) })
+        return terms.count > 1 || terms.contains(where: { $0.count > 1 })
+    }
+
+    private static func close(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
+        guard let floor = scope.floor, let embedding = atom.embedding, embedding.modelFingerprint == scope.fingerprint else { return false }
+        return scope.plainReadings.contains { VectorMath.cosine(embedding.values, $0) > floor }
     }
 
     static func scopingTopics(_ atom: ContextAtomDraft, kind: String) -> [String] {
@@ -188,11 +212,12 @@ public enum ContextCorrectionScope {
     private static func isReferentialFollowup(tokens: [String]) -> Bool {
         guard !tokens.isEmpty else { return false }
         let short = tokens.count <= 16
+        let phrases = ["do it", "fix it", "use it", "try it", "finish it", "change it", "go ahead", "keep going"]
+            + (short ? ["the other"] : [])
         return [tokens.prefix(16), tokens.suffix(16)].contains { clause in
             if !Set(clause).isDisjoint(with: short ? ["that", "those", "them", "continue", "resume", "same"] : ["continue", "resume"]) { return true }
             let normalized = " " + clause.joined(separator: " ") + " "
-            return ["do it", "fix it", "use it", "try it", "finish it", "change it", "go ahead", "keep going"]
-                .contains { normalized.contains(" " + $0 + " ") }
+            return phrases.contains { normalized.contains(" " + $0 + " ") }
         }
     }
 

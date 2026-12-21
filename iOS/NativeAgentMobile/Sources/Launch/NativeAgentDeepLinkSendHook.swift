@@ -35,16 +35,14 @@ enum NativeAgentDeepLinkSendHook {
     static func deliverPending(
         to store: ChatStore,
         client: PairedMacClient,
-        controls: ChatRuntimeControls,
-        emitHaptic: Bool = true
+        controls: ChatRuntimeControls
     ) {
         guard let text = pendingText else { return }
         pendingText = nil
         store.send(
             text: text,
             client: client,
-            controls: controls,
-            emitHaptic: emitHaptic
+            controls: controls
         )
     }
 }

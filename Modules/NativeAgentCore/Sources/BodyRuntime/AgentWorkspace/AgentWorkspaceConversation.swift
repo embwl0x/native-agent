@@ -22,7 +22,7 @@ enum AgentWorkspaceConversation {
         var latest = input
         latest.removeValue(forKey: "details")
         latest.removeValue(forKey: "history_before")
-        latest.removeValue(forKey: "history_exchange")
+        if latest.removeValue(forKey: "history_exchange") != nil { latest.removeValue(forKey: "offset") }
         let source = AgentWorkspaceLocation.record(tool: "agent_read", input: latest, title: title)
         if input["details"] == .bool(true) {
             return .init(title: title + " — Details", content: result, items: [], actions: [
@@ -39,6 +39,13 @@ enum AgentWorkspaceConversation {
         if ["not_opened", "no_history", "unknown_contact"].contains(phase) { actions.removeAll() }
         var items: [AgentWorkspaceItem] = []
         if case .object(var history)? = content["session_history"] {
+            if let selected = input["history_exchange"]?.stringValue,
+               let next = content["next_call"]?.objectValue?["input"]?.objectValue?["args"]?.objectValue,
+               next["history_exchange"] == .string(selected), let offset = next["offset"]?.exactIntegerValue {
+                var more = input
+                more["offset"] = .int(Int64(offset))
+                actions.append(.init(label: "Continue reading", action: .open(.record(tool: "agent_read", input: more, title: title))))
+            }
             if let boundary = history.removeValue(forKey: "earlier_before")?.stringValue, ContactThread.isMessageID(boundary) {
                 var earlier = latest; earlier["history_before"] = .string(boundary)
                 actions.append(.init(label: "Earlier messages", action: .open(.record(tool: "agent_read", input: earlier, title: title))))

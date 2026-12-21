@@ -14,6 +14,7 @@ public enum AgentHostConfigWriter {
         case tooLarge
         case backupFailed
         case writeFailed
+        case receiptPreparationFailed(path: String, detail: String)
         case receiptFailed(path: String, detail: String)
         case cleanupFailed(path: String, detail: String)
         case removalFailed(path: String, displaced: String, detail: String)
@@ -42,6 +43,8 @@ public enum AgentHostConfigWriter {
             case .tooLarge: return "The configuration file exceeds the bounded size this writer will edit. Nothing was changed."
             case .backupFailed: return "A timestamped backup could not be written beside the configuration file, so the file was left untouched."
             case .writeFailed: return "The configuration replacement failed. Inspect the configuration and its recorded backup before another change."
+            case .receiptPreparationFailed(let path, let detail):
+                return "The settings were left untouched because ownership could not be saved at \(path): \(detail)."
             case .receiptFailed(let path, let detail): return """
                 The configuration was saved, but its ownership receipt or backup cleanup failed at \(path): \(detail). Inspect the settings, \
                 receipt and retained backups before another change.
@@ -191,6 +194,7 @@ public enum AgentHostConfigWriter {
 
     static func edit(configuration: AgentHostConfigWriter.Operation,
         path: String, backupRecordURL: URL, removing: Bool = false, initial: Data? = nil, cleanupBackups: Bool = true,
+        recordBeforePublishing: Bool = false,
         ownership: ((Data) throws -> JSONOwnership?)? = nil,
         tomlOwnership: ((Data) throws -> JSONOwnership?)? = nil,
         _ splice: (Data, Operation) throws -> (data: Data, replaced: Bool, removed: Bool)?
@@ -262,16 +266,37 @@ public enum AgentHostConfigWriter {
                 throw Failure.removalFailed(path: path, displaced: claimed, detail: error.localizedDescription)
             }
         } else {
+            var attemptedReceipt = false
             do {
-                try replaceAtomically(path: path, data: result.data, unchangedSince: identity, original: existing)
+                try replaceAtomically(path: path, data: result.data, unchangedSince: identity, original: existing) {
+                    guard recordBeforePublishing, let backup else { return }
+                    attemptedReceipt = true
+                    do { try saveBackupRecords(backup.previous + [backup.record], at: backupRecordURL) }
+                    catch { throw Failure.receiptPreparationFailed(path: backupRecordURL.path, detail: error.localizedDescription) }
+                }
             } catch let failure as Failure {
-                if case .cleanupFailed = failure, let backup {
-                    try commitBackup(backup, path: path, recordURL: backupRecordURL)
+                if let backup {
+                    switch failure {
+                    case .cleanupFailed where !recordBeforePublishing:
+                        try commitBackup(backup, path: path, recordURL: backupRecordURL)
+                    case .changedUnderneath, .writeFailed, .unreadable, .tooLarge, .receiptPreparationFailed:
+                        if recordBeforePublishing {
+                            if attemptedReceipt {
+                                do { try saveBackupRecords(backup.previous, at: backupRecordURL) }
+                                catch { throw Failure.receiptPreparationFailed(path: backupRecordURL.path, detail: error.localizedDescription) }
+                            }
+                            _ = Darwin.unlink(backup.record.path)
+                        }
+                    default: break
+                    }
                 }
                 throw failure
             }
         }
-        if let backup { try commitBackup(backup, path: path, recordURL: backupRecordURL) }
+        if let backup {
+            if recordBeforePublishing { try pruneBackups(backup, path: path, recordURL: backupRecordURL) }
+            else { try commitBackup(backup, path: path, recordURL: backupRecordURL) }
+        }
         if removing && cleanupBackups { try removeBackups(path: path, recordURL: backupRecordURL) }
         return Outcome(path: path, backupPath: backup?.record.path, removed: result.removed, replacedInstall: replacing.helper.withLock { $0 })
     }
@@ -359,10 +384,15 @@ public enum AgentHostConfigWriter {
     private static func commitBackup(_ backup: PreparedBackup, path: String, recordURL: URL) throws {
         do {
             try saveBackupRecords(backup.previous + [backup.record], at: recordURL)
-            try removeBackups(path: path, recordURL: recordURL, keeping: backup.record.path)
         } catch {
             throw Failure.receiptFailed(path: recordURL.path, detail: error.localizedDescription)
         }
+        try pruneBackups(backup, path: path, recordURL: recordURL)
+    }
+
+    private static func pruneBackups(_ backup: PreparedBackup, path: String, recordURL: URL) throws {
+        do { try removeBackups(path: path, recordURL: recordURL, keeping: backup.record.path) }
+        catch { throw Failure.receiptFailed(path: recordURL.path, detail: error.localizedDescription) }
     }
 
     struct JSONOwnership: Codable {
@@ -371,6 +401,7 @@ public enum AgentHostConfigWriter {
         let name: String
         let original: String?
         var originalMember: String? = nil
+        var settingsPath: String? = nil
     }
 
     struct BackupRecord: Codable {
@@ -413,7 +444,8 @@ public enum AgentHostConfigWriter {
         try saveBackupRecords(records.filter { $0.path == keeping }, at: recordURL)
     }
 
-    static func replaceAtomically(path: String, data: Data, unchangedSince identity: FileIdentity?, original: Data? = nil) throws {
+    static func replaceAtomically(path: String, data: Data, unchangedSince identity: FileIdentity?, original: Data? = nil,
+                                  beforePublishing: (() throws -> Void)? = nil) throws {
         var now = stat()
         let status = unsafe lstat(path, &now)
         guard identity == nil ? (status != 0 && errno == ENOENT)
@@ -425,9 +457,11 @@ public enum AgentHostConfigWriter {
         var removeTemporary = true
         defer { if removeTemporary { _ = Darwin.unlink(temporary) } }
         guard let identity else {
+            try beforePublishing?()
             guard Darwin.link(temporary, path) == 0 else { throw Failure.changedUnderneath }
             return
         }
+        try beforePublishing?()
         let (beforeSwap, beforeSwapIdentity) = try read(path: path)
         guard beforeSwapIdentity == identity, original == nil || beforeSwap == original else { throw Failure.changedUnderneath }
         guard renamex_np(temporary, path, UInt32(RENAME_SWAP)) == 0 else { throw Failure.changedUnderneath }

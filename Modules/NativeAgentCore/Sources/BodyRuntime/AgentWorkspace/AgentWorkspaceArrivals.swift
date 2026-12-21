@@ -5,7 +5,7 @@ import DeskCore
 import SenseCore
 import PersistenceCore
 import MindCore
-// Blueprint: | `AgentWorkspaceArrivals.swift` | Project owned arrival candidates and item addresses |
+// Blueprint: | `AgentWorkspaceArrivals.swift` | Project arrival addresses and match a delivered requested check to the same helper shelf event |
 
 package enum AgentWorkspaceArrivals {
     enum Kind: String, Sendable {
@@ -151,9 +151,15 @@ package enum AgentWorkspaceArrivals {
             } else { kind = nil }
             if row.shownInline == row.operationID + ":" + row.phase { kind = nil }
             var input: [String: JSONValue] = ["agent": .string(row.agent)]
+            var event: String?
             if row.agent.hasPrefix("bot-run:"), let exact = row.readInput {
                 input = exact.filter { ["agent", "message_id"].contains($0.key) }
-            } else if !row.agent.hasPrefix("bot:") { input["conversation"] = .string(row.label) }
+                if kind == .finished, let check = row.completedCheck {
+                    event = helperEvent(bot: check.bot.uuidString, entry: check.run.uuidString)
+                }
+            } else if row.agent.hasPrefix("bot:") {
+                event = helperEvent(bot: String(row.agent.dropFirst(4)), entry: (receipt["entry_id"] ?? receipt["message_id"])?.stringValue)
+            } else { input["conversation"] = .string(row.label) }
             let location = AgentWorkspaceLocation.record(tool: "agent_read", input: input, title: row.name + " — " + row.label)
             let fingerprint = try AgentWorkspaceChanges.evaluate(location: location,
                 result: AgentConversationView.conversationPresentation(row), previous: nil)?.nextStamp?.fingerprint
@@ -161,8 +167,7 @@ package enum AgentWorkspaceArrivals {
             return .init(source: "agents:" + row.id,
                 revision: row.operationID + ":" + row.phase + ":" + fingerprint,
                 title: row.name + " — " + row.label, kind: kind, location: location,
-                eventID: row.agent.hasPrefix("bot:") ? helperEvent(
-                    bot: String(row.agent.dropFirst(4)), entry: (receipt["entry_id"] ?? receipt["message_id"])?.stringValue) : nil,
+                eventID: event,
                 preview: receiptPreview(receipt, kind: kind), from: row.name, status: status,
                 peer: row.agent.hasPrefix("peer:") ? row.agent : nil)
         }

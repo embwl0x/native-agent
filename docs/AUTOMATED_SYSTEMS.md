@@ -126,10 +126,13 @@ registered service can still be off, waiting, or unavailable. Doctor reports
 the replacement result and its failure reason. Telegram repair replaces a
 missing poll runner before observing a successful poll.
 
-The scheduler records every organ beat in Experience and rebuilds the newest
-32 per organ within the detail retention window. Repeated failed or held beats
-stay distinct, so the same records drive failure and stuck verdicts after relaunch.
-Quit joins admitted beat writes after their producers finish.
+The scheduler keeps the newest 32 beats per organ in memory. If a beat's
+encoded outcome, note, yield and cadence match the last row queued for that
+organ in this process, the scheduler skips the Experience write for one hour
+from that row's timestamp. This includes failed and held beats. After relaunch,
+the scheduler rebuilds the history from retained rows and new live beats, so
+failure counts and stuck verdicts can differ. Quit joins admitted beat writes
+after their producers finish.
 
 `MacSyncEngine` owns the paired-device bridge lifetime. The
 [mobile companion contract](mobile_companion.md) explains its request,
@@ -144,7 +147,19 @@ projects the resulting observations. Read the named row as evidence about the
 thing it measured.
 
 `app {"page":"diagnostics"}` reads Doctor's latest findings. Add
-`item:"doctor"` for the report summary.
+`item:"doctor"` for the report summary. Its `item_reads` lists the individual
+findings available in the current report. Use `item:"doctor:session_identity"`
+or another exact check ID or title for one redacted finding with its measurement
+status and report availability. `report_availability: "current"` refers to the
+saved report at `report_completed_at`. A focused read runs no scan or repair.
+For duplicate names use the exact retained ID.
+
+The Doctor summary and `doctor:live.background_loop.offdisk_backup` include
+`backup_now` alongside the dated report. It reads only that loop, its latest
+verified capture this launch and the current upload flags. An archive's
+identity is compared with the current profile and self. A missing reading
+does not establish coverage. The check never unpacks or rehashes a backup.
+A folder-only iCloud result cannot confirm every file inside a legacy copy.
 
 Prompt prefix health, subconscious vitals and model compensations measure from
 the running build's first launch within the retained evidence window; when
@@ -154,11 +169,16 @@ build identity owner checks `build_launch.json` for Doctor and at launch.
 Older stamps that predate `firstLaunchedAt` use their saved `writtenAt` when
 their identity matches the running build. A missing stamp or a verified
 different build starts a new window. An unreadable or invalid stamp stays
-on disk and leaves the window unmeasured. After the launch's first durable turn,
-Doctor takes one fresh measurement of these three. If a Doctor scan is running,
-the request stays pending and that scan's completion releases it; only a scan
-that completes its measurement clears it, and a failed one waits for the next
-Doctor completion.
+on disk and leaves the window unmeasured. Doctor takes one fresh measurement
+of these three after the first durable turn with a chance to supply evidence.
+A completed turn with zero provider rounds leaves the refresh armed. A silent
+turn that reached the provider still counts. An automatic scan can pick up a
+pending turn after live checks and before repair decisions. It remeasures
+only these three readings, updating their normal scan caches. It holds the
+run until the snapshot is saved. Doctor adds the list of repairs owed once,
+saves those rows and publishes the same rows. A later arrival or a turn during a manual
+scan stays pending for a separate refresh. A failed refresh stays pending
+until the next Doctor scan.
 
 | Reading | Evidence owner |
 |---|---|
@@ -171,14 +191,23 @@ Doctor completion.
 | `live.mac_operation_recovery`, `live.browser_operation_recovery` | `NativeAgentEngine` reads the [launch recovery states](INTERNAL_WORKINGS.md#operation-recovery); collection performs no recovery. |
 | `live.pulses` | `NativeAgentEngine` projects the `OrganBody` readings. |
 | `live.inspector_feed` | `InspectorFeedHealth` measures the observation attached to the renderer's Inspector. |
-| `session_identity` | `SessionIdentityLedger` uses the checked session index and `ContactThread` reads. |
+| `session_identity` | `SessionIdentityLedger` uses the checked session index and source counts from the same transcript revision used for chat integrity. |
 | `live.embedding_download` | `DoctorEmbeddingDownloadCheck` reads the installed distribution and retained transfer evidence. |
 | `live.cognition.*`, `live.phone_notifications` | `NativeAgentEngine` reads cognition runtime, persistence, receipts, readouts, body, capacity, associations, Context Flow, pairing and notification evidence. Collection starts no cognition pass, source reconciliation or push. |
 | `status.desk_attention`, `status.activity` | `DoctorFacade` reads Desk waits and hierarchy, then activity, trace and experience settlement. These readings launch no replay. |
 
 For `session_identity`, a missing index gets the first-run result. Damaged
 transcript evidence leaves its source comparison unmeasured. The ledger retains
-source summaries by transcript revision.
+source summaries by transcript revision. During a full check, chat integrity
+validates each physical row and records the first non-system source, its time
+and source counts for a clean, unchanged file. Session identity runs after it
+and checks the file revision again. Damaged, missing or changed evidence stays
+unjudged for that run, even when the file would fit the independent read budget.
+Independent reads use the same message identity, role, content and provenance
+checks within the 16 MiB per-file and 128 MiB total limits.
+A matching summary lets the ledger judge a longer conversation without opening
+the file again. A changed revision must supply fresh evidence.
+
 `DoctorFacade` publishes the aggregate loop check and per-loop verdicts together, including on repair
 rechecks. Background work shows an explicit failure when its failure history is unreadable.
 A committed Desk reopening keeps its receipt in the repair result if follow-up fails or is stopped.

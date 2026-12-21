@@ -2,7 +2,8 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `PersonaEngineCheck.swift` | Check persona compilation, profile and genesis |
+import MindCore
+// Blueprint: | `PersonaEngineCheck.swift` | Check the self compiles from mind and the personality profile loads |
 
 public struct PersonaEngineCheck: RepairingDoctorCheck {
     public let id: String = "persona_engine"
@@ -15,23 +16,24 @@ public struct PersonaEngineCheck: RepairingDoctorCheck {
 
     public func run(repair: Bool) async -> CheckResult {
         let engine = root.map { PersonaEngine.isolated(dataRoot: $0) } ?? PersonaEngine()
-        let rootPath = await engine.personaRoot.path
+        let source = "memory/memory.sqlite"
         let dataRoot = await engine.dataRootURL
         guard NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot) else {
-            return CheckResult(source: rootPath, id: id, title: title, status: "not needed",
+            return CheckResult(source: source, id: id, title: title, status: "not needed",
                 detail: "Waiting for setup to finish; it writes the agent's persona.")
         }
         do {
+            let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: dataRoot).selfInMind())
             let docs = try await PersonaCompiler(engine: engine).compile(
-                surface: "chat", personaOverride: PersonaSelection.current()
+                surface: "chat", personaOverride: PersonaSelection.current(), held: held
             ).activeDocs
             let hasSoul = docs["SOUL"] != nil
             if !hasSoul {
-                return CheckResult(source: rootPath + "/SOUL.md",
+                return CheckResult(source: source,
                     id: id,
                     title: title,
                     status: "fail",
-                    detail: "Persona compiler failed: SOUL.md is absent from \(rootPath)",
+                    detail: "Persona compiler failed: SOUL is not held in mind.",
                     harm: "The agent's identity is missing from the conversation.",
                     repair: nil
                 )
@@ -61,25 +63,21 @@ public struct PersonaEngineCheck: RepairingDoctorCheck {
                     ask: .permission
                 )
             }
-            return CheckResult(source: rootPath,
+            return CheckResult(source: source,
                 id: id,
                 title: title,
                 status: "ok",
-                detail: "Persona docs loaded (\(docs.count) entries) from \(rootPath)."
+                detail: "The self compiled from mind (\(docs.count) documents)."
             )
         } catch {
-            return CheckResult(source: rootPath,
+            return CheckResult(source: source,
                 id: id,
                 title: title,
                 status: "fail",
                 detail: "Persona compiler failed: \(error.localizedDescription)",
                 harm: "The agent's identity documents cannot be loaded.",
                 repair: nil,
-                human_action: """
-                    Preserve existing persona bytes and restore or repair the named unreadable document. Compilation creates checked-missing \
-                    SOUL, VOICE, USER, GROWTH or AGENTS from their shared onboarding templates only after completed onboarding and a checked \
-                    profile.
-                    """
+                human_action: "Reopen NativeAgent so a missing document is born again, or restore a verified backup."
             )
         }
     }

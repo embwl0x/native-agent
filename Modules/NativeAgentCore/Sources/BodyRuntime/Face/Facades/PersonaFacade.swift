@@ -4,13 +4,13 @@ import Observation
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `PersonaFacade.swift` | Checked profile and document publication with independent save/read outcomes |
+import MindCore
+// Blueprint: | `PersonaFacade.swift` | Checked profile and document publication with independent save/read outcomes; the documents are read from and saved to mind |
 
 @MainActor
 @Observable
 public final class PersonaFacade {
     public nonisolated let dataRoot: URL
-    public nonisolated let personaRoot: URL
     private nonisolated let owner: PersonaEngine
     public private(set) var profile: PersonalityProfile?
     public private(set) var documents: [PersonaDocSpec] = []
@@ -35,8 +35,8 @@ public final class PersonaFacade {
 
     public nonisolated init(dataRoot: URL, isolated: Bool) {
         self.dataRoot = dataRoot
-        self.personaRoot = isolated ? PersonaRootResolver.resolveIsolated(dataRoot: dataRoot) : PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        self.owner = PersonaEngine(root: personaRoot, dataRoot: dataRoot)
+        self.owner = PersonaEngine(root: isolated ? PersonaRootResolver.resolveIsolated(dataRoot: dataRoot)
+            : PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), dataRoot: dataRoot)
     }
 
     @discardableResult
@@ -57,7 +57,7 @@ public final class PersonaFacade {
     @discardableResult
     public func loadDocuments() async throws -> [PersonaDocSpec] {
         let result: Result<[PersonaDocSpec], Error> = await documentsRead.read({
-            do { return .success(try await owner.listPersonaDocSpecs().docs) }
+            do { return .success(try await readDocuments()) }
             catch { return .failure(error) }
         }, publish: { result in
             switch result {
@@ -81,7 +81,7 @@ public final class PersonaFacade {
     }
 
     public func saveDocument(id: String, content: String, appending: Bool, expectedContent: String? = nil) async throws -> PersonaDocSpec {
-        let saved = try await owner.savePersonalityDoc(id: id, content: content, appending: appending, expectedContent: expectedContent)
+        let saved = try await writeDocument(id: id, content: content, appending: appending, expectedContent: expectedContent)
         documentsRead.write {
             if let index = documents.firstIndex(where: { $0.id == saved.id }) {
                 documents[index] = saved
@@ -91,5 +91,58 @@ public final class PersonaFacade {
             publishSettings()
         }
         return saved
+    }
+
+    @concurrent nonisolated private func readDocuments() async throws -> [PersonaDocSpec] {
+        let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        var documents: [PersonaDocSpec] = []
+        for spec in PersonaEngine.personalityDocSpecsFixed {
+            let changedAt = try await storage.selfChangedAt(document: spec.id, persona: SelfInMind.canonical)
+            guard let content = try await storage.selfText(document: spec.id, persona: SelfInMind.canonical) else {
+                throw PersonaEngineError.missingRequiredDocument(document: spec.id)
+            }
+            documents.append(PersonaDocSpec(id: spec.id, title: spec.title, content: content, updatedAt: changedAt))
+        }
+        return documents
+    }
+
+    @concurrent nonisolated private func writeDocument(id: String, content: String, appending: Bool, expectedContent: String?) async throws -> PersonaDocSpec {
+        let docId = id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if docId == "USER" {
+            throw PersonaWriteError.invalidInput(PersonaEngine.memoryOwnedUserDocMessage)
+        }
+        guard let spec = PersonaEngine.personalityDocSpecsFixed.first(where: { $0.id == docId }) else {
+            throw PersonaWriteError.unknownDocument(docId)
+        }
+        let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        let change = try await storage.changeSelf(document: docId, by: .user, reason: "persona_document_saved") { current in
+            guard let current else { throw PersonaEngineError.underlying("\(docId) is not held in mind; nothing was saved.") }
+            if let expectedContent, current != expectedContent {
+                throw WireFailure(code: "persona_document_conflict",
+                    message: "This document changed after editing began. Compare your draft with the saved version before saving again.",
+                    cause: "The saved \(docId) differs from the editor's baseline.", effects: .none)
+            }
+            let next = appending ? current + content : content
+            guard !appending || next.unicodeScalars.count <= 30_000 else {
+                throw PersonaWriteError.invalidInput(
+                    "The combined document exceeds 30,000 code points. Nothing was appended; shorten the draft or edit the document explicitly.")
+            }
+            return next
+        }
+        var activityFailure: String?
+        if change.changed { activityFailure = await owner.recordPersonaDocumentSaved(docId: docId) }
+        let changedAt: String?
+        let readback: String?
+        do {
+            changedAt = try await storage.selfChangedAt(document: docId, persona: SelfInMind.canonical)
+            readback = try await storage.selfText(document: docId, persona: SelfInMind.canonical)
+        } catch {
+            throw PersonaWriteError.ioFailure(
+                "\(docId) was saved, but its readback is unavailable. Read the saved document before repeating an edit. "
+                    + error.localizedDescription + (activityFailure.map { " " + $0 } ?? ""))
+        }
+        guard let saved = readback else { throw PersonaEngineError.underlying("\(docId) was saved but is no longer held in mind.") }
+        if let activityFailure { throw PersonaWriteError.ioFailure(activityFailure) }
+        return PersonaDocSpec(id: spec.id, title: spec.title, content: saved, updatedAt: changedAt)
     }
 }

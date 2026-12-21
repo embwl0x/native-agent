@@ -35,7 +35,7 @@ extension TurnRunner {
             }
         }
         let title = normalizedRole == "user"
-            ? (callerName ?? contactName ?? Self.peerBridgeTitle(content: content, source: source) ?? Self.titleText(content))
+            ? (callerName ?? contactName ?? Self.peerBridgeTitle(content: content, source: source) ?? Self.titleText(preview: preview))
             : nil
         let sourceKey = Self.sessionSourceKey(source: source, turn: turn)
         let continuity: [String: JSONValue]? = {
@@ -107,8 +107,7 @@ extension TurnRunner {
         return "\(name) · bridge"
     }
 
-    private nonisolated static func titleText(_ raw: String) -> String {
-        let preview = previewText(raw)
+    private nonisolated static func titleText(preview: String) -> String {
         guard !preview.isEmpty else { return "New Chat" }
         return String(preview.prefix(60))
     }

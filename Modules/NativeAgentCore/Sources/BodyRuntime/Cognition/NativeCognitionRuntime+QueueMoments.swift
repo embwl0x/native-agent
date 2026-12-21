@@ -7,7 +7,7 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime+QueueMoments.swift` | Admit, post and schedule queue occurrences |
+// Blueprint: | `NativeCognitionRuntime+QueueMoments.swift` | Admit and schedule exact occurrences, carry full assignments and settle verified handoffs without reposting |
 
 extension NativeCognitionRuntime {
 
@@ -73,6 +73,7 @@ extension NativeCognitionRuntime {
         context.now = now()
         let due = MyQueueReady.due(items: pursuitCandidates, context: context, freeState: free, owed: owed).moments.contains {
             $0.item.handle == admission.moment.item.handle && $0.occurrence == admission.moment.occurrence
+                && $0.pursuitReturn?.once == admission.moment.pursuitReturn?.once
         }
         if !due { await startPursuitRefresh() }
         return due
@@ -90,6 +91,9 @@ extension NativeCognitionRuntime {
 
     private func take(_ admission: MomentAdmission, at: Date) async -> Bool {
         let moment = admission.moment
+        if let decision = moment.pursuitReturn {
+            return await offerPursuitReturn(decision, admission: admission)
+        }
         let once = MyQueueReady.once(moment.item, moment.occurrence)
         let landed: Bool
         if let entry = MyQueue.entry(moment.item), entry.step.action != nil {
@@ -105,41 +109,60 @@ extension NativeCognitionRuntime {
     }
 
     @discardableResult
-    func post(_ item: DeskItem, once: String, at: Date, receipt: JSONValue? = nil,
+    func post(_ item: DeskItem, once: String, at: Date, receipt: (reply: ToolResult, unknownEffects: Bool)? = nil,
               speechSpent: Bool = false, admission: MomentAdmission) async -> Bool {
         if receipt == nil { guard await admits(admission) else { return false } }
         let root = dataRoot, step = item.step
-        let line = MyQueueReady.line(item, at: at, dataRoot: root, speechSpent: speechSpent)
+        let prior: Experience?
+        do {
+            prior = try await ExperienceStore.at(root).experience(Happening.id(once: once))
+        } catch {
+            owe("moment", once, "Its occurrence record could not be read: " + error.localizedDescription)
+            return false
+        }
+        if let prior, let posted = prior.happening, posted.kind == .moment, posted.once == once,
+           posted.subject == "queue:" + item.handle, posted.door == posted.subject,
+           receipt != nil || prior.owes[posted.destination]?.phase.isSettled == true {
+            if await releaseConsumed(item, once: once) { _ = await settleQueueRepair(operation: "moment", owner: once, id: once) }
+            return true
+        }
+        let line = MyQueueReady.line(item, at: at, dataRoot: root, speechSpent: speechSpent, hasReceipt: receipt != nil)
         let usersConversation = step?.session.map { SessionConversation.kind($0, dataRoot: root)?.isPersonConversation == true } ?? false
-        let owed = step?.owedToPerson == true && usersConversation && !MyQueueReady.held(item, at: at)
-        var shows = line.rest + (owed ? " What you answer here is sent to the user as the message itself." : "")
+        let owed = step?.owedToPerson == true && step?.quietReport != true && usersConversation && !MyQueueReady.held(item, at: at)
+        let delivery = owed ? " What you answer here is sent to the user as the message itself." : ""
+        var shows = line.rest + delivery
         var reply: String?
         do {
             if owed, let route = step?.replyRoute { reply = try route.serialize(pretty: false) }
-            if let receipt {
-                shows += "\nalready_looked at \(MyQueue.shown(at)) (your habit already ran; start from this receipt, do not blindly repeat the call): "
-                let text = try receipt.serialize(pretty: false), cut = " … (cut here; make the call again for the rest)"
-                let room = Happening.showsLimit - shows.count
-                shows += text.count <= room ? text : String(text.prefix(max(0, room - cut.count))) + cut
+            if let (attempt, unknownEffects) = receipt {
+                let header = "already_looked at \(MyQueue.shown(at)). Review this habit attempt. Never repeat it to recover output."
+                let text = try attempt.payload.serialize(pretty: false)
+                if shows.count + header.count + text.count + 2 <= Happening.showsLimit {
+                    shows += "\n" + header + "\n" + text
+                } else {
+                    let status = (attempt.status ?? attempt.outcome.rawValue).prefix(64)
+                    let effects = attempt.effects?.rawValue ?? "unreported"
+                    shows = "\(header) Receipt clipped. Status \(status), effects \(effects)."
+                    if unknownEffects || attempt.status == "outcome_unknown" { shows += " Uncertain effects need reconciliation." }
+                    if let fields = attempt.payload.objectValue, fields["dispatch_receipt_source"] == .string("detail"),
+                       let id = fields["dispatch_receipt_id"]?.stringValue, UUID(uuidString: id) != nil {
+                        shows += " Check retained evidence with trace.recent {view:\"receipts\",receipt_id:\"\(id)\",fields:[\"receipt\",\"result_recovery\",\"result\"]}."
+                    } else {
+                        shows += " No dispatch receipt is linked. Check the affected state."
+                    }
+                    shows += delivery + "\n" + line.rest + "\n"
+                    shows += String(text.prefix(max(0, Happening.showsLimit - shows.count - 1))) + "…"
+                }
             }
         } catch {
             owe("moment", once, "Its moment could not be written: " + error.localizedDescription)
             return false
         }
         var happening = Happening(.moment, subject: "queue:" + item.handle, door: "queue:" + item.handle, who: "self", words: line.head,
-            once: once, route: owed ? step?.session : nil, reply: reply, peers: step?.peers, elevated: step?.elevated, shows: shows)
-        do {
-            let handed = try await ExperienceStore.at(root).experience(happening.id) != nil
-            if receipt != nil, handed {
-                if await releaseConsumed(item, once: once) { _ = await settleQueueRepair(operation: "moment", owner: once, id: once) }
-                return true
-            }
-            if receipt == nil, !handed, let suggestion = await CarriedHabits.shared.suggestion(for: item, dataRoot: root, at: at) {
-                happening.shows = String((shows + " " + suggestion).prefix(Happening.showsLimit))
-            }
-        } catch {
-            owe("moment", once, "Its occurrence record could not be read: " + error.localizedDescription)
-            return false
+            once: once, route: owed ? step?.session : nil, reply: reply, peers: step?.peers, elevated: step?.elevated, shows: shows,
+            taskRange: line.taskRange, taskAccess: step?.fileAccessCeiling)
+        if receipt == nil, prior == nil, let suggestion = await CarriedHabits.shared.suggestion(for: item, dataRoot: root, at: at) {
+            happening.shows = String((shows + " " + suggestion).prefix(Happening.showsLimit))
         }
         if receipt == nil { guard await admits(admission) else { return false } }
         let accepted = happening
@@ -154,6 +177,48 @@ extension NativeCognitionRuntime {
                 _ = await self.settleQueueRepair(operation: "moment", owner: once, id: once)
             }
             return true
+        }
+    }
+
+    func settleCompletedQueuePosts(_ repairs: [Experience]) async {
+        let store = ExperienceStore.at(dataRoot)
+        var pending: [String: [(operation: String, owner: String, at: String)]] = [:]
+        for row in repairs {
+            let repair = RepairDebt(row)
+            guard let owner = repair.owner, let operation = repair.operation else { continue }
+            let id = operation == "queue.moment" ? Happening.id(once: owner) : owner
+            guard id.hasPrefix("happening:queue:desk_"),
+                  operation == "queue.moment" || operation == "attention.post:" + id else { continue }
+            pending[id, default: []].append((operation, owner, row.at))
+        }
+        for (id, debts) in pending {
+            do {
+                guard let saved = try await store.experience(id), let posted = saved.happening,
+                      posted.kind == .moment, posted.id == id, posted.door == posted.subject,
+                      posted.subject.hasPrefix("queue:desk_"), posted.once.hasPrefix(posted.subject + ":"),
+                      let receipt = saved.owes[posted.destination], receipt.phase == .accepted, receipt.evidence != nil,
+                      let done = saved.updatedAt, debts.allSatisfy({ done < $0.at }),
+                      let born = DeskClock.parseISO(saved.at) else { continue }
+                let handle = String(posted.subject.dropFirst("queue:".count))
+                let desk = DeskStore(dataRoot: dataRoot)
+                let refs: [DeskRef]?
+                if let item = try await desk.liveState().items.first(where: { $0.handle == handle }) {
+                    refs = item.refs
+                } else {
+                    refs = try await desk.archivedRecords().first(where: { $0.handle == handle })?.refs
+                }
+                guard refs?.contains(where: { ref in
+                    guard case .step(let step) = ref.kind, step.action == nil, step.say == nil,
+                          let due = IntentionClock.occurrence(step, at: born) else { return false }
+                    return posted.once == posted.subject + ":" + String(due.timeIntervalSince1970)
+                }) == true else { continue }
+                for debt in debts {
+                    try await RepairOwed.settleChecked(dataRoot, operation: debt.operation, owner: debt.owner,
+                        evidence: .init(source: "experiences/experiences.sqlite", id: id))
+                }
+            } catch {
+                nativeLog("MY QUEUE completed post %@ could not be reconciled: %@", id, error.localizedDescription)
+            }
         }
     }
 

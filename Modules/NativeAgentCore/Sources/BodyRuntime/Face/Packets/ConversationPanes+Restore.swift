@@ -35,7 +35,7 @@ extension ConversationPanes {
         var list = keptPanes()
         let prior = list.first { $0.key == pane.key }
         list.removeAll { $0.key == pane.key }
-        if pane.settlesWith == nil { list.append(Self.kept(pane, prior: prior)) }
+        if pane.until == .closed { list.append(Self.kept(pane, prior: prior)) }
         writeKept(list)
     }
 
@@ -120,7 +120,7 @@ extension ConversationPanes {
                 }
                 do {
                     _ = try await show(session: kept.session, id: kept.id, title: kept.title, face: kept.face, code: kept.code, reads: kept.reads,
-                                       keys: kept.keys, until: .string("closed"), glass: kept.glass, turn: turn, door: door,
+                                       keys: kept.keys, until: .closed, glass: kept.glass, turn: turn, door: door,
                                        addresses: Set(kept.addresses ?? []), checkPresentation: stillKept)
                 } catch is Withdrawn {
                     continue
@@ -142,7 +142,7 @@ extension ConversationPanes {
 
     private var keptURL: URL { dataRoot.appendingPathComponent(Self.keptFile) }
 
-    private func keptPanes() -> [Kept] {
+    func keptPanes() -> [Kept] {
         guard FileManager.default.fileExists(atPath: keptURL.path) else { return [] }
         do {
             let data = try Data(contentsOf: keptURL)

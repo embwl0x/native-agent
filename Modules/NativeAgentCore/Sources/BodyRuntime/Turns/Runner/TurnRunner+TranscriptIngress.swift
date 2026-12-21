@@ -7,7 +7,7 @@ import MindCore
 import NativeAgentShared
 import ProviderRouting
 import MacNerves
-// Blueprint: | `TurnRunner+TranscriptIngress.swift` | Save contact sends and user arrivals, then reconcile ambiguous writes |
+// Blueprint: | `TurnRunner+TranscriptIngress.swift` | Save arrivals, clear queue markers, reconcile ambiguous writes and identify hidden inputs without a user row at the checked revision |
 
 extension TurnRunner {
     static func reportTranscriptWriteFailure(
@@ -228,23 +228,61 @@ extension TurnRunner {
         }
     }
 
-    func consumeEnqueuedMessage(sessionId: String, runId: String) async throws -> AfterTurnOrigin? {
+    static func clearQueueMarker(in rows: [JSONValue], index: Int, at path: URL) throws {
+        let fromEnd = rows.count - 1 - index
+        let counts = ChatTranscriptLineCountCache.shared
+        let before = counts.verifiedStamp(at: path)
+        let saved = try ContactThread.editRow(at: path, revision: before, matching: { row, distance in
+            distance == fromEnd && JSONValue.object(row) == rows[index]
+        }, edit: { row in
+            guard case .object(var metadata)? = row["metadata"], metadata.removeValue(forKey: "awaitingConsumption") != nil else {
+                throw ChatOrchestrationError.underlying("The saved message has no queue marker to clear.")
+            }
+            row["metadata"] = .object(metadata)
+        })
+        guard let saved else {
+            throw ChatOrchestrationError.underlying("The queued message changed before it could be consumed.")
+        }
+        if let before, let written = saved.written {
+            _ = counts.carryCount(at: path, from: before, to: written)
+        }
+    }
+
+    struct HiddenInputWithoutRow: NativeAgentCore.TurnPart, Sendable {
+        static let unset: Self? = nil
+        let runID: String
+        let path: URL
+        let revision: SnapshotTailOpLog.FileStamp
+
+        func stillMissing(sessionID: String, runID: String, dataRoot: URL?) -> Bool {
+            guard self.runID == runID, let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionID),
+                  path == (dataRoot ?? PersistenceCore.defaultDataRoot()).appendingPathComponent("chat/messages/\(safe).jsonl")
+            else { return false }
+            return SnapshotTailOpLog.fileStamp(path) == revision
+        }
+    }
+
+    func consumeEnqueuedMessage(sessionId: String, runId: String, hidden: Bool = false) async throws
+        -> (origin: AfterTurnOrigin?, cleared: Bool, missing: HiddenInputWithoutRow?) {
         let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
         return try await DurableFiles.withFileLock(path) {
-            var (rows, report) = try await DurableFiles.readJSONLReporting(path)
+            let before = hidden ? SnapshotTailOpLog.fileStamp(path) : nil
+            let (rows, report) = try await DurableFiles.readJSONLReporting(path)
             guard report.isClean else {
                 throw ChatOrchestrationError.underlying("Queued input cannot be consumed until its transcript is repaired")
             }
-            for index in rows.indices {
-                guard case .object(var row) = rows[index], row["role"] == .string("user"),
-                      row["runId"] == .string(runId), case .object(var metadata)? = row["metadata"],
-                      metadata.removeValue(forKey: "awaitingConsumption") == .bool(true) else { continue }
-                row["metadata"] = .object(metadata)
-                rows[index] = .object(row)
-                try ContactThread.replace(rows, to: path)
-                break
+            let origin = try Self.afterTurnOrigin(in: rows, sessionId: sessionId, runId: runId)
+            var foundUser = false
+            let index = rows.firstIndex { value in
+                guard case .object(let row) = value, SentTurnContext.matches(row, runID: runId, userMessageID: nil) else { return false }
+                foundUser = true
+                return row["metadata"]?.objectValue?["awaitingConsumption"] == .bool(true)
             }
-            return try Self.afterTurnOrigin(in: rows, sessionId: sessionId, runId: runId)
+            if let index { try Self.clearQueueMarker(in: rows, index: index, at: path) }
+            if !foundUser, let before, before != .absent, before == SnapshotTailOpLog.fileStamp(path) {
+                return (origin, false, HiddenInputWithoutRow(runID: runId, path: path, revision: before))
+            }
+            return (origin, index != nil, nil)
         }
     }
 

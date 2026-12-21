@@ -32,11 +32,11 @@ public enum DeskMovementPresentation {
     public static func evidence(of job: AgentJob) -> DeskExecutionEvidence {
         let at = NativeTimestampFormat.fractionalZulu(job.updatedAt)
         let status = switch job.state {
-        case .working: "running"
+        case .working: job.codexWait?.rawValue ?? "running"
         case .needsYou: "blocked_on_approval"
         default: job.state.rawValue
         }
-        return DeskExecutionEvidence(deskHandle: job.desk, status: status, updatedAt: at, lastMovementAt: job.state == .working ? at : nil)
+        return DeskExecutionEvidence(deskHandle: job.desk, status: status, updatedAt: at, lastMovementAt: job.moving ? at : nil)
     }
     public static func activity(_ item: DeskItem, evidence: DeskExecutionEvidence?, now: Date) -> DeskActivityState {
         DeskActivityState.item(status: item.status.rawValue, kind: item.kind.rawValue,

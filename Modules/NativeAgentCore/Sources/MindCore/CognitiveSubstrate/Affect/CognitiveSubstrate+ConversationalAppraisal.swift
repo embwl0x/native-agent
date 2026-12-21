@@ -339,6 +339,7 @@ extension CognitiveSubstrate {
         public let openedAt: Date
         public let expiresAt: Date
         public let careID: UUID?
+        package let sessionID: String?
     }
 
     public func openCompletion(at now: Date) -> OpenCompletionRead? {
@@ -348,7 +349,8 @@ extension CognitiveSubstrate {
         return OpenCompletionRead(
             openedAt: pending.recordedAt,
             expiresAt: pending.recordedAt.addingTimeInterval(Self.pendingCompletionMaxAge),
-            careID: pending.careID
+            careID: pending.careID,
+            sessionID: pending.sessionId
         )
     }
 }

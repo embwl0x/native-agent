@@ -34,20 +34,20 @@ package protocol AgentWorkspaceToolPort: Sendable {
 }
 
 package struct PreparedWorkspaceGlance: Sendable {
-    private let render: @Sendable (Set<String>) -> String
+    private let render: @Sendable (Set<String>, [String]) -> String
     package let delivered: (@Sendable (String) -> Void)?
-    package var text: String { render([]) }
+    package var text: String { render([], []) }
 
     package init(_ text: String, delivered: (@Sendable (String) -> Void)? = nil) {
-        self.init(rendering: { _ in text }, delivered: delivered)
+        self.init(rendering: { _, _ in text }, delivered: delivered)
     }
 
-    package init(rendering: @escaping @Sendable (Set<String>) -> String, delivered: (@Sendable (String) -> Void)? = nil) {
+    package init(rendering: @escaping @Sendable (Set<String>, [String]) -> String, delivered: (@Sendable (String) -> Void)? = nil) {
         self.render = rendering
         self.delivered = delivered
     }
 
-    package func rendered(without named: Set<String>) -> String { render(named) }
+    package func rendered(without named: Set<String>, matching matches: [String]) -> String { render(named, matches) }
 }
 
 package struct WorkspaceOperation: Sendable {
@@ -62,6 +62,7 @@ package struct WorkspaceOperation: Sendable {
     package let turn: Turn?
     package var previewing: Bool
     var readiness: AgentWorkspaceReadiness.Snapshot?
+    var readWorkCatalog: (@Sendable ([String: JSONValue]) async throws -> JSONValue)?
 
     init(ports: Binding, jobs: AgentJobStore, bodyField: BodyField?, turn: Turn?, previewing: Bool = false) {
         self.jobs = jobs

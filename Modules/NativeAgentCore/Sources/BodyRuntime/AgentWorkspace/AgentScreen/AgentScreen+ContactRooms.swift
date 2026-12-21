@@ -24,7 +24,7 @@ extension AgentScreen {
             let shelf = ShelfStore(dataRoot: dataRoot)
             let running = try BotRunQueue(dataRoot: dataRoot).activeOrQueuedIDs().contains(id)
             let state = try helperState(bot, entry: shelf.latestEntries(botIDs: [id]).first, running: running, person: person, now: now)
-            let cadence = StandingBotSchedule.words(bot.cadence)
+            let cadence = bot.scheduleWords
             let entries = try (shelf.entriesByBot()[id] ?? []).sorted { $0.runAt > $1.runAt }
             let records = try workspace.ports.conversations.records(dataRoot: dataRoot, locked: true)
                 .filter { $0.agent.caseInsensitiveCompare("bot:" + id.uuidString) == .orderedSame }
@@ -225,7 +225,7 @@ extension AgentScreen {
 
     package typealias LogLine = ContactThread.Line
 
-    static func logTail(_ url: URL, bytes: UInt64, humanOnly: Bool = false) throws -> [LogLine] {
+    static func logTail(_ url: URL, bytes: UInt64) throws -> [LogLine] {
         let handle: FileHandle
         do { handle = try FileHandle(forReadingFrom: url) }
         catch let error as CocoaError where error.isFileAbsent { return [] }
@@ -249,7 +249,7 @@ extension AgentScreen {
                   line.provenanceFailure == nil else {
                 throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
             }
-            return !humanOnly || line.human ? line : nil
+            return line
         }
         return ContactThread.project(rows, style: .log)
     }
@@ -311,7 +311,7 @@ extension AgentScreen {
                     return .object(["key":.string(key),"running":runningState == "unavailable" ? .null : .bool(running),"paused":.bool(bot.paused),
                         "runAt":entry.map { .double($0.runAt.timeIntervalSince1970) } ?? .null,
                         "age":entry.map { .string(age(now.timeIntervalSince($0.runAt))) } ?? .null,
-                        "cadence":.string(clip(StandingBotSchedule.words(bot.cadence),40))])
+                        "cadence":.string(clip(bot.scheduleWords,40))])
                 }
             }
             do {

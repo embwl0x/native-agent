@@ -2,7 +2,7 @@ import Dispatch
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `ContextStageTrace.swift` | Bounded context timings, counts and recall outcomes |
+// Blueprint: | `ContextStageTrace.swift` | Accumulate repeated context stages before reporting milliseconds, keeping explicit timings and recall outcomes |
 
 enum ContextStageName: String, CaseIterable, Sendable {
     case contextFlowAttention = "contextFlow.attention"
@@ -54,6 +54,7 @@ enum ContextStageName: String, CaseIterable, Sendable {
     case userCore = "memory.user_core"
     case toolsCatalog = "tools.catalog"
     case intentions = "context.intentions"
+    case intentionsAudience = "context.intentions.audience"
     case episodic = "context.episodic"
     case cognitionJoin = "turn.cognition_join"
     case cognitiveAppend = "turn.cognitive_append"
@@ -103,14 +104,9 @@ enum MemoryRecallTraceOutcome: Sendable, Equatable {
 
 struct ContextStageTrace: Sendable {
     private let turn: Turn?
-    struct Timing: Sendable {
-        let name: String
-        let elapsedMs: Int64
-    }
-
     private let startedNs: UInt64
     private let root: ContextStageName?
-    private var timings: [Timing] = []
+    private var reportedMs: [String: Int64] = [:]
     private var spanNs: [String: UInt64] = [:]
     private var stepNs: [String: [String: UInt64]] = [:]
     private var counts: [String: Int64] = [:]
@@ -147,13 +143,10 @@ struct ContextStageTrace: Sendable {
         until endNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
         of parent: ContextStageName? = nil
     ) {
-        let elapsedNs = endNs &- startNs
-        timings.append(Timing(name: name.rawValue, elapsedMs: Int64(elapsedNs / 1_000_000)))
-        keep(name, nanoseconds: elapsedNs, of: parent)
+        keep(name, nanoseconds: endNs &- startNs, of: parent)
     }
 
     mutating func record(_ name: ContextStageName, nanoseconds: UInt64, of parent: ContextStageName) {
-        timings.append(Timing(name: name.rawValue, elapsedMs: Int64(nanoseconds / 1_000_000)))
         keep(name, nanoseconds: nanoseconds, of: parent)
     }
 
@@ -175,8 +168,7 @@ struct ContextStageTrace: Sendable {
     }
 
     mutating func setTiming(_ name: ContextStageName, milliseconds: Int64) {
-        timings.removeAll { $0.name == name.rawValue }
-        timings.append(Timing(name: name.rawValue, elapsedMs: max(0, milliseconds)))
+        reportedMs[name.rawValue] = max(0, milliseconds)
     }
 
     mutating func setCount(_ key: String, _ value: Int) {
@@ -206,10 +198,8 @@ struct ContextStageTrace: Sendable {
 
     @discardableResult
     func emit(kind: String, surface: String, closedAt endNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Int64 {
-        var stageObject: [String: JSONValue] = [:]
-        for timing in timings {
-            stageObject[timing.name] = .int(timing.elapsedMs)
-        }
+        var stageObject = spanNs.mapValues { JSONValue.int(Int64(clamping: $0 / 1_000_000)) }
+        for (name, milliseconds) in reportedMs { stageObject[name] = .int(milliseconds) }
         let totalNs = endNs &- startedNs
         let totalMs = Int64(totalNs / 1_000_000)
         var payload: [String: JSONValue] = [
@@ -219,7 +209,7 @@ struct ContextStageTrace: Sendable {
             "counts": .object(counts.mapValues(JSONValue.int)),
             "flags": .object(flags.mapValues(JSONValue.bool)),
             "labels": .object(labels.mapValues(JSONValue.string)),
-            "stageCount": .int(Int64(timings.count)),
+            "stageCount": .int(Int64(stageObject.count)),
         ]
         if !stepNs.isEmpty {
             payload["totalNs"] = .int(Int64(clamping: totalNs))

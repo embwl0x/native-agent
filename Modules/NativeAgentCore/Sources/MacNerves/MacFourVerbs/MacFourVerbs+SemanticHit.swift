@@ -11,7 +11,7 @@ import UserNotifications
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacFourVerbs+SemanticHit.swift` | `MacFourVerbs`: `actOnHit`, `hitRefusal`, `hitRoute`, `dispatchHit`, `hitFailed`, `hitLanded` (one resolved candidate: admission, pointer/wheel/supplemental/popup routes, the closed-loop dispatch with one same-window second look, and the receipt naming what was actually acted on) |
+// Blueprint: | `MacFourVerbs+SemanticHit.swift` | `MacFourVerbs`: `actOnHit`, `hitRefusal`, `hitRoute`, `dispatchHit`, `hitFailed`, `hitLanded` (one resolved candidate: admission, pointer/wheel/supplemental/popup routes, the closed-loop dispatch with one same-window second look, and the receipt naming what was actually acted on); a named click on a thing with no press goes by hand, the after-look reads the act's named window, and a named open in the front window is a double-click by hand; an accessibility action sent but answered with an error is judged by what the screen then shows; a type into a web page's field goes by real keystrokes |
 extension MacFourVerbs {
     func actOnHit(_ once: ActOnce, sighting: Sighting, candidate: ActTarget, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
         if let reply = await hitRefusal(once, sighting: sighting, candidate: candidate, turn: turn, context: context) { return reply }
@@ -63,7 +63,7 @@ extension MacFourVerbs {
                 text: "The selected native surface changed before I could act. I haven't touched it; read the screen again.\n" + sighting.render,
                 detail: ["error": .string("native_surface_changed")])
         }
-        if once.verb != .scroll, candidate.enabled == nil {
+        if once.verb != .scroll, candidate.enabled == nil, !Self.byHandOnly(once, candidate) {
             return MacFourVerbsReply(ok: false,
                 text: "\(Self.name(candidate)) has no readable enabled state. Read the app again before acting.\n" + sighting.render,
                 detail: ["error": .string("enabled_state_unavailable"), "target": .string(once.target), "effects": .string("none"),
@@ -107,6 +107,15 @@ extension MacFourVerbs {
         return nil
     }
 
+    static func byHandOnly(_ once: ActOnce, _ candidate: ActTarget) -> Bool {
+        guard once.holding == nil, once.button == nil, once.app == nil, !candidate.isSupplemental, candidate.frame != nil else { return false }
+        switch once.verb {
+        case .click: return !candidate.actions.contains("AXPress")
+        case .open: return true
+        default: return false
+        }
+    }
+
     func hitRoute(_ once: ActOnce, sighting: Sighting, candidate: ActTarget, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply? {
         let physicalScroll = once.verb == .scroll
             && (once.target.isEmpty || once.amount > 0 || once.direction.isHorizontal || Self.physicalScrollKinds.contains(candidate.kind))
@@ -144,7 +153,7 @@ extension MacFourVerbs {
            pointerHypothesis, once.app == nil {
             learnedPointer = true
         }
-        let pressButton = learnedPointer ? "left" : once.button
+        let pressButton = learnedPointer || Self.byHandOnly(once, candidate) ? "left" : once.button
         if once.holding != nil || pressButton != nil {
             guard once.verb != .type else {
                 return MacFourVerbsReply(
@@ -210,12 +219,15 @@ extension MacFourVerbs {
         if let text = once.text { body["text"] = .string(text) }
         if once.verb == .type { body["mode"] = .string(once.mode.rawValue) }
         if once.verb == .scroll { body["direction"] = .string(once.direction.rawValue) }
-        if once.verb == .type, Self.keystrokeEditableKinds.contains(candidate.kind),
-           once.commitFollows || Self.searchLike(candidate) {
-            if once.app != nil {
-                return .reply(Self.needsFront("\(Self.name(candidate)) runs its search or submit only on real keystrokes", app: once.app, screen: sighting.render))
+        if once.verb == .type, Self.keystrokeEditableKinds.contains(candidate.kind) {
+            let web = Self.inWebPage(candidate, among: sighting.targets)
+            if once.commitFollows || Self.searchLike(candidate) || web {
+                if once.app != nil {
+                    return .reply(Self.needsFront(web ? "\(Self.name(candidate)) is a web page's field, and a page hears only real keystrokes"
+                        : "\(Self.name(candidate)) runs its search or submit only on real keystrokes", app: once.app, screen: sighting.render))
+                }
+                body["keystrokes"] = .bool(true)
             }
-            body["keystrokes"] = .bool(true)
         }
         if once.app != nil { body["background"] = .bool(true) }
         Self.addAttention(once.attention, to: &body)
@@ -231,12 +243,13 @@ extension MacFourVerbs {
         }
         let output = Self.object(result.output)
         if !result.ok, once.firstSighted == nil, output["performed"] == nil, Self.changedBeforeActing.contains(result.error ?? ""),
+           !Self.outcomeUnknown(.init(ok: false, text: "", detail: Self.operationDetail(result))),
            Self.mapName(once.target) != nil, let label = candidate.label, !label.isEmpty,
            let window = sighting.window, window.nativeWindow != nil {
             if window.closed == true { return .reply(Self.sightedWindowClosed(once.target, screen: "")) }
             return .reply(await actOnce(verb: once.rawVerb, target: once.target, text: once.text, mode: once.mode, to: once.destination, toApp: once.destinationApp,
                 seconds: once.seconds, holding: once.holding, button: once.rawButton, scrollAmount: once.scrollAmount, attention: once.attention, app: once.app,
-                expect: once.expect, carry: once.carry, commitFollows: once.commitFollows, menus: once.menus, place: once.place,
+                window: once.window, expect: once.expect, carry: once.carry, commitFollows: once.commitFollows, menus: once.menus, place: once.place,
                 firstSighted: (label, candidate.kind, window), turn: turn, context: context))
         }
         return .ready((result, postRead, output))
@@ -245,8 +258,23 @@ extension MacFourVerbs {
     func hitFailed(_ once: ActOnce, sighting: Sighting, candidate: ActTarget, result: MacControlResult, postRead: MacSightCaptureBinding,
                    output: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
         let mechanism = Self.string(output["status_note"]) ?? Self.string(output["guidance"]) ?? Self.string(output["detail"]) ?? Self.string(
-            output["message"]) ?? Self.refusalWords(result.error ?? "unknown")
-        let after = await sight(part: nil, app: once.app, observed: postRead, turn: turn, context: context)
+            output["message"]) ?? Self.refusalWords(result.error ?? "unknown", sent: Self.int(output["posted_events"]))
+        let after = await sight(part: nil, app: once.app, pid: sighting.pid, window: once.window, observed: postRead, turn: turn,
+            context: context.with(\.observingActResult, true))
+        let sent = Self.array(output["ax_outcomes"]).contains { Self.object($0)["ax_emission_attempted"] == .bool(true) }
+        if sent || output["ax_delivered"] == .bool(true) || output["effects_may_have_occurred"] == .bool(true) {
+            completedObservation(after, before: sighting, verified: Self.hasMechanicalEvidence(output), turn: turn, context: context)
+        }
+        if sent, case .seen(let hit) = after, case let saw = Self.saw(before: sighting, after: hit), saw == .changed || saw == .elsewhere {
+            var detail = Self.operationDetail(result, app: once.app ?? sighting.appName)
+            detail["error"] = nil
+            detail["status"] = .string("acted")
+            detail["saw"] = .string(saw.rawValue)
+            detail["verb"] = .string(once.verb.rawValue)
+            detail["target"] = .string(once.target)
+            return MacFourVerbsReply(ok: true, text: Self.pastTense(once.verb, direction: once.direction) + " " + Self.name(candidate) + ". "
+                + Self.sawWords(saw, after: hit) + "\n" + hit.render, detail: detail)
+        }
         if result.error == "needs_front" {
             var screen: String?
             if case .seen(let hit) = after { screen = hit.render }
@@ -282,8 +310,9 @@ extension MacFourVerbs {
     func hitLanded(_ once: ActOnce, sighting: Sighting, candidate: ActTarget, result: MacControlResult, postRead: MacSightCaptureBinding,
                    output: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
         var effect = Self.effectWords(output: output)
-        let after = await sight(part: nil, app: once.app, observed: postRead, turn: turn, context: context)
-        if case .seen(let hit) = after { once.carry?.last = hit }
+        let after = await sight(part: nil, app: once.app, pid: sighting.pid, window: once.window, observed: postRead, turn: turn,
+            context: context.with(\.observingActResult, true))
+        completedObservation(after, before: sighting, verified: Self.hasMechanicalEvidence(output), turn: turn, context: context)
         if case .seen(let hit) = after, hit.place != sighting.place {
             effect = EffectWords(sentence: effect.sentence + " The window is now \(hit.place).", status: effect.status)
         }
@@ -308,10 +337,12 @@ extension MacFourVerbs {
         let typedInto = once.verb == .type
             ? " into " + matchedName
             : nil
-        var line = (effect.status == "acted" || effect.status == "acted_changed"
-            ? (typedInto == nil ? Self.pastTense(once.verb, direction: once.direction) : "Typed")
-            : (typedInto == nil ? Self.attempted(once.verb, direction: once.direction) : "Tried to type"))
-            + (typedInto ?? " " + matchedName) + ". " + effect.sentence
+        let done = (typedInto == nil ? Self.pastTense(once.verb, direction: once.direction) : "Typed") + (typedInto ?? " " + matchedName) + "."
+        var said = effect.status == "acted" || effect.status == "acted_changed"
+            ? done + " " + effect.sentence
+            : (typedInto == nil ? Self.attempted(once.verb, direction: once.direction) : "Tried to type")
+                + (typedInto ?? " " + matchedName) + ". " + effect.sentence
+        var line = ""
         let frontChanged = Self.bool(output["front_app_changed"])
         if once.app != nil, !sighting.isFront, frontChanged == false {
             line += " Done in \(sighting.appName ?? "that app")'s window in the background; nothing came to the front."
@@ -322,7 +353,6 @@ extension MacFourVerbs {
                 ? " It opened a menu I couldn't close — it may still be open in \(sighting.appName ?? "that app")."
                 : " It opened a menu; I closed it."
         }
-        if case .seen(let hit) = after { line += "\n" + hit.render }
         var detail = Self.operationDetail(result)
         if let frontChanged { detail["owner_front_changed"] = .bool(frontChanged) }
         if once.app != nil { detail["background"] = .bool(true) }
@@ -344,7 +374,7 @@ extension MacFourVerbs {
         }()
         if once.fromMemory {
             detail["from_memory"] = .bool(true)
-            line = "(From memory of this app, checked live.) " + line
+            said = "(From memory of this app, checked live.) " + said
         }
         if let actedLabel = wrongLabel {
             if once.fromMemory, !actedLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -366,13 +396,25 @@ extension MacFourVerbs {
         if once.verb == .click {
             do {
                 try await learnRoute(pointerTarget: nil,
-                    pressed: candidate, reply: MacFourVerbsReply(ok: effect.status != "acted_mismatch", text: line, detail: detail),
+                    pressed: candidate, reply: MacFourVerbsReply(ok: effect.status != "acted_mismatch", text: said + line, detail: detail),
                     in: sighting)
             } catch {
                 detail["app_map_error"] = .string(error.localizedDescription)
                 line += "\nApp-map learning failed: " + error.localizedDescription
             }
         }
+        let seen: String
+        if case .seen(let hit) = after {
+            let saw = Self.saw(before: sighting, after: hit)
+            if effect.status != "acted_mismatch" {
+                let judged = Self.judgedBySight(&detail, saw: saw)
+                if judged.acted {
+                    said = (once.fromMemory ? "(From memory of this app, checked live.) " : "") + done + (judged.unread.map { " " + $0 } ?? "")
+                }
+            }
+            seen = " " + Self.sawWords(saw, after: hit) + "\n" + hit.render
+        } else { seen = "" }
+        line = said + line + seen
         if effect.status == "acted_mismatch" {
             return MacFourVerbsReply(ok: false, text: line, detail: detail)
         }

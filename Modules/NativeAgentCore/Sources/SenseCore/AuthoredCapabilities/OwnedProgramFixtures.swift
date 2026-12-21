@@ -36,6 +36,9 @@ public actor OwnedProgramFixtures: OwnedProgramHostProfile {
     public nonisolated func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence { base.evidence(receipt) }
     public nonisolated func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue? { base.receiptField(key, in: receipt) }
     public nonisolated func answer(_ receipt: JSONValue) -> JSONValue { base.answer(receipt) }
+    public nonisolated func answerForm(_ value: JSONValue, input: [String: JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm? {
+        base.answerForm(value, input: input, read: read, flatContinuation: flatContinuation)
+    }
     public nonisolated func primitiveAction(_ operation: String) -> OwnedProgramAction? { base.primitiveAction(operation) }
 
     public func perform(_ input: [String: JSONValue], execution: OwnedProgramExecution) async -> JSONValue {

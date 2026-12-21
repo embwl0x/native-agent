@@ -2,15 +2,15 @@ import Foundation
 import NativeAgentCore
 import DeskCore
 import MindCore
-// Blueprint: | `DreamPersonaContext.swift` | Read checked persona inputs and render shared dream and REM context |
+// Blueprint: | `DreamPersonaContext.swift` | Read the held persona and render the shared dream and REM context |
 
 func readDreamPersonaDocs(
     dataRoot: URL, personaRoot: URL, surface: String, preview: Bool
-) async throws -> [String: String] {
-    let compiler = PersonaCompiler(
+) async throws -> (prompt: String, texts: [String: String]) {
+    let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: dataRoot).selfInMind())
+    let packet = try await PersonaCompiler(
         engine: PersonaEngine(root: personaRoot, dataRoot: dataRoot)
-    )
-    let snapshot = try await compiler.contextSourceSnapshot(surface: surface)
+    ).compile(surface: surface, held: held)
     let userCore: [String]
     if try !MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) {
         userCore = []
@@ -19,21 +19,5 @@ func readDreamPersonaDocs(
     } else {
         userCore = try await MemoryStore.userCoreForBackground(dataRoot: dataRoot)
     }
-    var docs: [String: String] = [:]
-    for id in ["SOUL", "VOICE", "GROWTH", "USER", "AGENTS"] {
-        let raw = snapshot.packet.activeDocs[id] ?? ""
-        switch id {
-        case "USER": docs["\(id).md"] = UserMDAutogenMarkers.promptText(raw, userMemoryCore: userCore)
-        default: docs["\(id).md"] = raw
-        }
-    }
-    return docs
-}
-
-func renderDreamPersonaDocs(_ docs: [String: String]) -> String {
-    ["SOUL.md", "VOICE.md", "GROWTH.md", "USER.md", "AGENTS.md"].map { name in
-        let raw = docs[name] ?? ""
-        let body = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(empty)" : raw
-        return "--- \(name) ---\n\(body)"
-    }.joined(separator: "\n\n")
+    return (PersonaCompiler.render(packet.activeDocs, .dream(userMemoryCore: userCore)), packet.activeDocs)
 }

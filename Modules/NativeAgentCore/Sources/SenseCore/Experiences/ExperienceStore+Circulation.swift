@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Circulation.swift` | Cached circulation projections over committed experience and obligations |
+// Blueprint: | `ExperienceStore+Circulation.swift` | Publishes the checked open and recent experience view from the shared fold |
 
 extension ExperienceStore {
     public func projection() async throws -> [Experience] {
@@ -84,18 +84,11 @@ extension ExperienceStore {
         return circulation.projection
     }
 
-    private struct FoldedCirculation: Sendable {
-        var experiences: [Experience] = []
-        var open: [Experience] = []
-        var openByKind: [Experience.Kind: [Experience]] = [:]
-        var unreadable: [Unreadable] = []
-    }
-
     private static func makeCirculation(
         poolID: ObjectIdentifier,
         generation: UInt64,
         stamps: ProjectionStamps,
-        folded: FoldedCirculation
+        folded: Folded
     ) -> ExperienceCirculation {
         let projection = folded.experiences.sorted { ($0.updatedAt ?? $0.at) > ($1.updatedAt ?? $1.at) }
         let byID = Dictionary(uniqueKeysWithValues: folded.experiences.map { ($0.id, $0) })
@@ -105,65 +98,13 @@ extension ExperienceStore {
             stamps: stamps,
             projection: projection,
             open: folded.open,
-            openByKind: folded.openByKind,
+            openByKind: Dictionary(grouping: folded.open, by: \.kind),
             byID: byID,
             unreadable: folded.unreadable
         )
     }
 
-    private static func foldCirculation(_ db: Database) throws -> FoldedCirculation {
-        var folded = FoldedCirculation()
-        var current: Experience?
-        var currentID: String?
-        var currentOpen = false
-        func reject(_ row: Row, id: String, seq: Int64, cause: any Error) {
-            if !currentOpen, (row["kind"] as String) == Experience.Kind.thought.rawValue {
-                log("Closed thought read failed: %@", cause.localizedDescription)
-            } else {
-                folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: seq, cause: cause))
-            }
-        }
-        func finalize() {
-            guard let experience = current else { return }
-            folded.experiences.append(experience)
-            guard currentOpen else { return }
-            folded.open.append(experience)
-            folded.openByKind[experience.kind, default: []].append(experience)
-        }
-        for row in try Row.fetchAll(db, sql: """
-            SELECT experience.id, experience.kind, experience.at AS born_at, experience.open AS is_open, born, updated_at, seq, event
-            FROM experience
-            LEFT JOIN event ON event.experience_id = experience.id
-            WHERE experience.id IN (
-                SELECT id FROM experience WHERE open
-                UNION ALL
-                SELECT id FROM (SELECT id FROM experience ORDER BY updated_at DESC LIMIT 64)
-            )
-            ORDER BY experience.at, experience.rowid, event.seq
-            """) {
-            let id: String = row["id"]
-            if currentID != id {
-                finalize()
-                currentID = id
-                current = nil
-                currentOpen = (row["is_open"] as Int? ?? 0) != 0
-                do {
-                    current = try birth(row)
-                } catch {
-                    reject(row, id: id, seq: 0, cause: error)
-                    continue
-                }
-            }
-            guard var next = current else { continue }
-            do {
-                _ = try replay(row, into: &next)
-                current = next
-            } catch {
-                current = nil
-                reject(row, id: id, seq: row["seq"], cause: error)
-            }
-        }
-        finalize()
-        return folded
+    private static func foldCirculation(_ db: Database) throws -> Folded {
+        try foldReadable(db, matching: circulationSelection, order: "experience.at, experience.rowid", view: .circulation)
     }
 }

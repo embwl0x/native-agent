@@ -4,7 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 import SenseCore
-// Blueprint: | `AgentJobs+Shape.swift` | A line shaped at birth: who it is (its instructions or a saved helper), the mind it thinks with, the conversation it is born knowing and the shape of its answer, read back from its report. |
+// Blueprint: | `AgentJobs+Shape.swift` | Shape a commissioned line with its helper, notebook access, provider, conversation and answer contract |
 
 extension AgentJobs {
     static let lineOnly = ["instructions", "as", "provider", "model", "effort", "from", "result"]
@@ -60,7 +60,7 @@ extension AgentJobs {
             guard bot.deleted != true else {
                 throw ShapeRefusal(reason: "unknown_helper", detail: "\(bot.name) was deleted; bot.list names the helpers you have. Nothing was started.", path: "as")
             }
-            do { shape.instructions = try BotChatContract.standingInstructions(for: bot) }
+            do { shape.instructions = try BotChatContract.standingInstructions(for: bot, canLearn: !steered) }
             catch { throw ShapeRefusal(reason: "unknown_helper", detail: "\(bot.name)'s words could not be read: \(error.localizedDescription) Nothing was started.", path: "as") }
             if bot.modelPinned == true {
                 do { shape.choice = try await BotChatContract.choice(for: bot, dataRoot: dataRoot) }

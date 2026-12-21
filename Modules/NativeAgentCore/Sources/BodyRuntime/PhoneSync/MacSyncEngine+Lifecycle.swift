@@ -120,6 +120,7 @@ extension MacSyncEngine {
         snapshotIntegrityWatcher = nil
         snapshotIntegrityReconcileTask?.cancel()
         snapshotIntegrityReconcileQueued = false
+        snapshotIntegrityFiles = []
         snapshotIntegrityRetryRequested = false
         snapshotIntegrityObservedSkips = nil
         configurePresenceBeat(enabled: false)
@@ -161,37 +162,53 @@ extension MacSyncEngine {
         snapshotIntegrityWatcher?.cancel()
         guard let snapshotDir else { return }
         let generation = snapshotLifecycleGeneration
-        let paths = NAMobileSnapshotGroup.allCases.flatMap(\.filenames).map {
-            snapshotDir.appendingPathComponent($0)
-        } + [ICloudSyncStatePaths.snapshotSkips(dataRoot: PersistenceCore.defaultDataRoot())]
-        let watcher = await FileChangeWatcher.armed(paths: paths) { [weak self] _ in
+        let files = Set(NAMobileSnapshotGroup.allCases.flatMap(\.filenames).map {
+            snapshotDir.appendingPathComponent($0).standardizedFileURL
+        })
+        let skips = ICloudSyncStatePaths.snapshotSkips(dataRoot: PersistenceCore.defaultDataRoot()).standardizedFileURL
+        let changed: @Sendable (URL?) -> Void = { [weak self] path in
             Task { @MainActor in
                 guard let self, self.isActive, generation == self.snapshotLifecycleGeneration else { return }
-                self.requestSnapshotIntegrityPass()
+                if let path, files.contains(path) {
+                    self.requestSnapshotIntegrityPass(files: [path.lastPathComponent])
+                } else {
+                    self.requestSnapshotIntegrityPass(files: path == skips ? [] : nil)
+                }
             }
         }
+        let watcher = await Task.detached(priority: .utility) {
+            FileChangeWatcher(paths: Array(files) + [skips], onFailure: { _ in changed(nil) }, handler: { changed($0) })
+        }.value
         guard isActive, generation == snapshotLifecycleGeneration else { watcher.cancel(); return }
         snapshotIntegrityWatcher = watcher
         OrganPulse.record("snapshot_integrity", .held, note: "observing snapshot files")
     }
 
-    func requestSnapshotIntegrityPass(retrySkipped: Bool = false) {
+    private func requestSnapshotIntegrityPass(files: Set<String>? = nil, retrySkipped: Bool = false) {
         guard isActive else { return }
         snapshotIntegrityReconcileQueued = true
+        if let files { snapshotIntegrityFiles?.formUnion(files) }
+        else { snapshotIntegrityFiles = nil }
         snapshotIntegrityRetryRequested = snapshotIntegrityRetryRequested || retrySkipped
-        guard snapshotIntegrityReconcileTask == nil, !snapshotWriteInFlight else { return }
+        resumeSnapshotIntegrityPass()
+    }
+
+    func resumeSnapshotIntegrityPass() {
+        guard isActive, snapshotIntegrityReconcileQueued, snapshotIntegrityReconcileTask == nil, !snapshotWriteInFlight else { return }
         let generation = snapshotLifecycleGeneration
         snapshotIntegrityReconcileTask = Task {
             defer {
                 snapshotIntegrityReconcileTask = nil
-                if snapshotIntegrityReconcileQueued, isActive { requestSnapshotIntegrityPass() }
+                resumeSnapshotIntegrityPass()
             }
             while snapshotIntegrityReconcileQueued, isActive, generation == snapshotLifecycleGeneration, !Task.isCancelled {
                 guard !snapshotWriteInFlight else { return }
                 snapshotIntegrityReconcileQueued = false
+                let files = snapshotIntegrityFiles
+                snapshotIntegrityFiles = []
                 let retry = snapshotIntegrityRetryRequested
                 snapshotIntegrityRetryRequested = false
-                await runSnapshotIntegrityPass(retrySkipped: retry)
+                await runSnapshotIntegrityPass(files: files, retrySkipped: retry)
             }
         }
     }
@@ -262,13 +279,15 @@ extension MacSyncEngine {
         }
     }
 
-    private func runSnapshotIntegrityPass(retrySkipped: Bool) async {
+    private func runSnapshotIntegrityPass(files: Set<String>?, retrySkipped: Bool) async {
         guard isActive, let snapshotDir else { return }
         let lifecycleGeneration = snapshotLifecycleGeneration
         let digests = snapshotFileDigests
+        let watcher = snapshotIntegrityWatcher
         let dataRoot = PersistenceCore.defaultDataRoot()
         let result = await VolumeIO.result {
-            let report = MacSyncSnapshotIntegrity.reconcile(digests: digests, in: snapshotDir)
+            let report = MacSyncSnapshotIntegrity.reconcile(digests: digests, in: snapshotDir,
+                files: watcher?.isArmed == true ? files : nil)
             let skipsURL = ICloudSyncStatePaths.snapshotSkips(dataRoot: dataRoot)
             let skippedGroups: [String: String]?
             if FileManager.default.fileExists(atPath: skipsURL.path) {
@@ -289,6 +308,8 @@ extension MacSyncEngine {
         switch result {
         case .success(let value): (report, skippedGroups) = value
         case .failure(let error):
+            guard lifecycleGeneration == snapshotLifecycleGeneration, isActive, !Task.isCancelled else { return }
+            snapshotIntegrityFiles = nil
             syncError = "Snapshot integrity read did not finish: \(error.localizedDescription)"
             return
         }

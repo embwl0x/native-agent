@@ -43,7 +43,7 @@ package enum AgentACPApproval {
             BodyDecidedRow.post(turn: context.turn, requester: peer.name, tool: kind, sessionID: sessionID, dataRoot: dataRoot)
         } else { try Task.checkCancellation() }
         let verdict: AgentACPClient.PermissionVerdict =
-            if automaticallyAllowed || PeerTrust.ownerTrusts("peer:" + peer.id, dataRoot: dataRoot) { (true, nil) }
+            if automaticallyAllowed || (!needsUser && PeerTrust.ownerTrusts("peer:" + peer.id, dataRoot: dataRoot)) { (true, nil) }
             else { try await requestCard(request, peer: peer, context: context, inbox: inbox) }
         do {
             let stillConnected = try store.list().contains(where: { $0.id == peer.id })

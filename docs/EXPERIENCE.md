@@ -24,13 +24,44 @@ route on a happening. The attention consumer owns its examination and thought.
 The experience decodes a saved thought outcome as `hit`, `empty`, `withheld`, or `failed`.
 An absent outcome stays absent. An unfamiliar word makes the experience row unreadable.
 
+### Who spoke
+
+`MessageAttribution` belongs to one message. It records the author, the relay that
+brought the words and the evidence for that identification. Only verified direct
+evidence identifies the user as the incoming speaker. A contact quoting the user
+remains the speaker of the report. A name, title, role, prefix or grant cannot
+establish authorship. A known relay can carry words whose author is unknown.
+The optional `relay.reportedCodexThread` records a [Codex caller's report](agent-communication.md)
+on that message. Speaker evidence applies only to the speaker. The reported thread
+remains unverified and has no effect on routing or authority.
+
+The heard experience keeps the incoming message’s optional `attribution` alongside
+its face. After the conversation scope check, `record.read` shows the same
+`speaker`, `relay` and `evidence` as [`chat.message`](ONE_DOOR.md), with contact
+names beside their IDs when available. Older records without the field omit it.
+
+The heard face and the moment for immediate or deferred memory judgment share
+the same evidence. An absent historical field establishes no author. A saved
+moment without the field keeps its original digest speaker and origin. For new
+messages, attribution changes only the digest’s speaker presentation in memory
+judgment. Recall, write eligibility, steering, disclosure and permission checks
+keep their existing inputs.
+
 ### Attention settlement
 
 `ExperienceStore` saves the ordered membership of a thought, an attended night, or a
 conversational return before work. A delivery receipt without a return conversation is settled at
-posting. Any other stays owed and never opens a return batch by itself: forming a new batch on its
-route accepts older eligible receipts with the conversation as evidence, without a turn, carries at
-most the 20 newest, and opens only when another kind of return is present.
+posting. A receipt routed back to an ordinary conversation stays owed until another return
+can carry it or it ages out of the 20 newest eligible receipts. Older receipts are accepted
+against the conversation without a turn.
+
+For a receipt-only batch in `mind`, `MindStream` reads the live Desk once. An open item's
+experience dependency on the exchange or its delivery, or the complete exchange identifier
+in a saved wait, brings that receipt to the agent for judgment. The other receipts settle
+against the recorded contact delivery without a thought and remain readable. An unavailable
+Desk read leaves the receipts in the thought. Mixed batches, replies, failures and declared
+causes keep their own admission rules. Delivery proves neither a reply nor completion of the work.
+
 A batch with no members is valid. Non-owed happenings
 carry no acceptance to write. Missing or unreadable membership leaves settlement owed.
 `MindStream` supplies the checked reader claim and settlement evidence through `Attention`.
@@ -39,8 +70,9 @@ The return's completion ledger still owns its reply delivery.
 The store commits the batch terminal, any thought outcome, and acceptance of its owed inputs in
 one checked write. A failed write returns to `MindStream` and leaves the membership held.
 A completed batch accepts its members once. Stop leaves unspent inputs owed.
-A causal offer is spent with the checked admission claim under the
-[declared pursuit rule](INTENTIONS.md#declared-pursuit-waits).
+A causal offer is spent with the checked admission claim for a
+[declared wait](INTENTIONS.md#declared-pursuit-waits) or a
+[last step ending](INTENTIONS.md#when-the-last-pursuit-step-ends).
 [Turn recovery](TURN_RESILIENCE.md#process-continuation) returns saved evidence to `MindStream`.
 An attended night keeps a verdict for the same batch before committing acceptance.
 `MindStream` can retry that settlement from the verdict when attention reopens or Night is offered again.
@@ -49,9 +81,15 @@ A claimed night without a verdict stays held and owes repair.
 ## Reading the agent's own record
 
 `AppToolExecutor` implements `record.read` using the store's checked recording readers. It accepts
-`of: experiences` with exact `id`, literal `id_prefix`, `kind` and `open_only`, or `of: details`
-with `subject`, `subject_prefix`, `kind`, `source` and inclusive ISO `since`. Results are newest
-first (experiences by birth time and insertion, details by seq) with a positive `limit` (default
+`of: experiences` with exact `id`, literal `id_prefix`, `kind`, `open_only` and inclusive ISO `since`, or `of: details`
+with `subject`, `subject_prefix`, `kind`, `source`, `action` and inclusive ISO `since`.
+For example, `record.read {of:"details", action:"shell.run"}` selects trace dispatches
+by exact `payload.receipt.action` before counting or paging. It includes both begin and end
+rows with that action. It implies `source:"trace"` and `kind:"tool.dispatch"` and rejects
+conflicting filters. Unreadable dispatch JSON leaves action coverage unchecked. Work
+reviews keep their whole trace kind and reject `action`.
+
+Results are newest first (experiences by birth time and insertion, details by seq) with a positive `limit` (default
 20, at most 200 a page), `matched_total`, `returned`, `selected` and `has_more`. A page stops
 before the row that would take its stored bytes past 256 KiB, sizes read before any row is, and
 always holds one row. A detail larger than one answer keeps (the result retention limit less
@@ -71,6 +109,26 @@ With no serving conversation the read returns an empty scoped result. Missing st
 `record_unreadable` and preserves absence. Consent details use the Security log's receipt validator. An unreadable consent
 detail produces a gap while readable details still load.
 
+### Work reviews
+
+For one open Desk assignment, `record.read {of:"details", review_for:"desk.42", kind:"memory.promise"}`
+reads that trace kind across conversations, oldest commit first. Untrusted steering cannot use this
+view. Only a page limit, optional `source:"trace"` and the returned `review_page` continuation
+combine with it. A late result about an earlier turn belongs to the next read by its committed sequence.
+The read covers retained commitments only. An empty page says nothing about results still in progress.
+
+Follow `next` in the same turn. After examining the evidence, the agent can give `desk.note`
+the returned handle, its own words in `text` and the chosen page's `review_id` as `reviewed`.
+This records only through the end of that page. Later rows remain available even if the agent
+stops early. Reading alone leaves the position unchanged. An oversized row comes clipped, as on any detail page; an
+unreadable one is a gap naming its sequence, and acknowledging the page moves past both. A changed or closed item invalidates an outstanding review.
+
+The last acknowledgment for the kind travels on the existing note. Changing the next clock
+wake keeps the saved review. A different dependency, assignment, steering, installed source
+or expired boundary starts a visibly new review of retained evidence.
+An expired boundary during paging stops continuation. With no retained note, coverage starts at
+the first retained match. No review settles the assignment, a promise, or a delivery.
+
 An install or restart receipt stays open while its launch obligation is owed.
 The replacement process accepts that obligation on the original act and links
 the recorded build happening. An exact `record.read` projects the launch verdict
@@ -83,36 +141,80 @@ A letting-go names no attempt. The history comes only for an experience the
 read's conversation scope already shows, and it carries no evidence refs.
 The page's byte budget already counts the event rows it is read from.
 
+The next reading continues from what reached the model. Finishing an answer no longer
+counts as having read everything up to that instant. An event arriving during the final
+model call remains eligible at the next opening. The answer's `lifeReading` records how
+far each reading reached. The saved assistant row carries the same value so recovery can
+finish recording the answer. Provider output or an accepted silent round commits a complete
+reading, including an empty one. An incomplete reading keeps its known lower bound. If
+the bound is unknown or the reading never reached the model, its field is absent and the
+next opening looks back to the previous qualifying answer.
+
 `AgentScreen` uses one checked reading and renderer for Elsewhere and the turn's recent-life
-words. `ExperienceStore.conversationLife` reads from the requested step or last recorded nonempty
-answer indexed to that conversation or with a null address. It uses the last hour only when
-neither a step nor a qualifying answer supplies the boundary. It joins causal heard rows and
+words. `ExperienceStore.conversationLife` reads from the requested step or the latest nonempty
+answer with an Elsewhere boundary indexed to that conversation (on a turn that reads the user's
+[lineage](conversation-context-history.md#the-users-conversations-are-one-lineage), to any of the
+user's conversations in it) or with a null address; a reading of the mind stream also takes the
+latest answer that ended a thought of the agent's in silence, whichever is newer by the answer's time.
+Such an answer counts only when its thought completed (`hit` or `empty`, never `failed` or
+`withheld`) and settled by the reading's end, the thought and the answer each record an empty list of
+who steered them, and the answer recorded the boundary: what
+the agent read counts whether or not it then spoke, while a steered reading, which may have shown only
+shapes, never retires the fuller one owed to a trusted turn, and an omitted reading establishes nothing.
+It uses `lifeReading.elsewhereThrough`. Older answers without `lifeReading` supply their
+recording time. Only when neither a step nor a qualifying answer supplies the boundary
+does it use the last hour. It joins causal heard rows and
 thought answers, and can include the latest completed unsteered thought. The
-selection excludes `world` and `self`. The renderer withholds words from steered or unstamped rows
-and uses shapes on untrusted-steered turns. Where a line would say “in another conversation,” it
+selection excludes `world` and `self`. When Elsewhere includes acts, the same
+snapshot selects them within the reading window. Only ordinary acts with no recorded
+effect, no later events, one evidence reference, string causes and steering IDs,
+and empty addresses, claims and obligations skip reconstruction. The shared fold
+reads other shapes so unreadable records count against coverage. A recorded effect counts even
+when the act failed. The reader follows any missing causes by ID.
+The renderer withholds words from steered or unstamped rows
+and uses shapes on untrusted-steered turns. It uses the recorded speaker and relay
+only when quoting the heard words, including when it pairs them with an answer.
+A withheld quote reveals no attribution detail. Where a line would say “in another conversation,” it
 can say “in conversation 7AA7B549” when it discloses words from clean rows on a non-peer turn; a line
 that names its door (“on Mac chat”) adds the same “in conversation 7AA7B549”.
-Remember across conversations gates this reading.
+Remember across conversations gates this reading. The agent's own thought holds person continuity
+too (a turn of its own in the mind stream that no one untrusted steered): it replays no lineage, so
+the reading is how a thought knows what was said with the user since it last looked, in clipped
+lines, and what the agent did in every conversation. On a turn that reads the user's lineage, what the request
+[carries of it](conversation-context-history.md#the-users-conversations-are-one-lineage) is in front
+of the model, so the reading does not retell that; what the fit released it reads like any other life. Another conversation gives one run at a time: an exchange (the user's question and every row carrying the same run id, through that run's answer) or what the agent said there unasked (a run with no question, through its last words to the user). A run is taken only on positive evidence: at most one question, spoken by the user at the user's own door and steered by no one untrusted, and the agent's words in the same run steered by no one untrusted; nothing else of that conversation enters, and the same run is taken once, the turn's own conversation first. The agent's mind stream gives its thoughts the same way, one run at a time: a thought the agent opened itself, whose settled record names no one who steered it, that ended in words of the agent's that replay, from what woke it through those words; a thought that ended without words, or whose record of who steered it is missing, gives nothing. A `heard` or
+`answer` whose run the request carries, an act caused by such a turn, and a thought the request
+carries (unless it still owes something) give no line, and such a thought is not repeated as the last
+thought. What remains is what the request does not carry: thoughts the lineage did not take or the fit
+released, sends to contacts, contact replies, owed happenings, and exchanges the lineage did not take
+or the fit released.
 
 `TurnEngine` reads Elsewhere at context opening and reads subsequent changes between
-model rounds. An incomplete opening read keeps the lower bound it established, when available.
-An incomplete read between rounds keeps the cursor in place. Both readings clip quoted words
+model rounds. Each reading makes one fresh audience decision. A restricted peer
+gets only the peer view. The opening uses that same decision to withhold the
+agent's last thought from that peer. An incomplete read between rounds keeps the
+cursor in place. Both readings clip quoted words
 to 280 characters and keep the newest whole lines within 4,000 characters, including any
 shortening notice. When words or lines are cut, the notice
 points to `app {page:"home", item:"elsewhere"}` and gives the `chat.search` call for a single
 conversation using its short ID. It counts any omitted lines. The Elsewhere room keeps the wider
 limits of 2,000 characters per quote and 12,000 characters total.
 
-`ExperienceStore.lastSpoken` bounds recent acts by the last established delivery of a
-nonempty answer in the serving conversation. All of that answer's delivery obligations must
-have recorded acceptance. The latest of their acceptance times sets the boundary.
-A completed answer on the caller-result route is born with its conversation delivery accepted, because returning the result to the caller is that route's delivery, so its time is the boundary even when the caller never collects it: the boundary marks what the agent has done since it last answered here, not what the caller read.
-If no delivery is established, the newest retained slice is used. An unreadable boundary is
-a read failure. Acts are selected by their last change, so an older act's late settlement can
-still enter the window.
+Only the opening reads changed acts, decisions and runs. Between-round Elsewhere reads
+cannot advance that window. For recent acts, `ExperienceStore.lastSpoken` selects the
+latest delivered nonempty answer in this conversation that supplies a boundary. All its
+delivery obligations must have recorded acceptance. The latest acceptance orders deliveries.
+Returning a completed caller result establishes acceptance at birth even if the caller never
+collects it. In the mind stream a thought that ended in silence competes by its answer's recording
+time, compared with acceptance in whole milliseconds, under the same rule as Elsewhere and with its
+own `lifeReading.actsThrough`; it moves only this reading,
+never what counts as delivered to anyone. The window starts at `lifeReading.actsThrough`, or at
+that acceptance time for older answers without `lifeReading`. With no qualifying delivery the newest retained slice
+is used. An unreadable boundary is a read failure. Selection by last change lets an older
+act's late settlement enter the window.
 
 `TurnEngine` reads up to 96 changed act, decision or run rows. After excluding
-routine no-effect success, it checks up to 24 candidates with outcomes and reads up to 192
+routine no-effect success and acts caused by a turn the request carries of the user's lineage, it checks up to 24 candidates with outcomes and reads up to 192
 `tool.dispatch` details for their causes. Up to four lines survive the conversation and disclosure
 checks. The heading and lines use the Mac's clock. A steered or unstamped act outside the serving
 conversation shows its domain, status and effects. Where the shared recent-life rule permits words,
@@ -162,6 +264,37 @@ when present before drawing a conclusion about what the retained window contains
 
 ## What an act keeps
 
+`ChatToolDispatchTracer` makes the after-turn account at successful non-preview
+completion using the full redacted answer that goes into paging. The closing
+`tool.dispatch` detail stores `actAccount` beside the original bounded payload.
+Its id leads to the receipt, original result or recovery pointer for verification.
+It has the same retention as the detail. If the complete row exceeds the store's
+physical row size, the detail keeps the original payload and records the account
+as unavailable with the attempted byte count. An absent or unreadable account
+cannot supply proof. Readable siblings remain available.
+
+Beside its bounded argument preview (`args`, 500 characters) and `argKeys`, the closing
+`tool.dispatch` detail of one action's landed call keeps `called`: its own arguments
+exactly, when no redactor would alter them, its action takes no secret and they fit
+16 KiB ([one door](ONE_DOOR.md#scripts)). A row too large keeps it in its summary
+only while the row fits. Only `trace.calls` and the matching calls view can read it.
+Conversation filters apply before selecting the newest calls. Events, receipts
+and record reads leave it out.
+
+The receipt declares what the account keeps. A read-only act with no effects
+keeps its id, action, target, status and coverage; its target is the scalar
+arguments that say what it was aimed at, never the data it was handed. An omitted effects field on
+a declared read means none, as in a script or batch. The material read stays
+in the original record. Other acts keep the owner's compact receipt with
+verification, world evidence, side effects, errors and the returned value.
+
+A script or batch keeps its own effects and returned value once. Each completed
+step follows the same rule. The call digest or batch receipt id identifies
+steps already accounted for. A matching inner dispatch keeps its id and
+distinct evidence. Unmatched calls keep their compact evidence.
+A completed step outside a successful account stands on its own. The reader
+uses closing detail order across all levels, including interleaved calls.
+
 An act whose receipt says its effects `occurred` keeps, at birth, what it was about
 (`ChatToolDispatchTracer`). A `changed` claim's evidence names every distinct `handle`, `id`, `*_id`
 and `*Id` anywhere in its owner's whole result, read after the same redaction the retained result
@@ -183,7 +316,21 @@ Inspect source evidence through the action, conversation or record pointer the o
 
 ## Delivery and face
 
-An answer can be produced while delivery is still open. `ForPerson` records addressed matters
+An answer can be produced while delivery is still open.
+For [promise capture](INTENTIONS.md#promises-the-agent-makes), the digest can cite the
+actual telling in a delivered local reply. On a caller-result route it can rule out a new
+report owed to that caller only when the recorded answer matches the run, heard input and
+conversation, has an accepted delivery with evidence, and contains the quoted reply words.
+That acceptance gives no authority to close a promise to the user. For an act, the digest must
+quote the named act's own [outcome](#what-an-act-keeps) exactly, including for a nested step.
+A number or boolean answer must be quoted in full. The target alone proves nothing.
+For a promised check, quote `complete` from the read's coverage. The judgment
+must find the answer for that scope in the reply and can check it against
+the script's return. A partial read or empty reply leaves the check open.
+When a message receipt includes delivery facts, observed reach or read supplies delivery
+evidence. Acceptance alone leaves delivery unproved.
+
+`ForPerson` records addressed matters
 and ties completion to the destination's evidence. Answering or putting away a matter closes
 unstarted deliveries and existing retry debt in the same write. A delivery recorded as
 `dispatch_started` or `outcome_unknown` stays open for its transport verdict or receipt. A rejection after closure
@@ -207,6 +354,18 @@ traffic never pushes an Inbox row out. An exact matter outside the reading is st
 from the experience record, so a delivery or its outcome never depends on the window. A matter
 keeps the destination it was first committed to: a refresh keeps that
 destination and takes the new words.
+
+The owner subscribes to writes before loading. It restores both windows and the
+open matters as one reading, replacing the per-record broadcasts at launch.
+Readers that subscribe get the current state by default. Desk and Today register
+for changes before their own first read, so neither asks for a second read at
+registration. Buffered writes still pass through
+the same ordering and eviction checks. Live changes and recovery after a failed
+load wake the readers. The owner orders matters once per change and derives Inbox
+cards on demand. Today takes the card, its status and its answer actions together
+from that reading. Inbox counts, the Inbox page and Today's notes follow changes
+to Inbox rows, including a matter entering or leaving the Inbox. Delivery traffic
+still reaches full subscribers and the Desk notification runner.
 
 An answered request whose continuation failed is unfinished: it keeps its answer and its Try again
 and shows under Went wrong in the Inbox only, outside the folded history. It is not a pending
@@ -261,10 +420,13 @@ conversation it opens, and a phone publication already retained under its event 
 
 ## Repair is owed
 
-`RepairOwed` files one inspectable obligation for a named operation and owner, with its cause and
-lever when known. Repeated failures add evidence to open debt and can refresh its wording within
-the saved steering scope. The store checks claims on open births before replaying matching
-records. When a birth's claims cannot be read, the lookup reports the damage and the repeated
+`RepairOwed` files an inspectable obligation for a named operation and owner, with its cause and
+lever when known. For an ability, the failed run also distinguishes operations under that name.
+Repeated failures of the same operation add evidence to open debt and can refresh its wording within
+the saved steering scope. Claims only accumulate. A current, readable view of all open
+records can therefore rule out a claim. On a possible match or without that view the
+store checks claims on open births before replaying matching records. A later claim
+alone cannot establish a match. When a birth's claims cannot be read, the lookup reports the damage and the repeated
 failure, with any supplied action receipt, stays owed until the lookup reads. A refusal after
 settlement opens new debt. No-effect `agent.verify` probes and no-effect pre-execution
 refusals are excluded from owed repair. An action's
@@ -273,6 +435,24 @@ filing a repair of its own. Cancelled ability accounting and rejected Memory jud
 retain their failure evidence without filing repair for the ledger or the digest.
 
 An operation or its named lever settles repair with evidence of its own recovery.
+For an ability, only a successful return to the failed operation can earn acceptance.
+Saving or enabling a revision and succeeding elsewhere in the ability leave that repair open.
+Run accounting and dispatch, including calls inside scripts, use the same comparison.
+The birth claim holds the ability, executed version, input digest and a digest of the ordered
+call names and source lines. Status and effects tell how those calls went. They can change
+on recovery. A run that stopped at a recorded failed call may continue beyond it on success.
+Otherwise the whole call sequence must match. The same input and confirmed calls under a
+revised implementation show recovery after revision. With unchanged code an outside condition
+may have changed. Neither observation establishes the cause.
+
+A changed input may be a correction. A different path may have served another purpose.
+The repair keeps the comparison with its evidence and Home shows what remains uncertain.
+Absent or incomplete evidence, including a run with no recorded calls, leaves equivalence
+for the agent to judge. An older ability debt has no failed-operation claim and reads as
+unknown under that same rule. A later failure cannot supply its missing identity.
+Use `repair.let_go` with a reason when the work no longer calls for repair.
+Never replay an effect for proof.
+
 `DoctorStatusProjection` can settle on the owning check's `ok`, `off` or `not needed` reading.
 `DoctorLoopRecovery` checks for a clean completed or legitimate idle tick newer than the debt.
 Retries, restarts and unrelated successes add no proof of recovery.
@@ -293,7 +473,34 @@ their recorded words until the owner updates them.
 `Owed` and `Flow` use the same record for obligations and progress. Reconcile uncertain
 effects with their owner before repeating the action. [Desk](DESK.md) owns `repair.let_go`.
 
+### Residual repair beats
+
+For a committed [residual repair](SUBCONSCIOUS.md#residual-field-repair), the existing `body`
+detail for `organ:residual_repair` of kind `beat` carries `progress.receiptID` and the field's
+`progress.generation` at commit. Each receipt distinguishes its beat even when the outcome and
+note repeat within an hour. `captured`, `moved` and `remaining` under `progress` use the first
+24 hexadecimal digits of each target ID's SHA-256 so successive passes can be compared without
+putting target names in the beat. The latest receipt in `cognition/organism_state.json` keeps
+the IDs themselves. An older beat without progress leaves those sets unknown.
+
 ## Storage
+
+For lived recall, two SQLite expression indexes narrow the births to
+inspect. A transcript reference normally leads the evidence, followed by
+the door and possibly a speaker. A later transcript reference, more than
+three entries, or a message ID outside plain ASCII puts the birth in the
+group inspected on every lookup. Requested IDs use canonical composition
+for the index. The original source and ID still decide the match. The
+second index selects a single answer cause directly and includes every
+nonempty cause list of another shape for inspection. The reader checks
+membership, attribution, steering and completion against the records
+together in one snapshot. Neither index records a permission decision.
+
+History and the current view of open work and the 64 most recently updated experiences
+stream through the same ordered fold. Each record keeps its evidence in order. Long
+sequences of additions use a temporary set of source and ID pairs to recognize repeats.
+The set ends with the record. A clean transaction that changes no rows can retain the
+current view under the same database, file and writer checks as a detail-only write.
 
 `ExperienceStore.record` queues each owner's write per experience as a value (`ExperienceStore.Write`):
 a birth, appended changes (optionally only what is still open), a precondition, a matter's closing,

@@ -12,6 +12,8 @@ public struct FeatureSurfaceRecord: Codable, Sendable, Equatable {
     public var kind: String
     public var status: String
     public var description: String
+    public var userTitle: String
+    public var userLine: String
     public var triggers: [String]
     public var permissions: [String]
     public var riskClass: String
@@ -22,12 +24,13 @@ public struct FeatureSurfaceRecord: Codable, Sendable, Equatable {
     public var endpoints: [String]
 
     public init(
-        sourceId: String, name: String, description: String, triggers: [String],
+        sourceId: String, name: String, description: String, userTitle: String, userLine: String, triggers: [String],
         permissions: [String], riskClass: String, updatedAt: String,
         endpoints: [String]
     ) {
         self.id = "feature:\(sourceId)"; self.sourceId = sourceId; self.name = name
         self.kind = "feature"; self.status = "ready"; self.description = description
+        self.userTitle = userTitle; self.userLine = userLine
         self.triggers = triggers; self.permissions = permissions
         self.riskClass = riskClass; self.autoload = false
         self.useCount = 0; self.lastUsedAt = nil
@@ -65,6 +68,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
                 Manifest-routed access map and scheduler templates for email, calendar, reminders, Mac notifications, and iPhone receipts. Rendering \
                 the surface does not create jobs.
                 """,
+            userTitle: "Watching Mail, Calendar and Reminders",
+            userLine: "I can watch Mail, Calendar and Reminders once you allow each one, and tell you what I find by notification.",
             triggers: ["watch email", "watch calendar", "watch reminders", "monitor inbox", "assistant jobs", "mac assistant"],
             permissions: ["mac_control", "connector_read", "scheduler"],
             riskClass: "manifest_setup",
@@ -75,6 +80,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "chat_sessions",
             name: "Persistent Multi-Session Chat",
             description: "Restart-safe chat sessions with history, context receipts, Telegram session mapping, and typing state.",
+            userTitle: "Conversations",
+            userLine: "I keep each conversation and its history, Telegram chats included.",
             triggers: ["chat", "conversation", "session", "telegram chat"],
             permissions: [],
             riskClass: "app_data",
@@ -85,6 +92,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "memory_system",
             name: "Layered Memory and Skill Memory Graph",
             description: "Layered memory retrieval, pin/delete controls, graph search, entity memory, vector status, and memory governance actions.",
+            userTitle: "My memory",
+            userLine: "I remember what matters and recall it when it helps; you can pin, correct or forget most of it.",
             triggers: ["remember", "memory", "recall", "graph search", "knowledge"],
             permissions: [],
             riskClass: "app_data",
@@ -95,6 +104,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "personality_engine",
             name: "Persona Engine 2.0",
             description: "Selectable persona mode, trait sliders, compiled prompt packets, and living SOUL/VOICE/GROWTH/USER documents.",
+            userTitle: "My personality and voice",
+            userLine: "My personality and voice come from persona documents you can read and switch.",
             triggers: ["personality", "voice", "soul", "female", "male", "AI"],
             permissions: [],
             riskClass: "instruction",
@@ -105,6 +116,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "skills",
             name: "Abilities",
             description: "The abilities you grow arrive as their own actions (authored.<id>); read their code with ability.read only for review.",
+            userTitle: "Abilities I grow",
+            userLine: "I grow abilities, and each one becomes an action I can use.",
             triggers: ["ability", "skill", "procedure", "run a skill", "repeatable workflow"],
             permissions: [],
             riskClass: "routine",
@@ -115,6 +128,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "runnable_tools",
             name: "Sandboxed Runnable Tools",
             description: "JavaScript tools share the ability lifecycle, exact admission, ordinary Trust gates and explicit repair obligations.",
+            userTitle: "Tools I write",
+            userLine: "Tools I write in JavaScript are kept and run by the app the same way as my abilities.",
             triggers: ["tool", "script", "parse", "convert", "validate", "automate"],
             permissions: ["app_data_read"],
             riskClass: "sandboxed_tool",
@@ -125,6 +140,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "capability_foundry",
             name: "Capability Foundry",
             description: "Unified index for feature surfaces, skills, tools, and catalog packs without loading all bodies into context.",
+            userTitle: "Looking up my features",
+            userLine: "I look up my built-in features by name or by words in them, without reading them all.",
             triggers: ["capability", "what can you do", "feature", "tool list", "skill list"],
             permissions: [],
             riskClass: "read_only",
@@ -135,6 +152,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "proactive_autonomy",
             name: "Proactive Autonomy",
             description: "Durable goals, opportunity scoring, shadow/notify canaries, outcome receipts, and iOS inbox surfacing for the agent's own ideas.",
+            userTitle: "Ways I can help",
+            userLine: "On a schedule I scan for ways to help and bring what I find to you.",
             triggers: ["proactive", "ideas", "autonomy", "open loops", "help without asking"],
             permissions: [],
             riskClass: "notify_or_shadow",
@@ -149,6 +168,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
                 and present; instructions make a line a researcher, critic or specialist in place of the agent's persona. Several at once run side by side, \
                 each ending as news where it started.
                 """,
+            userTitle: "My own lines of work",
+            userLine: "I can run separate lines of my own work side by side; each comes back to me when it ends.",
             triggers: ["swarm", "subagent", "subagents", "multi-agent", "bug hunt", "parallel review", "review crew", "agent council", "line"],
             permissions: ["trust_center_inherited_tools"],
             riskClass: "trust_gated",
@@ -162,6 +183,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
                 SearXNG research, URL fetch/source capture, and live browser actions governed by Trust permissions and \
                 approval requirements.
                 """,
+            userTitle: "Web research and browsing",
+            userLine: "I search the web, read pages and drive a visible browser.",
             triggers: ["research", "search", "web", "browser", "source", "fetch"],
             permissions: ["network"],
             riskClass: "network_read",
@@ -172,6 +195,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "connectors",
             name: "Connector Registry and Actions",
             description: "Telegram, SearXNG, local files, native surfaces, email, and calendar connector records with safe dry-run action receipts.",
+            userTitle: "Connected services",
+            userLine: "I reach the services you connect, such as Telegram, Slack, Shortcuts and shared folders.",
             triggers: ["connector", "telegram", "calendar", "email", "workspace", "local files"],
             permissions: ["network", "workspace_read"],
             riskClass: "approval_gated",
@@ -182,6 +207,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "trust_doctor",
             name: "Trust and Doctor",
             description: "Policy simulation, backups, provider repair, SearXNG autodetect, OAuth browser login, and support diagnostics.",
+            userTitle: "Health checks and backups",
+            userLine: "I run health checks, make backups, help you sign in to providers again and build support reports.",
             triggers: ["doctor", "repair", "safe", "permission", "trust", "backup", "oauth"],
             permissions: [],
             riskClass: "safety_surface",
@@ -192,6 +219,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "native_mac_power",
             name: "Native macOS Power",
             description: "App-owned runtime, native actions, notification readiness, App Intent registry, browser readiness, and local app state.",
+            userTitle: "Working on your Mac",
+            userLine: "I act on your Mac through its own actions, notifications and the browser.",
             triggers: ["mac", "native", "notification", "app intent", "daemon"],
             permissions: ["macos"],
             riskClass: "approval_gated",
@@ -202,6 +231,8 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
             sourceId: "eval_release_ops",
             name: "Evals, Release, and Agent Ops",
             description: "Evaluation records, watchdog, runtime traces, production support exports, and ops health snapshots.",
+            userTitle: "Work records for support",
+            userLine: "I keep traces of how my work runs and can bundle them into an export or a support report.",
             triggers: ["eval", "test", "release", "watchdog", "ops", "trace", "support export"],
             permissions: [],
             riskClass: "read_only",

@@ -21,7 +21,7 @@ extension TurnRunner {
             userMessage: turn.queryUserMessage ?? userMessage,
             sessionId: sessionId,
             mode: .inject,
-            maximumCharacters: try ContextBudgetPolicy.resolve(turn: turn, dataRoot: dataRoot).capsuleChars,
+            maximumCharacters: try ContextBudgetPolicy.resolve(turn: turn).capsuleChars,
             turnKind: Self.cognitiveMessageTurnKind(),
             fromUser: fromUser,
             previousUserTurnAt: fromUser ? UserTurnStamp.previous(dataRoot: dataRoot) : nil,

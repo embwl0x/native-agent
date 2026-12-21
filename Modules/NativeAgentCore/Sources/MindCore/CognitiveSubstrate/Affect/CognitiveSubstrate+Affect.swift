@@ -1,7 +1,8 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+Affect.swift` | `CognitiveSubstrate`: `canonicalAffectProjection`, `decayAffectInMemory`, `applyAffectFromEvent` |
+import SenseCore
+// Blueprint: | `CognitiveSubstrate+Affect.swift` | Affect projection and recovery, dream influence on completed replies and the one-hour cooldown on feeling a memory again |
 
 public struct CognitiveRegisterChoice: Codable, Sendable, Equatable {
     public enum Stretch: String, Codable, Sendable { case conversation, until, untilReplaced = "until_replaced", released }
@@ -113,6 +114,11 @@ extension CognitiveSubstrate {
                 let age = max(0, fixedAt.timeIntervalSince(care.createdAt))
                 novelty += abs(first.moved) * pow(0.5, age / CognitiveCare.Depth.now.halfLife)
             }
+            if care.open != nil {
+                for moment in care.story where moment.felt == Self.careTouchFelt && moment.by == .world && moment.at <= fixedAt {
+                    novelty += abs(moment.moved) * pow(0.5, fixedAt.timeIntervalSince(moment.at) / CognitiveCare.Depth.now.halfLife)
+                }
+            }
         }
         return OrganismLifeReading(
             affect: current, novelty: novelty.clamped01(), careTension: careTension.clamped01(),
@@ -141,8 +147,7 @@ extension CognitiveSubstrate {
         }
         guard let incoming = nodes.filter({ node in
             let kind = node.metadata["eventKind"]?.stringValue.flatMap(CognitiveEventKind.init(rawValue:))
-            return (kind == .userMessageReceived || kind == .userCorrection)
-                && (node.sourceClass == .userStated || node.metadata["origin"]?.objectValue?["authored"] == .string("human"))
+            return (kind == .userMessageReceived || kind == .userCorrection) && node.metadata["sessionId"]?.stringValue != Attention.stream
         }).max(by: { $0.lastActivatedAt < $1.lastActivatedAt }) else {
             if now >= floorAt { cachedTopicNovelty = (floorAt, .distantPast, 0) }
             return 0
@@ -183,7 +188,7 @@ extension CognitiveSubstrate {
     private func currentHandPain(at fixedAt: Date) -> [OrganismHandPain] {
         var seen = Set<String>()
         var pain: [OrganismHandPain] = []
-        let window = fixedAt.addingTimeInterval(-30 * 60)...fixedAt
+        let window = ContinuityField.handPainWindow(at: fixedAt)
         let nodes = field.peekNodes().filter { $0.kind == .toolObservation && $0.turnKind.contributesToLivedState && window.contains($0.lastActivatedAt) }
             .sorted {
                 if $0.lastActivatedAt != $1.lastActivatedAt { return $0.lastActivatedAt > $1.lastActivatedAt }
@@ -267,11 +272,11 @@ extension CognitiveSubstrate {
             next.taskPressure = saturatingApproach(next.taskPressure, -0.1)
         }
         next = refelt(next, for: event, at: now)
-        next = colored(next, byResidueAt: now)
-        affect = next
         if event.kind == .assistantTurnCompleted {
+            next = colored(next, byResidueAt: now)
             consumeDreamResidueTurn(at: now)
         }
+        affect = next
         return next
     }
 
@@ -300,11 +305,10 @@ extension CognitiveSubstrate {
                   ids.contains(where: { served.contains($0) })
             else { continue }
             let servedHere = ids.filter { served.contains($0) }
-            if let last = lastRefeltAt[node.id],
-               now.timeIntervalSince(last) < Self.refeelRefractory { continue }
+            if let last = lastRefeltAt[node.id], Self.refeelActive(last, at: now) { continue }
             if servedHere.contains(where: {
                 guard let last = lastRefeltRecordAt[$0] else { return false }
-                return now.timeIntervalSince(last) < Self.refeelRefractory
+                return Self.refeelActive(last, at: now)
             }) { continue }
             lastRefeltAt[node.id] = now
             for id in servedHere { lastRefeltRecordAt[id] = now }
@@ -318,18 +322,27 @@ extension CognitiveSubstrate {
                 next.arousal = saturatingApproach(next.arousal, -pull * 0.5)
             }
         }
-        if applied > 0 { pruneRefeelLedger(at: now) }
+        if applied > 0, lastRefeltAt.count > 64 || lastRefeltRecordAt.count > 64 { pruneRefeelLedger(at: now) }
         return next
     }
 
+    static func refeelActive(_ date: Date, at now: Date) -> Bool {
+        (0..<refeelRefractory).contains(now.timeIntervalSince(date))
+    }
+
     private func pruneRefeelLedger(at now: Date) {
-        guard lastRefeltAt.count > 64 || lastRefeltRecordAt.count > 64 else { return }
-        lastRefeltRecordAt = lastRefeltRecordAt.filter {
-            now.timeIntervalSince($0.value) < Self.refeelRefractory
+        lastRefeltRecordAt = lastRefeltRecordAt.filter { Self.refeelActive($0.value, at: now) }
+        lastRefeltAt = lastRefeltAt.filter { Self.refeelActive($0.value, at: now) }
+    }
+
+    func removeForgottenRefeelEntries(_ forgotten: Set<String>) -> Bool {
+        let count = lastRefeltRecordAt.count + lastRefeltAt.count
+        for id in forgotten { lastRefeltRecordAt.removeValue(forKey: id) }
+        if !lastRefeltAt.isEmpty {
+            let retained = Set(field.peekNodes().map(\.id))
+            lastRefeltAt = lastRefeltAt.filter { retained.contains($0.key) }
         }
-        lastRefeltAt = lastRefeltAt.filter {
-            now.timeIntervalSince($0.value) < Self.refeelRefractory
-        }
+        return count != lastRefeltRecordAt.count + lastRefeltAt.count
     }
 
     static func memoryRecordIDs(fromEventMetadata metadata: [String: JSONValue]) -> [String] {
@@ -400,7 +413,7 @@ extension CognitiveSubstrate {
         )
     }
 
-    func restoreAffect(from payloads: [JSONValue]) {
+    func restoreAffect(from payloads: [JSONValue], at now: Date) {
         guard case .object(let object)? = payloads.first,
               let updatedAt = dateValue(object["updatedAt"]) else { return }
         affect = CognitiveAffectState(
@@ -423,6 +436,12 @@ extension CognitiveSubstrate {
         }
         lastUserPresenceAt = dateValue(object["lastUserPresenceAt"])
         lastWarmPresenceAt = dateValue(object["lastWarmPresenceAt"])
+        lastRefeltAt.removeAll(keepingCapacity: true)
+        for (key, value) in object["refeltNodes"]?.objectValue ?? [:] {
+            if let node = UUID(uuidString: key), let date = dateValue(value) { lastRefeltAt[node] = date }
+        }
+        lastRefeltRecordAt = (object["refeltRecords"]?.objectValue ?? [:]).compactMapValues { dateValue($0) }
+        pruneRefeelLedger(at: now)
     }
 
     private func affectRecoveryDelays(

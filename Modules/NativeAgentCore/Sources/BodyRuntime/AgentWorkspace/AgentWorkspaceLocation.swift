@@ -52,6 +52,7 @@ enum AgentWorkspaceAction: Sendable {
     case openArrival(String)
     case dismissArrival(String)
     case open(AgentWorkspaceLocation)
+    case moreWork(AgentScreen.WorkPage)
     case message(agent: String, conversation: String?, name: String? = nil)
     case followUpSavedReply(AgentWorkspaceSavedReply)
     case perform(tool: String, input: [String: JSONValue], title: String, textField: String?, isEffect: Bool)

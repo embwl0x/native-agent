@@ -101,6 +101,10 @@ extension ChatMessage {
 }
 
 extension ChatMessage: MacChatRetryMessage {
+    public var retryAttribution: MessageAttribution? {
+        if metadata?.attribution?.speaker == .owner, metadata?.origin != nil { return .unknown }
+        return metadata?.attribution
+    }
     public var retryOrigin: ChatMessageOrigin? {
         guard let recorded = metadata?.origin else { return nil }
         var origin = ChatMessageOrigin(surface: recorded.surface ?? "unreadable", agent: recorded.agent,
@@ -123,7 +127,7 @@ extension ChatMessage: MacChatRetryMessage {
 extension ChatMessage: FirstRunWelcomeMessage {
     public var firstRunMechanicalKind: String? { metadata?.mechanicalKind }
     public var firstRunTurnCompleted: Bool {
-        metadata?.completionState == "completed"
+        (metadata?.completionState == "completed" || metadata?.terminalState == "waiting")
             && metadata?.partial != true && metadata?.cancelled != true
     }
 }

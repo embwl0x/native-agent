@@ -48,8 +48,12 @@ extension NativeAgentEngine {
                     }
                     bundle = candidate.digest
                     let unsealed = ["proof", "record", "candidate"]
-                    let shippedUnsealed = current.map { !AbilityStore.isSeed($0) && $0.body == seed.body
-                        && $0.metadata.filter { !unsealed.contains($0.key) } == seed.metadata.filter { !unsealed.contains($0.key) } } ?? false
+                    func matchesUnsealedSeed(_ current: AbilityStore.File) -> Bool {
+                        if seed.kind == .turn, current.metadata["proof"] != nil || current.metadata["candidate"] != nil { return false }
+                        return !AbilityStore.isSeed(current) && current.body == seed.body
+                            && current.metadata.filter { !unsealed.contains($0.key) } == seed.metadata.filter { !unsealed.contains($0.key) }
+                    }
+                    let shippedUnsealed = current.map(matchesUnsealedSeed) ?? false
                     if let current, !AbilityStore.isSeed(current), !shippedUnsealed,
                        try seed.kind != .part || !programs.samePart(current, as: candidate) {
                         try tellShippedBeside(current, shipped: seed, digest: candidate.digest, source: url, dataRoot: dataRoot)
@@ -92,7 +96,8 @@ extension NativeAgentEngine {
                         }
                         if followed != nil, seed.kind == .turn, current.bodyDigest == kept.bodyDigest, current.part == kept.part,
                            current.metadata["version"] == kept.metadata["version"] { return true }
-                        return try shippedUnsealed || seed.kind == .part && programs.samePart(current, as: candidate)
+                        return try (seed.kind == .turn ? matchesUnsealedSeed(current) : shippedUnsealed)
+                            || seed.kind == .part && programs.samePart(current, as: candidate)
                     }
                     if displaced != nil, let followed { moved.append((seed.id, followed, candidate.digest)) }
                 } catch {

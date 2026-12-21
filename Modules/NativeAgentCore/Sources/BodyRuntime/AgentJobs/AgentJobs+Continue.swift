@@ -36,12 +36,18 @@ extension AgentJobs {
         if let refusal { return refused("not_continued", refusal + " Nothing was started.", path: "continue") }
         guard job.state.isTerminal else { return working(id) }
         let peers = Array(Set(limits.peers + limits.elevated)), elevated = limits.elevated, fileAccess = limits.fileAccess
+        let ending = job.returnOnce
         let opening: AgentJobFlights.Reopening
         do {
             opening = try await AgentJobFlights.shared.reopen(id, dataRoot: dataRoot, {
                 try store.reopen(id) { job in
                     guard job.isOwn, job.state.isTerminal, job.stoppedByHer != true, job.commission.session == scope,
                           try DataRootLife.isCurrent(job.lifeID, in: dataRoot) else { return false }
+                    guard job.returnOnce == ending else { return false }
+                    if job.judgment == nil {
+                        try job.judge(.continued, once: ending, session: scope, evidence: "next brief:" + SHA256Hex.of(utf8: brief),
+                                      steering: peers.sorted())
+                    }
                     let carried = Set((job.peers ?? []) + peers + (job.report?.sources ?? []))
                     job.peers = carried.isEmpty ? nil : carried.sorted()
                     job.fileAccess = job.fileAccess.map { $0.intersecting(fileAccess) } ?? fileAccess
@@ -61,6 +67,9 @@ extension AgentJobs {
                     return true
                 }
             }) { opened in
+                if let decision = opened.judgments?.last, decision.ending == ending, decision.choice == .continued {
+                    decision.record(root: dataRoot)
+                }
                 await consume(id, line.next(opened, elevated: elevated), dataRoot: dataRoot, register: register)
             }
         } catch { return failed("\(id) could not be continued: \(error.localizedDescription). Nothing was started.", effects: "none") }

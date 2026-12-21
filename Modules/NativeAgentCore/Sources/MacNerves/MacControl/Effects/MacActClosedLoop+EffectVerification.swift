@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MacActClosedLoop+EffectVerification.swift` | Compare intended effects and adjudicate checked action evidence |
+// Blueprint: | `MacActClosedLoop+EffectVerification.swift` | Compare intended effects and adjudicate checked action evidence; typed text that differs only in letter case arrived, recased by the app; a change only observed (a key's focus, value or selection) is acted with verification not required, never verified |
 
 extension MacActClosedLoop {
     public static func destinationMatchesIntent(
@@ -18,35 +18,39 @@ extension MacActClosedLoop {
 
 
     public static let navigationVerbs: Set<MacActVerb> = [.open]
+    static let unreadableEffect = "The input went out, but the declared effect could not be read back."
 
     public struct ActClassification: Sendable, Equatable {
         public let status: String
         public let reason: String?
         public let note: String?
         public let readoutOnly: Bool
+        public let observedOnly: Bool
         static let readoutOnlyScope = "readout_only"
 
-        public init(status: String, reason: String? = nil, note: String? = nil, readoutOnly: Bool = false) {
+        public init(status: String, reason: String? = nil, note: String? = nil, readoutOnly: Bool = false, observedOnly: Bool = false) {
             self.status = status
             self.reason = reason
             self.note = note
-            self.readoutOnly = readoutOnly
+            self.readoutOnly = readoutOnly || observedOnly
+            self.observedOnly = observedOnly
         }
 
         var receipt: [String: JSONValue] {
-            ["status": .string(status), "verified": .bool(status == "acted"),
-             "verification": .string((status == "acted" ? MotorVerificationState.satisfied
-                : status == "acted_mismatch" ? .failed : .unverified).rawValue),
+            let verification: MotorVerificationState = observedOnly ? .notRequired
+                : status == "acted" ? .satisfied : status == "acted_mismatch" ? .failed : .unverified
+            return ["status": .string(status), "verified": .bool(verification == .satisfied),
+             "verification": .string(verification.rawValue),
              "status_reason": reason.map(JSONValue.string) ?? .null,
              "status_note": note.map(JSONValue.string) ?? .null,
-             "verification_evidence": status == "acted" ? note.map(JSONValue.string) ?? .null : .null,
+             "verification_evidence": verification == .satisfied ? note.map(JSONValue.string) ?? .null : .null,
              "verification_scope": .string(readoutOnly ? Self.readoutOnlyScope : "declared_effect")]
         }
     }
 
     enum DeclaredEffect {
         case text(String?)
-        case textDigest(String)
+        case textDigest(String, location: String)
         case placement(MacSavePanelPlacement, String?)
         case selectAll
         case selected
@@ -74,16 +78,16 @@ extension MacActClosedLoop {
         let readback: String
         var readoutOnly = false
         var mismatch = "The declared effect differs from the target's accessibility state."
-        var unobserved = "The input went out, but the declared effect could not be read back."
+        var unobserved = unreadableEffect
         var unobservedReason = "effect_unreadable"
         switch effect {
-        case .textDigest(let expected):
-            readback = "The complete AXValue matches the declared after condition."
-            mismatch = "The complete AXValue does not match the declared after condition."
-            unobserved = "The complete AXValue could not be read back for the declared after condition."
+        case .textDigest(let expected, let location):
+            readback = "I read the complete declared text at \(location). The reading is in answer.value."
+            mismatch = "The complete text at \(location) differs from the declaration. "
+                + (redactingText ? "The reading is withheld because it could be a secret." : "The reading is in answer.value.")
+            unobserved = "I couldn't read the complete text at \(location) to check the declaration."
             unobservedReason = "after_predicate_unobserved"
-            if !redactingText, let value = value(),
-               !MacScreenViewBuilder.isSecretField(role: "AXTextField", subrole: nil, label: nil, value: value) {
+            if let value = value(), !MacScreenViewBuilder.isSecretField(role: "AXTextField", subrole: nil, label: nil, value: value) {
                 matches = SHA256Hex.of(utf8: value) == expected
                 if matches == false { return ActClassification(status: "acted_mismatch", reason: "after_predicate_mismatch", note: mismatch) }
             } else { matches = nil }
@@ -91,7 +95,7 @@ extension MacActClosedLoop {
             readback = "The complete AXValue matches the declared edit."
             guard let expected, let value = value(),
                   !MacScreenViewBuilder.isSecretField(role: "AXTextField", subrole: nil, label: nil, value: value) else {
-                return ActClassification(status: "acted_unobserved", reason: "effect_unreadable",
+                return ActClassification(status: "acted_unobserved", reason: expected == nil ? "effect_unreadable" : "text_unread",
                     note: "The input went out, but the complete text value could not be read back.")
             }
             matches = value == expected
@@ -114,6 +118,10 @@ extension MacActClosedLoop {
                         note: valueBefore == nil
                             ? "The field reads differently from what was typed: \(quoted). Whether the input landed is unknown."
                             : "The field still reads what it read before typing: \(quoted). The input did not show up there.")
+                }
+                if value.caseInsensitiveCompare(expected) == .orderedSame {
+                    return ActClassification(status: "acted", reason: "text_recased",
+                        note: "The text arrived, and the app changed its capitalization" + (redactingText ? "." : ": \(quoted)."))
                 }
                 return ActClassification(status: "acted_changed", reason: "text_changed",
                     note: "The field took the input and now reads differently: \(quoted). Read what it says before typing again.")
@@ -160,7 +168,7 @@ extension MacActClosedLoop {
             if diff?.modalAppeared == true { return .init(status: "acted", note: "A modal appeared on the target window.") }
             if diff?.modalDisappeared == true { return .init(status: "acted", note: "The modal containing the pressed control closed.") }
             let surfaceChanged = surfaceChanged()
-            readback = surfaceChanged == true ? "A window opened in the target app."
+            readback = surfaceChanged == true ? "Another window of the target app is showing now."
                 : press != nil ? "The pressed control's own accessibility content changed."
                 : "The target's accessibility surface changed."
             mismatch = "The target's AX surface is unchanged; a surface transition was expected."
@@ -198,7 +206,7 @@ extension MacActClosedLoop {
                 }
             } else { matches = nil }
         case .dismissed:
-            if let change = transition(), change != .attached { return .init(status: "acted", note: change.rawValue) }
+            if let change = transition(), change != .attached, change != .popover { return .init(status: "acted", note: change.rawValue) }
             let dismissed = dismissed(), processGone = processGone()
             readback = "The target window or modal is no longer present in its process."
             mismatch = "The target window or modal is still present; dismissal was expected."

@@ -179,7 +179,7 @@ extension TrustBackupPersistence {
             throw Self.backupError(code: 422, "Backup does not contain the live persona scope.")
         }
         try Self.requireRegularDirectory(dataDir.appendingPathComponent("persona"))
-        try Self.requireRegularFile(dataDir.appendingPathComponent("persona/SOUL.md"), maximumBytes: nil)
+        try Self.requireRegularFile(dataDir.appendingPathComponent("memory/memory.sqlite"), maximumBytes: nil)
         if requireRestorableAuthority {
             guard copied.contains("abilities"), copied.contains("chat/sessions.json") else {
                 throw Self.backupError(code: 422,
@@ -263,15 +263,17 @@ extension TrustBackupPersistence {
         try VolumeIO.requireReadyForReading(path)
         let handle = try FileHandle(forReadingFrom: path)
         defer { try? handle.close() }
+        return try fileDigest(handle)
+    }
+
+    static func fileDigest(_ handle: FileHandle) throws -> (sizeBytes: Int64, sha256: String) {
         var hasher = SHA256()
         var size: Int64 = 0
-        while true {
-            let chunk = try handle.read(upToCount: 1_048_576) ?? Data()
-            if chunk.isEmpty { break }
+        while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: 1_048_576) }), !chunk.isEmpty {
             size += Int64(chunk.count)
             hasher.update(data: chunk)
         }
-        return (size, hasher.finalize().map { String(format: "%02x", $0) }.joined())
+        return (size, SHA256Hex.encode(hasher.finalize()))
     }
 
     static func backupIntegrityFileJSON(_ file: NativeBackupIntegrityFile) -> JSONValue {
@@ -412,7 +414,7 @@ extension TrustBackupPersistence {
         return live == Set((snapshot.files.map(\.path) + snapshot.links.map(\.path)).filter(counted))
     }
 
-    private static func isValidBackupFilePath(_ path: String) -> Bool {
+    static func isValidBackupFilePath(_ path: String) -> Bool {
         guard !path.isEmpty,
               !path.hasPrefix("/"),
               !path.contains("\\"),
@@ -421,7 +423,7 @@ extension TrustBackupPersistence {
         return components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
-    private static func isValidSHA256(_ value: String) -> Bool {
+    static func isValidSHA256(_ value: String) -> Bool {
         value.count == 64 && value.allSatisfy { $0.isHexDigit && !$0.isUppercase }
     }
 

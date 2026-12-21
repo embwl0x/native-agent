@@ -62,9 +62,10 @@ extension AppActions {
         AppAction("page.screenshot", "*",
                   """
                       Screenshot of one of my NativeAgent pages (the current page, chat, settings…), drawn offscreen; returns the PNG's path. Not the \
-                      Mac screen. tab is a tab key as page.show takes it\u{20}
+                      Mac screen. Omit tab for the page default. Tab keys by page are knowledge for memories, dreams for personality, \
+                      and cognition or inspector for diagnostics.\u{20}
                       """
-                  + "(knowledge, dreams…), the page's default tab when left out. item opens one Desk item in the picture as page.show does "
+                  + "item opens one Desk item in the picture as page.show does "
                   + "(desk.4 or its handle; board lets the open item go); the window stays on its page", [.required("page"), .optional("tab"), .optional("height", .integer), .optional("item")],
                   warn: "saves a PNG and prunes old page captures", tool: "app_page_screenshot", versionExempt: true),
         AppAction("permissions.request", "chat", "Ask for a macOS permission in your own words", [.required("capability"), .required("why"), .optional("mode"), .optional("also_needed", .list)],

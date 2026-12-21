@@ -56,14 +56,10 @@ extension EngineSleep {
                     for surprise in window.surprises {
                         guard case .ability(let part) = surprise.owner else { continue }
                         let versions = catalog.states[part]?.objectValue?["runs"]?.objectValue?["versions"]?.objectValue ?? [:]
-                        let files = [catalog.retained[.current]?[part], catalog.retained[.previous]?[part]].compactMap { $0 }
-                        let seenBy = files.first { file in
-                            guard let seen = versions[store.versionKey(file)]?.objectValue?["first_seen"]?.stringValue
-                                .flatMap(NativeTimestampFormat.parseISO8601) else { return false }
-                            return seen <= surprise.at
+                        guard let version = surprise.versionKey(in: versions) else {
+                            unattributed[part] = try Self.countSum(unattributed[part] ?? 0, 1)
+                            continue
                         }
-                        guard let ran = seenBy else { unattributed[part] = try Self.countSum(unattributed[part] ?? 0, 1); continue }
-                        let version = store.versionKey(ran)
                         let count = counts[part]?[version]?[surprise.kind] ?? 0
                         counts[part, default: [:]][version, default: [:]][surprise.kind] = try Self.countSum(count, 1)
                     }
@@ -85,7 +81,7 @@ extension EngineSleep {
             }
         }
         let fresh = found.candidates.contains { $0.objectValue?["unchanged"] != .bool(true) }
-        let baseAttend = found.revision && (fresh
+        let baseAttend = found.revision && (fresh || !found.efforts.isEmpty
             || found.trials.contains { $0.outcome == .judged(.setAside) })
         let surfacedRepairs = found.revision ? await Self.unsurfacedSelfRepairs(dataRoot: dataRoot, found: &found) : []
         let attend = baseAttend || !surfacedRepairs.isEmpty

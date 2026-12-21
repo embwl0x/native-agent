@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import Observation
 import SwiftUI
-// Blueprint: | `ApplicationLifetime.swift` | Scene mounting and navigation; the window follows attention and learns which pages the user takes back |
+// Blueprint: | `ApplicationLifetime.swift` | Scene mounting and navigation, window following and learned moves between pages |
 
 enum NativeAgentNavigationDestination: Equatable, Sendable {
     case sidebar(SidebarItem, tab: String? = nil)
@@ -41,10 +41,12 @@ final class ApplicationLifetime {
             agentShown = nil; agentLanding = nil
         } else {
             personMoves += 1
-            FaceFollows.shared.personShowed(visiblePageID)
+            FaceFollows.shared.endChoice()
+            if visiblePageID != "chat" { FaceFollows.shared.clearChatStepsHold() }
         }
     }
-    func personChose() {
+    func personChose(page: String? = nil, byPerson: Bool = false) {
+        FaceFollows.shared.chose(page, byPerson: byPerson)
         personMoves += 1
         FaceFollows.shared.clearChatStepsHold()
         finishNavigationRead(observe: false, reason: "The user chose another destination before the read finished.")
@@ -66,6 +68,7 @@ final class ApplicationLifetime {
                         landingVisible: @escaping () -> Bool, chatIsVisible: @escaping () -> Bool,
                         replayTour: @escaping () -> Void,
                         deliver: @escaping (NativeAgentNavigationDestination) -> Void) -> UUID {
+        FaceFollows.shared.endChoice()
         let id = UUID()
         finishNavigationRead(observe: false, reason: "The main scene was replaced before the read finished.")
         mountedDetail = nil
@@ -77,6 +80,7 @@ final class ApplicationLifetime {
     }
     func unmountMainScene(id: UUID) {
         if mounted?.id == id {
+            FaceFollows.shared.endChoice()
             mounted = nil
             mountedDetail = nil
             finishNavigationRead(observe: false, reason: "The main scene closed before the read finished.")
@@ -87,6 +91,7 @@ final class ApplicationLifetime {
         }
     }
     @discardableResult func request(_ destination: NativeAgentNavigationDestination) -> NativeAgentNavigationRequestReceipt {
+        FaceFollows.shared.endChoice()
         if HUDController.shared.isOn, HUDController.shared.open(destination) {
             pending.append(destination)
             guard mounted != nil else { return .queuedForMainScene }
@@ -166,8 +171,8 @@ final class ApplicationLifetime {
         if mountedDetail?.destination.page == page, mountedDetail?.destination.item == item { mountedDetail = nil }
     }
 
-    func detailDismissed(parent: String) {
-        guard visiblePageID == parent, navigationRead?.detailParent == parent else { return }
+    func detailDismissed(parent: String, readID: UUID?) {
+        guard visiblePageID == parent, navigationRead?.detailParent == parent, let readID, readID == navigationReadID else { return }
         finishNavigationRead(observe: false, reason: "The destination closed before its read finished.")
     }
 
@@ -197,8 +202,19 @@ final class ApplicationLifetime {
         guard let mounted else { throw PartCallError(code: "scene_unmounted", message: "Open the main window before replaying its tour.") }
         mounted.replayTour()
     }
+    fileprivate static func landingPage(_ page: QuietPage, item: String?, appModel: AppModel) -> String {
+        guard page.navigationItem == .memories, let item, !item.isEmpty else { return page.id }
+        if let memory = MemoriesFaceTarget(row: item) { return memory == .graph ? "knowledge" : page.id }
+        let parent = SidebarItem.shellHome(for: .memories)?.parent ?? .memories
+        guard let tab = SidebarItem.shellHome(for: .knowledge)?.tab,
+              item.caseInsensitiveCompare(tab) == .orderedSame || ShellRailTab.match(item, page: parent, layout: appModel.shellLayout) == tab
+        else { return page.id }
+        return "knowledge"
+    }
+
     func navigate(_ request: FaceNavigationRequest, byPerson: Bool = false, wanted: @MainActor () -> Bool = { true },
                   followed: (@MainActor (String?, String?) -> Void)? = nil) async throws -> FaceReply {
+        if followed == nil { FaceFollows.shared.endChoice() }
         let target = request.destination
         var shown = target
         guard let appModel else { throw FaceWireError.disconnected }
@@ -229,7 +245,7 @@ final class ApplicationLifetime {
         else if target.page == "memory_proposals" { destination = .activity(.memoryProposals) }
         else if let page = QuietPages.navigationPage(named: target.page, appModel: appModel) {
             let targetItem = page.navigationItem
-            shown = .init(page: page.id, item: target.item, session: nil, message: nil)
+            shown = .init(page: Self.landingPage(page, item: target.item, appModel: appModel), item: target.item, session: nil, message: nil)
             let home = SidebarItem.shellHome(for: targetItem)
             let item = home?.parent ?? targetItem
             var tab = home?.tab
@@ -249,7 +265,7 @@ final class ApplicationLifetime {
                 else if targetItem == .memories, let memory = MemoriesFaceTarget(row: handle) {
                     appModel.pendingMemoryFaceTarget = .init(page: "memories", item: memory.row, session: nil, message: nil)
                     tab = "memories"
-                    if memory == .graph { shown.page = "knowledge"; shown.item = nil }
+                    if memory == .graph { shown.item = nil }
                     detailParent = "memories"
                 } else if targetItem == .knowledge {
                     try stillWanted()
@@ -259,10 +275,7 @@ final class ApplicationLifetime {
                     }
                     pendingPageItem = .init(page: "knowledge", item: graphItem, session: nil, message: nil)
                     shown.item = graphItem == "upkeep" ? graphItem : "entity:" + graphItem
-                } else if targetItem == .memories, let graphTab = SidebarItem.shellHome(for: .knowledge)?.tab,
-                          handle.caseInsensitiveCompare(graphTab) == .orderedSame
-                            || ShellRailTab.match(handle, page: item, layout: appModel.shellLayout) == graphTab {
-                    shown.page = "knowledge"
+                } else if targetItem == .memories, shown.page == "knowledge", let graphTab = SidebarItem.shellHome(for: .knowledge)?.tab {
                     shown.item = nil
                     tab = graphTab
                     detailParent = "memories"
@@ -300,7 +313,7 @@ final class ApplicationLifetime {
                 appModel.pendingPageItem = pendingPageItem
                 agentShown = visiblePageInput
                 agentLanding = detailParent ?? shown.page
-                if let followed { followed(origin, shown.page) } else { FaceFollows.shared.agentMoved(from: origin, to: shown.page) }
+                if let followed { followed(origin, shown.page) } else { FaceFollows.shared.requestedShow() }
             }
             if delivered, let diagnosticsRun { appModel.diagnosticsRunID = diagnosticsRun }
             FaceReports.shared.sceneChanged()
@@ -318,13 +331,12 @@ final class ApplicationLifetime {
             return .navigation(.init(disposition: delivered ? .mounted : .unavailable, destination: shown,
                                      reason: delivered ? nil : "The main scene is not mounted."))
         }
-        let origin = visiblePageID
         appModel.pendingPageItem = pendingPageItem
         let receipt = self.request(destination)
         if !byPerson, receipt == .deliveredToMountedScene {
             agentShown = visiblePageInput
             agentLanding = shown.page
-            FaceFollows.shared.agentMoved(from: origin, to: shown.page)
+            FaceFollows.shared.requestedShow()
         }
         if let diagnosticsRun { appModel.diagnosticsRunID = diagnosticsRun }
         return .navigation(.init(disposition: receipt == .deliveredToMountedScene ? .mounted : .queued,
@@ -356,22 +368,19 @@ final class ApplicationLifetime {
     private var moved = false
     private var placedByAgent = false
     private var moving = false
-    private var trial: (origin: String, landing: String)?
-    private var unsettled: [FollowSettlement] = []
-    private var draw = Double.random(in: 0..<1)
+    private var trial: PresentationOccurrence?
     private var owed: (destination: FaceDestination, turn: String?, attention: FaceAttention?)?
 
     func receive(_ attention: FaceAttention, appModel: AppModel) {
         if attention.turn != turn {
-            settle(.kept)
-            let backToChat = turn != nil && moved && beganInChat && allowsMove(appModel)
+            endChoice()
+            let backToChat = turn != nil && moved && !placedByAgent && beganInChat && allowsMove(appModel)
             turn = attention.turn
             followed = []
             taken = false
             moved = false
             placedByAgent = false
             personMovesAtStart = ApplicationLifetime.shared.personMoves
-            draw = Double.random(in: 0..<1)
             let inChat = ApplicationLifetime.shared.currentPage?.item == .chat
             startingPage = backToChat && !inChat ? "chat" : ApplicationLifetime.shared.visiblePageID
             if backToChat, !inChat {
@@ -385,39 +394,22 @@ final class ApplicationLifetime {
         go(.init(page: page, item: item, session: nil, message: nil), for: turn, attention: attention, appModel: appModel)
     }
 
-    func agentMoved(from origin: String?, to landing: String?, own: Bool = true) {
-        if own, turn != nil { placedByAgent = true }
-        guard turn != nil, trial == nil, !personTook(), let origin, origin == startingPage, let landing, origin != landing else { return }
-        trial = (origin, landing)
+    func requestedShow() {
+        endChoice()
+        if turn != nil { placedByAgent = true }
     }
 
-    func personShowed(_ page: String?) {
-        if page != "chat" { clearChatStepsHold() }
-        if let page, trial?.origin == page { settle(.tookBack) }
-    }
+    func endChoice() { trial = nil }
 
-    private func settle(_ outcome: FollowOutcome) {
-        guard let trial, let appModel = ApplicationLifetime.shared.appModel else { return }
-        self.trial = nil
-        let settlement = FollowSettlement(origin: trial.origin, landing: trial.landing, outcome: outcome)
-        unsettled.append(settlement)
-        do {
-            guard let root = ProcessInfo.processInfo.environment["NATIVEAGENT_FACE_DATA_ROOT"], !root.isEmpty else {
-                throw CocoaError(.fileNoSuchFile)
-            }
-            let journal = FollowSettlement.journal(in: URL(fileURLWithPath: root, isDirectory: true))
-            let pending = try FollowSettlement.pending(at: journal) + unsettled
-            try JSONEncoder().encode(pending).write(to: journal, options: .atomic)
-            unsettled.removeAll()
-            Task {
-                do {
-                    try await appModel.client.act(.followSettled(id: settlement.id)).checkedAcknowledgement()
-                    let pending = try FollowSettlement.pending(at: journal)
-                    guard let index = pending.firstIndex(where: { $0.id == settlement.id }) else { return }
-                    try JSONEncoder().encode(Array(pending.dropFirst(index + 1))).write(to: journal, options: .atomic)
-                } catch { appModel.setFailureStatus(error, action: "settle window follow history") }
-            }
-        } catch { appModel.setFailureStatus(error, action: "record the window follow outcome") }
+    func chose(_ page: String?, byPerson: Bool) {
+        defer { endChoice() }
+        let lifetime = ApplicationLifetime.shared
+        guard let trial, case .follow(let origin, let landing) = trial.choice,
+              let appModel = lifetime.appModel, let turn,
+              let active = appModel.turnFace(for: appModel.activeChatSessionId), active.turnID == turn, active.isRunning,
+              lifetime.visiblePageID == (trial.withheld ? origin : landing),
+              page == (trial.withheld ? landing : origin) else { return }
+        trial.displaced(byPerson: byPerson, appModel: appModel)
     }
 
     func personTyped() {
@@ -450,18 +442,21 @@ final class ApplicationLifetime {
         Task { @MainActor [self] in
             while let next = owed {
                 owed = nil
-                let landing = QuietPages.navigationPage(named: next.destination.page, appModel: appModel)?.id ?? next.destination.page
-                @MainActor func wanted() -> Bool {
-                    guard next.turn == self.turn, self.allowsMove(appModel), next.attention == nil || !self.placedByAgent else { return false }
-                    if next.attention != nil, self.trial == nil, let origin = self.startingPage, origin != landing,
-                       origin == ApplicationLifetime.shared.visiblePageID {
-                        guard let history = appModel.windowFollowHistory, history.issue == nil else { return false }
-                        if history.leaves.contains(origin), self.draw >= (history.sampling[origin] ?? 0) {
-                            self.taken = true
-                            return false
-                        }
+                let landing = QuietPages.navigationPage(named: next.destination.page, appModel: appModel).map {
+                    ApplicationLifetime.landingPage($0, item: next.destination.item, appModel: appModel)
+                } ?? next.destination.page
+                let lifetime = ApplicationLifetime.shared
+                let candidate: PresentationOccurrence?
+                if next.attention != nil, let origin = startingPage, origin != landing, origin == lifetime.visiblePageID {
+                    guard let occurrence = PresentationOccurrence(.follow(origin: origin, landing: landing), appModel: appModel) else {
+                        endChoice()
+                        continue
                     }
-                    return true
+                    candidate = occurrence
+                } else { candidate = nil }
+                @MainActor func wanted() -> Bool {
+                    next.turn == self.turn && self.allowsMove(appModel) && (next.attention == nil || !self.placedByAgent)
+                        && (candidate?.current(appModel) ?? true)
                 }
                 if let attention = next.attention, let link = attention.link {
                     guard !followed.contains(link) else { continue }
@@ -470,13 +465,22 @@ final class ApplicationLifetime {
                        landing == "chat" { continue }
                 }
                 guard wanted() else { continue }
+                if let candidate, candidate.withheld {
+                    trial = candidate
+                    if let link = next.attention?.link { followed.insert(link) }
+                    continue
+                }
                 do {
                     _ = try await ApplicationLifetime.shared.navigate(.init(destination: next.destination, policy: .quiet),
                         wanted: wanted, followed: { origin, landing in
                             guard next.turn == self.turn, let link = next.attention?.link else { return }
                             self.followed.insert(link)
                             self.moved = true
-                            self.agentMoved(from: origin, to: landing, own: false)
+                            if let origin, let landing, candidate?.choice == .follow(origin: origin, landing: landing) {
+                                self.trial = candidate
+                            } else if case .follow(_, let prior)? = self.trial?.choice, prior != landing {
+                                self.endChoice()
+                            }
                         })
                 } catch {
                     ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "follow the turn's attention")

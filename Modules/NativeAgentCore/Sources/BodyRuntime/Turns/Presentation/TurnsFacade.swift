@@ -8,7 +8,7 @@ import PersistenceCore
 import ProviderRouting
 import DeskCore
 import MacNerves
-// Blueprint: | `TurnsFacade.swift` | Operational turn/Stop facade, off-main face publication and independent read-only panes |
+// Blueprint: | `TurnsFacade.swift` | Operational turn facade, off-main face publication and independent read-only panes |
 
 extension TurnSessionsFace {
     struct Published: BodySignal {}
@@ -148,10 +148,6 @@ public final class TurnsFacade {
         replyingSessions.remove(sessionId)
     }
 
-
-    public nonisolated func stop(sessionId: String) async throws {
-        try await ChatCancelFlag.save(ChatCancelFlag.request(dataRoot: dataRoot, sessionId: sessionId))
-    }
 
     public nonisolated func inFlightRunIDs() -> Set<String> {
         ChatCancelFlag.inFlightRunIDs()

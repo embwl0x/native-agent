@@ -27,9 +27,11 @@ final class TranscriptTurnLineBox {
     var sessionID = ""
     var scale: CGFloat = 1
     var active = true
+    var riding: CGFloat?
     var environment: EnvironmentValues?
     @ObservationIgnored var traits: Traits?
     @ObservationIgnored var report: (TranscriptTurnLine.Report) -> Void = { _ in }
+    @ObservationIgnored var goToLatest: () -> Void = {}
 }
 
 final class TranscriptTurnLineHost: NSHostingView<TranscriptTurnLineRoot> {
@@ -46,8 +48,29 @@ struct TranscriptTurnLineRoot: View {
 
     var body: some View {
         if let environment = box.environment {
+            let rides = box.riding != nil
             TranscriptTurnLine(box: box)
-                .environment(\.chatPageIsVisible, box.active)
+                .mask(alignment: .top) { Rectangle().frame(height: box.riding) }
+                .background {
+                    ZStack {
+                        if rides {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .houseSurface(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous),
+                                              interactive: true, opaqueFill: NativeAgentShell.room)
+                                .transition(.opacity)
+                        }
+                    }
+                    .padding(.top, NativeAgentSpacing.lg - NativeAgentSpacing.xs)
+                    .animation(Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: environment.accessibilityReduceMotion),
+                               value: rides)
+                }
+                .gesture(TapGesture().onEnded { box.goToLatest() }, including: rides ? .all : .subviews)
+                .accessibilityActions {
+                    if rides { Button("Jump to latest") { box.goToLatest() } }
+                }
+                .hudWords(environment.hudInk)
+                .faceStage(\.chatStage, shown: box.active)
                 .environment(appModel)
                 .environment(\.self, environment)
         }
@@ -58,7 +81,9 @@ struct TranscriptTurnLine: View {
     struct Report: Equatable {
         var session = ""
         var shown = false
+        var running = false
         var height: CGFloat = 0
+        var row: CGFloat = 0
     }
 
     struct Levers: Equatable {
@@ -74,6 +99,7 @@ struct TranscriptTurnLine: View {
     let box: TranscriptTurnLineBox
     @Environment(AppModel.self) private var appModel
     @State private var height: CGFloat = 0
+    @State private var rowHeight: CGFloat = 0
     @State private var opened: Int?
     @State private var steps = FacePageSession()
     @State private var levers: Levers?
@@ -84,10 +110,12 @@ struct TranscriptTurnLine: View {
         let reading = appModel.turnPart("transcript.turnLine", for: session) { TranscriptTurnLineReading($0) }
         let holding = held.map { Self.unsettled($0.session) } ?? false
         let shown = reading.running || holding
-        let report = Report(session: session, shown: shown, height: shown ? height : 0)
+        let report = Report(session: session, shown: shown, running: reading.running, height: shown ? height : 0,
+                            row: reading.running ? NativeAgentSpacing.lg + rowHeight : 0)
         VStack(alignment: .leading, spacing: 0) {
             if reading.running {
                 TranscriptTurnLineRow(reading: reading, session: session, scale: box.scale, opened: $opened)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowHeight = $0 }
                 if !reading.plan.isEmpty {
                     TranscriptTurnPlan(rows: reading.plan, scale: box.scale)
                 }
@@ -166,34 +194,31 @@ struct TranscriptTurnLineReading: Equatable {
 
     var running = false
     var turnID = ""
-    var needsYou = false
-    var stopping = false
+    var activity = AgentActivity(.rest)
     var doing = ""
     var count: String?
     var aside: String?
     var clock: MacChatTurnCardModel.Clock?
-    var stalledPhase = false
     var plan: [PlanRow] = []
     var trail: [Mark] = []
     var trailHidden = 0
     var stepCount = 0
 
     init(_ turn: TurnFace?) {
-        guard let turn, turn.isRunning, turn.phase?.isTerminal != true else { return }
+        guard let turn, turn.isRunning, turn.phase?.isTerminal != true, let activity = AgentActivity.turn(turn) else { return }
         running = true
         turnID = turn.turnID ?? ""
+        self.activity = activity
         let card = turn.card
         clock = card?.clock
-        stalledPhase = turn.phase == .stalled
         stepCount = turn.steps.count
-        if card?.approval?.isActionable == true {
-            needsYou = true
+        switch activity.kind {
+        case .stopping:
+            doing = "Stopping"
+        case .needsYou:
             doing = card?.title ?? "Waiting on you"
             aside = card?.approval?.inputSummary
-        } else if card?.cancellationPending == true {
-            stopping = true
-            doing = "Stopping"
-        } else {
+        default:
             doing = Self.words(turn)
             aside = turn.answering
         }
@@ -246,22 +271,24 @@ struct TranscriptTurnLineReading: Equatable {
         return preview.updatedAt >= step.startedAt
     }
 
-    var words: String {
-        [doing, count, aside].compactMap { $0 }.joined(separator: " · ")
+    var needsYou: Bool { activity.kind == .needsYou }
+    var stopping: Bool { activity.kind == .stopping }
+
+    func still(at instant: Date) -> Bool {
+        activity.kind(at: instant) == .still
     }
 
-    var stillSince: Date? {
-        guard !needsYou, !stopping, let clock, !clock.isTerminal else { return nil }
-        return stalledPhase || clock.stepStartedAt == nil ? clock.lastMovementAt : nil
+    func doing(at instant: Date) -> String {
+        still(at: instant) ? "No movement" : doing
     }
 
-    var stallsAt: Date? {
-        guard let since = stillSince else { return nil }
-        return stalledPhase ? since : since.addingTimeInterval(TurnFace.movementNoticeAfter)
-    }
-
-    func stalled(at instant: Date) -> Bool {
-        stallsAt.map { instant >= $0 } ?? false
+    func words(at instant: Date) -> String {
+        var said = doing(at: instant)
+        if still(at: instant), let since = activity.stillSince, let clock {
+            said = "No movement since " + since.formatted(date: .omitted, time: .standard)
+                + "; the turn began at " + clock.startedAt.formatted(date: .omitted, time: .standard)
+        }
+        return [said, count, aside].compactMap { $0 }.joined(separator: " · ")
     }
 
     func elapsed(at instant: Date) -> TimeInterval? {

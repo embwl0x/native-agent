@@ -104,11 +104,11 @@ else
   }
 fi
 
-# NATIVEAGENT_BUILD_CONFIG=release installs an optimized binary (the speed of the
-# DMG) for day-to-day use on a development install; default stays debug.
+# Swift packages select whole-module builds through -Owholemodule, independently
+# of the project's compilation mode. Override both only in this local builder.
 case "${NATIVEAGENT_BUILD_CONFIG:-debug}" in
-  debug) XCODE_CONFIG=Debug ;;
-  release) XCODE_CONFIG=Release ;;
+  debug) XCODE_CONFIG=Debug; SWIFT_OPT=-Onone ;;
+  release) XCODE_CONFIG=Release; SWIFT_OPT=-O ;;
   *)
     echo "[build_and_run.sh] ERROR: NATIVEAGENT_BUILD_CONFIG must be debug or release" >&2
     exit 2
@@ -128,11 +128,14 @@ esac
 # touched until the POINT OF NO RETURN below (DOWNTIME GUARD 2026-07-02).
 DERIVED_DATA="$ROOT/DerivedData"
 BUILD_SOURCE_CONTENT_ID="$(nativeagent_source_content_id "$ROOT")"
+compile_start=$SECONDS
 xcodebuild -quiet \
   -project "$ROOT/$APP_NAME.xcodeproj" -scheme "$APP_NAME" -configuration "$XCODE_CONFIG" \
   -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$DERIVED_DATA" \
   -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
   ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+  SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL="$SWIFT_OPT" \
+  SWIFT_ENABLE_INCREMENTAL_COMPILATION=YES SWIFT_ENABLE_BATCH_MODE=YES \
   DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
   NATIVEAGENT_MAC_BUNDLE_ID="$NATIVEAGENT_MAC_BUNDLE_ID" \
   NATIVEAGENT_MAC_WIDGET_BUNDLE_ID="${NATIVEAGENT_MAC_WIDGET_BUNDLE_ID:-$NATIVEAGENT_MAC_BUNDLE_ID.widget}" \
@@ -147,6 +150,7 @@ xcodebuild -quiet \
   NATIVEAGENT_STAMP_REPO_PATH=YES \
   NATIVEAGENT_SOURCE_CONTENT_ID="$BUILD_SOURCE_CONTENT_ID" \
   build
+compile_end=$SECONDS
 BUILT_APP="$DERIVED_DATA/Build/Products/$XCODE_CONFIG/$APP_NAME.app"
 [[ "$(nativeagent_source_content_id "$ROOT")" == "$BUILD_SOURCE_CONTENT_ID" ]] \
   || { echo '[build_and_run.sh] ERROR: source content moved during compilation.' >&2; exit 1; }
@@ -222,6 +226,7 @@ mv "$BUNDLE" "$BUNDLE_FINAL"
 trap - EXIT
 rm -rf "$BUNDLE_OLD"
 BUNDLE="$BUNDLE_FINAL"
+echo "[local $XCODE_CONFIG] prepare ${compile_start}s, xcodebuild $((compile_end - compile_start))s, verify and stage $((SECONDS - compile_end))s, total ${SECONDS}s"
 
 case "$MODE" in
   --build-only)

@@ -24,7 +24,7 @@ private struct AliveCardSurface: ViewModifier {
     private func card(_ content: Content, _ shape: RoundedRectangle) -> some View {
         content
             .background(reduceTransparency
-                        ? AnyShapeStyle(NativeAgentMobileTheme.Colors.contentSurface)
+                        ? AnyShapeStyle(AlivePalette.solidSurface)
                         : AnyShapeStyle(AlivePalette.fill), in: shape)
             .overlay {
                 shape.strokeBorder(
@@ -71,7 +71,7 @@ struct AliveDivider: View {
 
     var body: some View {
         if !inList {
-            Rectangle().fill(AlivePalette.divider).frame(height: 1)
+            Rectangle().fill(AlivePalette.hairline).frame(height: NativeAgentMobileTheme.Layout.hairline)
                 .padding(.leading, AliveMetrics.rowInsetH)
                 .accessibilityHidden(true)
         }
@@ -83,11 +83,10 @@ struct AliveFootnote: View {
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(text).fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.footnote)
-        .foregroundStyle(AlivePalette.secondary)
-        .padding(.horizontal, 4)
+        Text(text)
+            .fixedSize(horizontal: false, vertical: true)
+            .font(.footnote)
+            .foregroundStyle(AlivePalette.secondary)
+            .padding(.horizontal, NativeAgentSpacing.xs)
     }
 }

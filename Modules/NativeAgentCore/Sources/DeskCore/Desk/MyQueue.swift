@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentCore
+import SenseCore
 import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `MyQueue.swift` | Read the queue and retain causal and Desk result identity |
@@ -8,6 +9,7 @@ public enum MyQueue {
     public static let project = "my queue"
     package static let clockOwner = "moment"
     private static let causalMoment = "queue-cause:"
+    private static let pursuitMoment = causalMoment + "lane:"
 
     package static func isCausalMoment(_ happening: Happening?) -> Bool {
         guard let happening else { return false }
@@ -19,10 +21,62 @@ public enum MyQueue {
     }
 
     package static func causalEntry(_ item: DeskItem) -> Entry? {
-        guard !item.status.isTerminal,
+        guard !item.status.isTerminal, !item.waitsOnParty,
               let step = item.step, step.causalWait != nil, step.canRun,
               item.isPursuit || carries(item) else { return nil }
         return Entry(item: item, step: step)
+    }
+
+    package struct PursuitReturn: Sendable {
+        package let lane: DeskItem
+        package let occurrence: Date
+        package let prefix: String
+        package let once: String
+        package let outcome: String?
+        package let authority: DeskStep
+        package let closingSources: [String]?
+        package let opID: String
+
+        package init?(_ item: DeskItem, in items: [DeskItem]) {
+            guard item.isPursuit, !item.status.isTerminal, !item.waitsOnParty, item.status != .blocked,
+                  item.step?.causalWait == nil, item.step?.canRun != false, let ending = item.pursuit?.ending,
+                  !items.contains(where: { $0.laneOf == item.handle && !$0.status.isTerminal }),
+                  let ended = items.first(where: { $0.handle == ending.handle && $0.laneOf == item.handle }),
+                  ended.status.isTerminal, let closed = ended.closedAt.flatMap(DeskClock.parseISO) else { return nil }
+            lane = ended
+            occurrence = closed
+            outcome = ending.outcome
+            closingSources = ending.sources
+            opID = ending.opID
+            prefix = pursuitMoment + item.handle + ":" + ended.handle + ":"
+            once = prefix + SHA256Hex.of(utf8: ending.opID)
+            var step = item.step ?? DeskStep(words: "", when: "own_turn", origin: "self")
+            if let previous = ended.step {
+                step.peers += previous.peers + previous.elevated
+                if let ceiling = previous.fileAccessCeiling {
+                    step.fileAccessCeiling = step.fileAccessCeiling.map { $0.intersecting(ceiling) } ?? ceiling
+                }
+            }
+            authority = step
+        }
+
+        package func pending(dataRoot: URL) throws -> Bool {
+            try ExperienceStore.at(dataRoot).recordedExperience(Happening.id(once: once))?.isOpen != false
+        }
+    }
+
+    package static func isPursuitReturn(_ happening: Happening) -> Bool {
+        happening.kind == .moment && happening.once.hasPrefix(pursuitMoment)
+    }
+
+    package static func causalStep(_ item: DeskItem, in items: [DeskItem], for happening: Happening, at now: Date) -> DeskStep? {
+        if isPursuitReturn(happening) {
+            guard let decision = PursuitReturn(item, in: items), happening.once == decision.once else { return nil }
+            return decision.authority
+        }
+        guard let entry = causalEntry(item), let wait = entry.step.causalWait,
+              happening.once.hasPrefix(causalPrefix(item.handle, wait)), !isOver(entry, at: now) else { return nil }
+        return entry.step
     }
 
     package static func timeDeclaration(for entry: Entry) -> OneClock.Time? {
@@ -95,7 +149,7 @@ public enum MyQueue {
                     throw ToolFailureError("Use a carried work step without a habit, fixed speech or repeating rhythm.", argumentPath: "$.wait_for", effects: .none)
                 }
             }
-            if step.causalWait?.trigger == resolved, previous != nil {
+            if step.causalWait?.trigger == resolved, previous != nil, resolved == nil || !item.waitsOnParty {
                 return (Entry(item: item, step: step), .reused)
             }
             guard trigger != nil || previous != nil else {
@@ -112,7 +166,7 @@ public enum MyQueue {
             step.peers = Array(Set(step.peers + peers)).sorted()
             step.fileAccessCeiling = step.fileAccessCeiling.map { $0.intersecting(fileAccess) } ?? fileAccess
             var ops = [DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(step))))]
-            if resolved != nil, item.status == .blocked {
+            if resolved != nil, item.status == .blocked || item.waitingOn != nil {
                 ops.append(DeskOp(handle: item.handle, body: .setStatus(status: .next, blockedReason: nil, waitingOn: nil,
                     progress: item.progress, assignee: item.assignee, laneOf: item.laneOf)))
             }
@@ -140,9 +194,10 @@ public enum MyQueue {
         public var name: String { "desk." + item.alias }
         public var peerBorn: Bool { !(step.peers.isEmpty && step.elevated.isEmpty) }
         public var owedToPerson: Bool { step.owedToPerson }
-        public var itemWaits: [String] {
+        public var itemWaits: [String] { itemWaits(dataRoot: nil) }
+        func itemWaits(dataRoot: URL?) -> [String] {
             var waits: [String] = []
-            if let waiting = item.waitingOn, !waiting.isEmpty { waits.append(item.statusDescription) }
+            if let party = DeskNextMove.party(item, dataRoot: dataRoot) { waits.append(party.condition) }
             if let reason = item.blockedReason, !reason.isEmpty { waits.append("blocked: " + reason) }
             else if waits.isEmpty, item.status == .blocked { waits.append(item.statusDescription) }
             return waits
@@ -160,7 +215,8 @@ public enum MyQueue {
     }
 
     public static func readout(_ entry: Entry, in state: DeskState, plan: DeskSequencing.ItemPlan?, next: Date? = nil,
-                               at now: Date = Date()) -> JSONValue {
+                               at now: Date = Date(), dataRoot: URL? = nil) -> JSONValue {
+        let move = DeskNextMove(entry.item, plan: plan, dataRoot: dataRoot, at: now)
         func clip(_ text: String) -> String { text.count > 200 ? String(text.prefix(199)) + "…" : text }
         var waits: [String] = []
         if let plan {
@@ -169,43 +225,31 @@ public enum MyQueue {
             }
             if plan.isDeferred, let deferUntil = entry.item.deferUntil { waits.append("deferred until " + deferUntil) }
             if plan.blockedByCycle { waits.append("dependency cycle; repair the named dependencies") }
+            if let parent = plan.heldBy {
+                waits.append("held by " + (state.items.first(where: { $0.handle == parent }).map { "desk." + $0.alias } ?? parent)
+                    + " above it until that can move")
+            }
         } else {
             waits.append("Desk dependency readiness unavailable")
         }
-        waits += entry.itemWaits
+        waits += entry.itemWaits(dataRoot: dataRoot).filter { $0 != move.condition }
         if entry.step.status == .stopped { waits.append("stopped; reconcile before acting") }
         if entry.step.statusIsUnreadable { waits.append("saved step status unreadable; repair before acting") }
-        if let wait = entry.step.causalWait { waits.append("waiting for " + wait.trigger.words) }
-        else if when(entry) == nil { waits.append("condition unavailable; repair " + entry.step.when) }
+        if move == .event(.unavailable) { waits.append("condition unavailable; repair " + entry.step.when) }
         let shown = waits.prefix(5).map(clip) + (waits.count > 5 ? ["+\(waits.count - 5) more; desk.read {handle} lists them"] : [])
         var fields: [String: JSONValue] = [
             "name": .string(entry.name), "words": .string(entry.step.words),
             "filed_at": .string(entry.step.filedAt ?? entry.item.openedAt),
-            "when": .string(clip(entry.step.when)), "waits_on": .array(shown.map(JSONValue.string)),
+            "next_move": .string(move.who), "when": .string(clip(move.condition)), "waits_on": .array(shown.map(JSONValue.string)),
         ]
-        if let wait = entry.step.causalWait { fields["wait_for"] = wait.trigger.json }
-        else if let back = comesBack(entry, next: next, at: now) { fields["comes_back"] = .string(clip(back)) }
+        if let report = entry.step.report { fields["report"] = .string(report) }
+        if case .event(.cause(let trigger)) = move { fields["wait_for"] = trigger.json }
+        if let back = move.comesBack(entry, next: next, at: now) { fields["comes_back"] = .string(clip(back)) }
         switch until(entry) {
         case .time(let ends): fields["ends"] = .string(Self.shown(ends))
         case .words(let done): fields["ends"] = .string(clip("when " + done))
         case .once, .standing: break
         }
         return .object(fields)
-    }
-
-    private static func comesBack(_ entry: Entry, next: Date?, at now: Date) -> String? {
-        guard let condition = when(entry) else { return nil }
-        switch condition {
-        case .nextTurn: return entry.owedToPerson ? "the user's next turn in its conversation" : "my next turn"
-        case .ownTurn, .quiet: return "my free time"
-        case .userWrites(let door): return "the user's next message" + (door.map { " on " + $0.rawValue } ?? "")
-        case .userHere: return "the user arriving"
-        case .userAway: return "the user stepping away"
-        case .news(let words): return (releaseNotes(for: entry).isEmpty ? "news about " : "released by news about ") + words
-        case .signal(let name): return (releaseNotes(for: entry).isEmpty ? "the signal " : "released by the signal ") + name
-        case .afterCard(let card): return cardIsReleased(entry, card: card) ? "card " + card + " settled" : "card " + card + " settling"
-        case .at(let date): return date > now ? shown(date) : "its time came " + shown(date)
-        case .every: return next.map { shown($0) } ?? "the next time on its rhythm"
-        }
     }
 }

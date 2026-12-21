@@ -5,23 +5,20 @@ import NativeAgentShared
 struct ShellPageContent: View {
     let item: SidebarItem
     var ownPage: String? = nil
-    @Environment(AppModel.self) private var appModel
-
-    private func reading(_ item: SidebarItem) -> Bool { appModel.panelIsReading(item) }
 
     var body: some View {
         switch SidebarItem.shellHome(for: item)?.parent ?? item {
         case .chat: ChatView()
         case .activity: TodayView()
         case .inboxPolicy: FacePageView(page: "inbox")
-        case .bots: FacePageView(page: "bots", isReading: reading(.bots))
+        case .bots: FacePageView(page: "bots", reading: .bots)
         case .memories: FacePageView(page: "memories").modifier(MemoriesFaceNavigation())
         case .desk: FacePageView(page: "desk").modifier(DeskFaceEditors())
         case .personality: FacePageView(page: "personality").personalityDestinations()
-        case .providers: FacePageView(page: "providers", isReading: reading(.providers))
+        case .providers: FacePageView(page: "providers", reading: .providers).environment(\.faceAsksMarkWaiting, true)
         case .trust: FacePageView(page: "trust")
-        case .connectors: FacePageView(page: "connectors", isReading: reading(.connectors))
-        case .capabilities: FacePageView(page: "capabilities", isReading: reading(.capabilities))
+        case .connectors: FacePageView(page: "connectors", reading: .connectors)
+        case .capabilities: FacePageView(page: "capabilities", reading: .capabilities)
         case .settings: FacePageView(page: "settings")
         case .diagnostics: DiagnosticsRailPage()
         case .ownPage:

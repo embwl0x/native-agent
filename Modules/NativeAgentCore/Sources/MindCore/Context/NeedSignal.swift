@@ -34,6 +34,8 @@ public enum ContextSelectionCacheState: String, Codable, Sendable {
 }
 public struct NeedSignal: Codable, Equatable, Sendable {
     public let message: String
+    private let recallSubject: String?
+    var rankingMessage: String { recallSubject ?? message }
     public let extractedEntities: Set<ContextEntity>
     public let surface: ContextSurface
     public let origin: ContextOriginClass
@@ -59,6 +61,8 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let queryEmbedding: [Float]?
     public let alternateQueryEmbedding: [Float]?
     public let ownWordsQueryEmbeddings: [[Float]]?
+    private let participants: [String]?
+    public var participantNames: [String] { participants ?? [] }
     public let queryEmbeddingModelFingerprint: String?
     public let queryEmbeddingModelID: String?
     public let availableGenerationID: Int64?
@@ -72,14 +76,14 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let measuredSelectionMicroseconds: Int?
 
     enum CodingKeys: String, CodingKey {
-        case message, extractedEntities, surface, origin, authorization
+        case message, recallSubject, extractedEntities, surface, origin, authorization
         case sessionID, currentProjectID
         case executionID
         case recentTurns, activeTask, unresolvedQuestion, goal
         case cognitiveActivation, feedbackUtilityOverrides, feedbackDecayOverrides
         case memoryReachability, servedTurnsAgo, precoveredSourceIDs, mandatoryAtomIDs, deletedAtomIDs, tombstonedAtomIDs
         case staleRuntimeAtomIDs, secretBearingAtomIDs, queryEmbedding, alternateQueryEmbedding, ownWordsQueryEmbeddings
-        case queryEmbeddingModelFingerprint, queryEmbeddingModelID, availableGenerationID
+        case participants = "participantNames", queryEmbeddingModelFingerprint, queryEmbeddingModelID, availableGenerationID
         case characterBudget, mandatoryCharacterBudget
         case packetAtomExpandThresholdChars, memoryAtomRowLimit
         case selectionTimeBucket, timeBucketSeconds
@@ -87,6 +91,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     }
     public init(
         message: String,
+        recallSubject: String? = nil,
         extractedEntities: Set<ContextEntity> = [],
         surface: ContextSurface,
         origin: ContextOriginClass,
@@ -112,6 +117,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         queryEmbedding: [Float]? = nil,
         alternateQueryEmbedding: [Float]? = nil,
         ownWordsQueryEmbeddings: [[Float]]? = nil,
+        participantNames: [String] = [],
         queryEmbeddingModelFingerprint: String? = nil,
         queryEmbeddingModelID: String? = nil,
         availableGenerationID: Int64? = nil,
@@ -126,6 +132,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     ) {
         let bucketSize = max(1, timeBucketSeconds)
         self.message = message
+        self.recallSubject = recallSubject
         self.extractedEntities = extractedEntities
         self.surface = surface
         self.origin = origin
@@ -156,6 +163,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         self.alternateQueryEmbedding = queryEmbedding == nil ? nil : alternateQueryEmbedding
         self.ownWordsQueryEmbeddings = queryEmbedding == nil || (ownWordsQueryEmbeddings ?? []).isEmpty
             ? nil : ownWordsQueryEmbeddings
+        self.participants = participantNames
         let embeddingFingerprint = queryEmbeddingModelFingerprint?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.queryEmbeddingModelFingerprint = queryEmbedding == nil
@@ -198,6 +206,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
             String(availableGenerationID ?? -1),
             cacheState.rawValue,
         ]
+        if let recallSubject { parts.append("recall-subject:" + recallSubject) }
         parts += entityParts
         parts += recentTurns
         parts += authorization.allowedOrigins.map(\.rawValue).sorted()
@@ -229,6 +238,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
             parts.append("own-words-reading:\(index)")
             parts += reading.map { String($0.bitPattern) }
         }
+        parts += participantNames.map { "participant:" + $0 }
         parts.append(queryEmbeddingModelFingerprint ?? "no-query-embedding-fingerprint")
         return ContextStableID.digest(parts: parts)
     }

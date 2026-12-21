@@ -119,6 +119,8 @@ private final class MacAppReplyState: Sendable {
     if Task.isCancelled { return .stopped }
     if context.expired { return .busy }
     let start = Date()
+    let deadline = min(context.wallDate ?? .distantFuture, context.readDeadline ?? .distantFuture, start.addingTimeInterval(10))
+    guard deadline > start else { return .busy }
     let state = MacAppReplyState()
     let collector = MacAXEffectCollector()
     let signals = MacWaitSignals(collector: collector)
@@ -143,11 +145,15 @@ private final class MacAppReplyState: Sendable {
         }
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { finish(.gone); return }
         let element = AXUIElementCreateApplication(pid)
-        let configured = AXUIElementSetMessagingTimeout(element, 6)
-        guard configured == .success else { finish(.unreachable, cause: "AX message limit: \(configured.rawValue)"); return }
-        var waitedForLaunch = false
-        while !state.value.withLock({ $0.stopped }) {
+        var pause = 0.05
+        var observation: NSKeyValueObservation?
+        defer { observation?.invalidate() }
+        while !state.value.withLock({ $0.stopped || $0.reply != nil }) {
             if app.isTerminated { finish(.gone); return }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { finish(.busy); return }
+            let configured = AXUIElementSetMessagingTimeout(element, Float(min(6, remaining)))
+            guard configured == .success else { finish(.unreachable, cause: "AX message limit: \(configured.rawValue)"); return }
             state.value.withLock { $0.probes += 1 }
             let asked = Date()
             var value: CFTypeRef?
@@ -157,19 +163,21 @@ private final class MacAppReplyState: Sendable {
                 finish(.unreachable, cause: "AX application role read: \(error.rawValue) (value present: \(value != nil))"); return
             }
             if Date().timeIntervalSince(asked) >= 1 { continue }
-            guard !waitedForLaunch, !app.isFinishedLaunching else {
-                finish(.unreachable, cause: "The launched app returned AX cannot-complete (\(error.rawValue)) without a slow IPC wait."); return
+            let young = app.launchDate.map { $0.addingTimeInterval(10) } ?? (app.isFinishedLaunching ? .distantPast : deadline)
+            guard Date() < young else {
+                finish(.unreachable, cause: "The app returned AX cannot-complete (\(error.rawValue)) without a slow IPC wait, past its first 10 seconds."); return
             }
-            waitedForLaunch = true
-            let observation = app.observe(\.isFinishedLaunching, options: [.initial, .new]) { app, _ in
-                if app.isFinishedLaunching { launching.signal() }
+            let left = max(0, deadline.timeIntervalSinceNow)
+            if observation == nil, !app.isFinishedLaunching {
+                observation = app.observe(\.isFinishedLaunching, options: [.initial, .new]) { app, _ in
+                    if app.isFinishedLaunching { launching.signal() }
+                }
             }
-            launching.wait()
-            observation.invalidate()
+            _ = launching.wait(timeout: .now() + min(pause, left))
+            pause = min(pause * 2, 0.5)
         }
     }
-    var seconds: Double = 10
-    if let wall = context.wallDate { seconds = min(seconds, max(0, wall.timeIntervalSinceNow)) }
+    let seconds = max(0, deadline.timeIntervalSinceNow)
     let end = await macSettleLoop("app_reply", signals: signals, patience: seconds, until: [], record: false) { state.value.withLock { $0.reply != nil } }
     let reply: MacAppReply = state.value.withLock {
         $0.stopped = true
@@ -213,8 +221,8 @@ extension MacControl {
         var message: String
         switch reply {
         case .busy: message = reading
-            ? "The app is busy and did not answer the read. Wait for it to answer before reading again."
-            : "The app is busy and did not answer before the action. Wait for it to answer before another action."
+            ? "The app did not answer accessibility before the deadline. Wait for it to answer before reading again."
+            : "The app did not answer accessibility before the deadline. Wait for it to answer before another action."
         case .gone: message = "The app exited before answering."
         case .stopped: message = "Stopped while waiting for the app to answer."
         case .unreachable: message = "The app's accessibility channel could not answer. Inspect its accessibility availability."

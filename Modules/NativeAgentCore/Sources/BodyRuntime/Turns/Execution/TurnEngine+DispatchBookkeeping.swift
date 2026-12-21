@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `TurnEngine+DispatchBookkeeping.swift` | Joined dispatch bookkeeping on success, failure and Stop |
+// Blueprint: | `TurnEngine+DispatchBookkeeping.swift` | Join dispatch bookkeeping on success, failure and Stop, skipping the user-row search for a confirmed hidden input at the same revision |
 
 
 extension TurnEngine {
@@ -17,24 +17,31 @@ extension TurnEngine {
 
     nonisolated static func recordDispatchBookkeeping(
         seed: ConversationPrefixSeeding.Seed,
-        telemetry: Task<(snapshot: ConversationPrefixTelemetrySnapshot, milliseconds: Int64), Never>,
-        sink: ConversationPrefixTelemetrySink?, surface: String, sessionId: String?, runId: String?,
+        surface: String, sessionId: String?, runId: String?,
         userMessageID: String?, dataRoot: URL?, turn: Turn
-    ) async {
+    ) async -> ConversationPrefixTelemetrySnapshot {
+        async let telemetry = preparePrefixTelemetry(seed)
         var trace = ContextStageTrace(turn: turn)
         let persistStart = DispatchTime.now().uptimeNanoseconds
         if let sessionId, !sessionId.isEmpty, let runId, !runId.isEmpty {
-            await settle {
+            if userMessageID == nil, seed.context.historyReplaySpec?.currentUser == nil,
+               let missing = turn[TurnRunner.HiddenInputWithoutRow.self],
+               missing.stillMissing(sessionID: sessionId, runID: runId, dataRoot: dataRoot) {
+                trace.setFlag("transcript.skippedHiddenSave", true)
+            } else if let saved = await settle({
                 await seed.sentContext.persist(sessionID: sessionId, runID: runId,
                     userMessageID: userMessageID, replaying: seed.context.historyReplaySpec?.currentUser, dataRoot: dataRoot)
+            }) {
+                if let lines = saved.lines { trace.setCount("transcript.carriedLines", lines) }
+                trace.setFlag("transcript.updatedDecodedRow", saved.keptRows)
             }
         }
         trace.record(.sentContextPersist, since: persistStart)
-        let prefix = await telemetry.value
-        sink?.set(prefix.snapshot)
+        let prefix = await telemetry
         trace.setTiming(.prefixTelemetry, milliseconds: prefix.milliseconds)
         trace.setFlag("parallelWithDispatch", true)
         trace.emit(kind: "turn.bookkeeping.summary", surface: surface)
+        return prefix.snapshot
     }
 
     nonisolated static func recordWireSnapshot(

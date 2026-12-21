@@ -38,7 +38,7 @@ extension HomeFace {
     }
 
     static func trials(_ world: AgentWorld, now: Date) -> [PartFace.Row] {
-        var rows = TrialLevers.rows(world.trials, agent: world.profile.map { AgentScreen.clip($0.name, 40) } ?? "The agent", now: now)
+        var rows = TrialLevers.rows(world.trials, now: now)
         if let failure = world.failures["trials"] {
             rows.append(.init(id: "trials:failed", title: "Trials unavailable", detail: failure, tone: .failed))
         } else if world.unread.contains("trials") {
@@ -159,9 +159,12 @@ extension HomeFace {
                     state = "stopped"
                 } else if MyQueue.isOver(entry, at: now) {
                     state = "expired"
+                } else if let party = DeskNextMove.party(entry.item) {
+                    state = "waits"
+                    when = party == .owner ? "Waiting on you" : AgentScreen.clip(party.condition, 140)
                 } else if let verdict = states[entry.item.handle] {
                     state = verdict
-                    if verdict == "ready", case .at(let date)? = MyQueue.when(entry) { detail = "Due " + MyQueue.shown(date) }
+                    if verdict == "ready", case .at(let date)? = entry.item.nextMove.when { detail = "Due " + MyQueue.shown(date) }
                 } else if !blocked.isEmpty {
                     state = "blocked"
                     blockers = blocked.map { blocker in
@@ -177,7 +180,7 @@ extension HomeFace {
                     state = step?.blockedByCycle == true ? "cycle" : step?.isDeferred == true ? "deferred" : "conditions"
                 } else if plan.byHandle[entry.item.handle] == nil {
                     state = "conditions_unavailable"
-                } else if entry.step.causalWait == nil, MyQueue.when(entry) == nil {
+                } else if entry.step.causalWait == nil, entry.item.nextMove.when == nil {
                     state = "unavailable"
                     detail = AgentScreen.failureReason("The saved condition '\(entry.step.when)' is unavailable. Repair the saved condition.")
                 } else if let words = waitWords(entry, now: now, checked: checked && !unreadOwed.contains(entry.item.handle)) {
@@ -247,7 +250,7 @@ extension HomeFace {
 
     private static func waitWords(_ entry: MyQueue.Entry, now: Date, checked: Bool) -> String? {
         if let wait = entry.step.causalWait { return "Waits for " + wait.trigger.words }
-        guard let condition = MyQueue.when(entry) else { return "Condition unavailable" }
+        guard let condition = entry.item.nextMove.when else { return "Condition unavailable" }
         switch condition {
         case .userWrites(let door): return "Waits for your message" + (door.map { " on " + $0.rawValue } ?? "")
         case .nextTurn: return "Next turn"
@@ -340,7 +343,7 @@ extension HomeFace {
             let key = "bot:" + bot.id.uuidString
             keys.add(key, open: "page:home/agent/" + key)
             return fact(["key": .string(key), "name": .string(AgentScreen.clip(bot.name, 60)),
-                "detail": .string(entry.map { AgentScreen.clip($0.headline, 120) } ?? StandingBotSchedule.words(bot.cadence)),
+                "detail": .string(entry.map { AgentScreen.clip($0.headline, 120) } ?? bot.scheduleWords),
                 "state": .string(state), "failed": .bool(failed), "paused": .bool(bot.paused),
                 "at": running ? nil : text(entry.map { clock($0.runAt) })])
         }

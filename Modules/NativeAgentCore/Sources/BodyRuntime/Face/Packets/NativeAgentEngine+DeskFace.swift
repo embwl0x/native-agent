@@ -195,7 +195,7 @@ extension NativeAgentEngine {
         }
         let lanes = DeskNagPanelModel.lanes(items: snapshot.boardItems, config: config)
         rows += lanes.map {
-            .init(id: "nag:project:" + $0.project, title: $0.project, value: "\($0.itemCount) live items",
+            .init(id: "nag:project:" + $0.project, title: $0.project, detail: "\($0.itemCount) open \($0.itemCount == 1 ? "item" : "items")",
                 control: .toggle($0.enabled, call: remind("project", $0.project)))
         }
         if let item = snapshot.boardItems.first(where: { $0.handle == selected }) {
@@ -203,19 +203,19 @@ extension NativeAgentEngine {
             rows.append(.init(id: "nag:item:" + item.handle, title: "Just this item", detail: item.title,
                 control: .toggle(enabled, call: remind("item", item.handle))))
         }
-        var state = ["Reminders"]
-        if !config.enabled { state.append("off") }
+        let state: String
+        if !config.enabled { state = "Reminders are off." }
         else if muted {
             let until = config.mutedUntil == DeskNagConfig.indefiniteMuteSentinel ? nil : config.muteEnd
-            state.append(until.map { "snoozed until " + $0.formatted(.dateTime.month(.abbreviated).day()) } ?? "snoozed indefinitely")
+            state = until.map { "Reminders are snoozed until " + $0.formatted(.dateTime.month(.abbreviated).day()) + "." }
+                ?? "Reminders are snoozed until you wake them."
         } else {
-            state.append("on")
             let quiet = lanes.filter { !$0.enabled }.count
-            if quiet > 0 { state.append("\(quiet) \(quiet == 1 ? "project" : "projects") quiet") }
+            state = "Reminders are on" + (quiet > 0 ? "; \(quiet) \(quiet == 1 ? "project is" : "projects are") quiet." : ".")
         }
-        return .init(id: "reminders", title: state.joined(separator: " · "), style: .values,
-            footer: muted ? "Muted — still tracking, nothing will ping."
-                : DeskNagPanelModel.summary(config, items: snapshot.boardItems, now: snapshot.now), rows: rows, folded: true)
+        return .init(id: "reminders", title: "Reminders", style: .values,
+            footer: state + " " + (muted ? "I'm still tracking; nothing will ping."
+                : DeskNagPanelModel.summary(config, items: snapshot.boardItems, now: snapshot.now)), rows: rows, folded: true)
     }
 
     func deskKeys(_ snapshot: DeskPageSnapshot, selected: String?) -> JSONValue {

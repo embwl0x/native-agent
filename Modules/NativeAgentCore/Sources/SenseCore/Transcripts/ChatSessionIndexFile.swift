@@ -173,11 +173,16 @@ public enum ChatSessionIndexFile {
     public static func transcriptVersion(at path: URL) -> JSONValue? {
         var info = stat()
         guard unsafe lstat(path.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return transcriptVersion(SnapshotTailOpLog.FileStamp(info))
+    }
+
+    package static func transcriptVersion(_ stamp: SnapshotTailOpLog.FileStamp) -> JSONValue {
+        guard case .present(_, let inode, let bytes, let seconds, let nanoseconds, _, _) = stamp else { return .null }
         return .object([
-            "seconds": .int(Int64(info.st_mtimespec.tv_sec)),
-            "nanoseconds": .int(Int64(info.st_mtimespec.tv_nsec)),
-            "bytes": .int(info.st_size),
-            "inode": .string(String(info.st_ino)),
+            "seconds": .int(Int64(seconds)),
+            "nanoseconds": .int(Int64(nanoseconds)),
+            "bytes": .int(bytes),
+            "inode": .string(String(inode)),
         ])
     }
 
@@ -377,29 +382,20 @@ public enum ChatSessionIndexFile {
         }
     }
 
-    package static func recordProjectionChanges(
-        sessionIDs: Set<String>, dataRoot: URL
-    ) async throws {
-        let path = dataRoot.appendingPathComponent("chat/sessions.json")
-        try await DurableFiles.withFileLock(path) {
-            var rows = try loadObjectRowsForMutation(at: path)
-            var changed = false
-            for index in rows.indices {
-                guard case .string(let id)? = rows[index]["id"], sessionIDs.contains(id) else { continue }
-                changed = bumpTranscriptGeneration(in: &rows[index]) || changed
-            }
-            guard changed else { return }
-            try write(rows, to: path)
-        }
-    }
-
     package static func recordTranscriptRewrite(
-        sessionID: String, dataRoot: URL, countMessages: @escaping @Sendable (URL) throws -> Int
+        sessionID: String, mirrorID: String? = nil, dataRoot: URL, countMessages: @escaping @Sendable (URL) throws -> Int
     ) async throws {
         let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
         try await DurableFiles.withFileLock(sessionsPath) {
             var rows = try loadObjectRowsForMutation(at: sessionsPath)
-            guard let index = rows.firstIndex(where: { $0["id"] == .string(sessionID) }) else { return }
+            var changed = false
+            if let mirrorID, mirrorID != sessionID, let mirror = rows.firstIndex(where: { $0["id"] == .string(mirrorID) }) {
+                changed = bumpTranscriptGeneration(in: &rows[mirror])
+            }
+            guard let index = rows.firstIndex(where: { $0["id"] == .string(sessionID) }) else {
+                if changed { try write(rows, to: sessionsPath) }
+                return
+            }
             bumpTranscriptGeneration(in: &rows[index])
             let messagesPath = dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl")
             let snapshot = try await DurableFiles.withFileLock(messagesPath) {

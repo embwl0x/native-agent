@@ -89,28 +89,32 @@ extension CognitiveSubstrate {
         do {
             guard let lookup = try await careVectorLookup(queries: [query], among: live, falsifiers: falsifiers, turn: nil),
                   let vector = lookup.queries[query] else { return .unavailable("the embedder is not warm") }
-            func best(_ vectors: [UUID: [Float]]) -> (care: CognitiveCare, standout: Double?)? {
-                let scored = live.compactMap { care in vectors[care.id].map { (care, VectorMath.cosine(vector, $0)) } }
-                guard let index = scored.indices.max(by: { scored[$0].1 < scored[$1].1 }) else { return nil }
-                let standing = VectorMath.standout(scored.map { $0.1 })[index]
-                return (scored[index].0, standing.flatMap { $0.isFinite ? $0 : nil })
+            let comparison = VectorMath.CosineQuery(vector)
+            func scores(_ vectors: [UUID: [Float]]) -> [(position: Int, cosine: Double)] {
+                live.indices.compactMap { position in
+                    vectors[live[position].id].map { (position, comparison.score($0)) }
+                }
             }
-            guard lookup.cares.count == live.count, let nearest = best(lookup.cares) else {
+            let scored = scores(lookup.cares)
+            let careScores = scored.map(\.cosine)
+            guard lookup.cares.count == live.count,
+                  let index = careScores.indices.max(by: { careScores[$0] < careScores[$1] }) else {
                 return .unavailable("the care reading did not include every live care")
             }
+            let nearest = live[scored[index].position]
+            let nearestStanding = VectorMath.standout(careScores)[index].flatMap { $0.isFinite ? $0 : nil }
             var crossed: CareTouchReading.Crossing?
-            let careScores = live.compactMap { care in lookup.cares[care.id].map { VectorMath.cosine(vector, $0) } }
-            let conditions = live.compactMap { care in lookup.falsifiers[care.id].map { (care: care, cosine: VectorMath.cosine(vector, $0)) } }
+            let conditions = scores(lookup.falsifiers)
             if let strongest = conditions.indices.max(by: { conditions[$0].cosine < conditions[$1].cosine }) {
                 let standings = VectorMath.standout(careScores + conditions.map(\.cosine))
                 let bar = VectorMath.chanceBar(among: standings.count)
                 if let standout = standings[careScores.count + strongest], standout.isFinite, standout >= bar {
-                    crossed = .init(care: conditions[strongest].care, standout: standout, bar: bar)
+                    crossed = .init(care: live[conditions[strongest].position], standout: standout, bar: bar)
                 }
             }
-            guard nearest.standout != nil || crossed != nil else { return .unavailable("the cares could not be told apart for this line") }
-            return .touches(care: nearest.care, standout: nearest.standout, bar: VectorMath.chanceBar(among: live.count),
-                            charge: nearest.care.charge(at: dependencies.now()), crossed: crossed)
+            guard nearestStanding != nil || crossed != nil else { return .unavailable("the cares could not be told apart for this line") }
+            return .touches(care: nearest, standout: nearestStanding, bar: VectorMath.chanceBar(among: live.count),
+                            charge: nearest.charge(at: dependencies.now()), crossed: crossed)
         } catch {
             oweCareEmbedding(error)
             return .unavailable(error.localizedDescription)

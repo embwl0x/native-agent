@@ -67,6 +67,7 @@ public struct BotDefinitionStore: Sendable {
             guard edited.createdAt == old.createdAt, edited.updatedAt == old.updatedAt,
                   edited.briefVersion == old.briefVersion else { throw StandingBotsError.staleDefinition(edited.id) }
             var next = edited
+            if !next.hasAutomaticWork { next.automaticUntil = nil }
             next.notebook = old.notebook
             if let edit { next.apply(edit, at: at) }
             if next.brief != old.brief || next.personality != old.personality {

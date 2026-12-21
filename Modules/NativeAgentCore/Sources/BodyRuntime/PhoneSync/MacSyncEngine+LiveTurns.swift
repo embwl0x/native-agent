@@ -10,7 +10,7 @@ import os
 private struct LiveTurnMovement: Sendable {
     let admitted: Bool
     var deltas = ICloudTextDeltaCoalescer()
-    var writing: String?
+    var presence = PhoneTurnPresence()
 }
 
 final class MacLiveTurnRelay: Sendable {
@@ -41,15 +41,15 @@ final class MacLiveTurnRelay: Sendable {
                 let kind: String?
                 let sequence: Int?
                 switch event.kind {
-                case .writing(let line):
-                    guard admitted, state.turns[movement]?.writing != line else { return false }
-                    state.turns[movement]?.writing = line
+                case .progress(let progress):
+                    guard admitted, let line = state.turns[movement]?.presence.line(after: progress) else { return false }
                     text = line
                     kind = "writing"
                     sequence = nil
                 case .delta(let delta):
-                    guard admitted, let flush = state.turns[movement]?.deltas.push(delta: delta) else { return false }
-                    state.turns[movement]?.writing = nil
+                    guard admitted else { return false }
+                    _ = state.turns[movement]?.presence.line(after: .delta(delta))
+                    guard let flush = state.turns[movement]?.deltas.push(delta: delta) else { return false }
                     text = flush.text
                     kind = "text_delta"
                     sequence = flush.sequence

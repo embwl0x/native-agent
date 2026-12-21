@@ -85,14 +85,14 @@ public enum WorkOverviewRead {
     public static func row(for job: AgentJob) -> WorkOverviewRow {
         let updated = NativeTimestampFormat.fractionalZulu(job.updatedAt)
         let state = switch job.state {
-        case .working: "running"
+        case .working: job.codexWait?.label ?? "running"
         case .needsYou: "Decision needed"
         default: job.state.rawValue.capitalized + (job.check.map { " · check: \($0.verdict.rawValue)" }
             ?? (job.done == nil ? " · no check set" : " · no check result recorded"))
         }
-        let first = job.brief.split(whereSeparator: \.isNewline).first.map(String.init) ?? job.brief
+        let first = job.currentBrief.split(whereSeparator: \.isNewline).first.map(String.init) ?? job.currentBrief
         return row(.execution, job.id, (job.isOwn ? "Your line: " : job.name + ": ") + first, text(for: job), state, updated,
-            location: job.desk.map { "Desk: " + $0 }, movement: job.state == .working ? updated : nil)
+            location: job.desk.map { "Desk: " + $0 }, movement: job.moving ? updated : nil)
     }
 
     public static func row(for item: DeskItem, now: Date) -> WorkOverviewRow {
@@ -108,7 +108,7 @@ public enum WorkOverviewRead {
     }
 
     public static func text(for job: AgentJob) -> String {
-        guard job.state.isTerminal else { return job.note.map { job.brief + "\n\nNow: " + $0 } ?? job.brief }
+        guard job.state.isTerminal else { return job.progressNote.map { job.currentBrief + "\n\nNow: " + $0 } ?? job.currentBrief }
         var text = job.report?.text ?? "No answer was recorded."
         if let check = job.check { text += "\n\nCheck: " + check.output }
         if let detail = job.detail { text += "\n\n" + detail }

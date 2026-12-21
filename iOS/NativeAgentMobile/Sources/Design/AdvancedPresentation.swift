@@ -20,7 +20,8 @@ extension View {
         scrollContentBackground(.hidden)
             .background { AliveRoom() }
             .presentationBackground { AlivePalette.room }
-            .hazeTinted()
+            .aliveTint()
+            .foregroundStyle(AlivePalette.text, AlivePalette.secondary, AlivePalette.tertiary)
             .environment(\.defaultMinListRowHeight, NativeAgentMobileTheme.Layout.controlHeight)
             .navigationBarTitleDisplayMode(.inline)
             .allowsHitTesting(MobileDesignSamples.screen == nil)
@@ -60,10 +61,9 @@ enum StatusConnectionPresentation {
 
     static func cardValue(for state: SyncState) -> String {
         switch state {
-        case .current(let age): return "\(ageText(age)) ago"
-        case .stale(let age, _): return "STALE · \(ageText(age)) old"
-        case .neverSynced: return "Never synced"
-        case .clockMismatch: return "Clock mismatch"
+        case .current(let age), .stale(let age, _): return "\(ageText(age)) ago"
+        case .neverSynced: return "Not yet"
+        case .clockMismatch: return "Clocks disagree"
         }
     }
 

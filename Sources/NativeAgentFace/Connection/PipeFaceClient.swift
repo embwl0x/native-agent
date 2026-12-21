@@ -67,9 +67,11 @@ final class PipeFaceClient: FaceClient {
             throw WireFailure(code: "face_data_root_missing", message: "I did not supply this window's diagnostics root.",
                               cause: nil, effects: .none)
         }
-        log = try await FaceLinkLog.open(dataRoot: URL(fileURLWithPath: path, isDirectory: true), role: .face) { [weak self] error in
+        let record = try await FaceLinkLog.open(dataRoot: URL(fileURLWithPath: path, isDirectory: true), role: .face) { [weak self] error in
             await self?.recordFailed(error)
         }
+        log = record
+        FaceHitches.shared.attach(record)
     }
 
     private func recordFailed(_ error: any Error) {
@@ -89,6 +91,7 @@ final class PipeFaceClient: FaceClient {
     }
 
     private func act(_ act: FaceAct, retainingReply: Bool) async throws -> FaceActReply {
+        if FaceLinkLog.during == nil { FaceLinkLog.during = .act(FaceLinkLog.act(act)) }
         let pending = PendingAct()
         return try await withTaskCancellationHandler {
             return try await withCheckedThrowingContinuation { continuation in
@@ -146,7 +149,7 @@ final class PipeFaceClient: FaceClient {
                 if await link.reachedEOF { continue }
                 switch envelope {
                 case .feed(let batch):
-                    log?.record(FaceLinkLog.feed(batch))
+                    log?.record { FaceLinkLog.feed(batch) }
                     batches.append(batch)
                     if frameTask == nil { frameTask = Task { await draw(link: link) } }
                 case .actReply(let id, let reply):
@@ -216,8 +219,17 @@ final class PipeFaceClient: FaceClient {
                 try Task.checkCancellation()
                 let frame = batches
                 batches.removeAll()
+                if FaceLinkLog.during == nil {
+                    let pages = frame.flatMap { batch in
+                        batch.values.compactMap { key, value -> String? in
+                            guard case .page = key, let next = value.base as? PartFaceSnapshot else { return nil }
+                            return next.changes(since: face.slot(key).value(as: PartFaceSnapshot.self))
+                        }
+                    }
+                    FaceLinkLog.during = .feed(frame.flatMap { Array($0.values.keys) + $0.removals }, changed: pages)
+                }
+                try face.applyRemoteFrame(frame)
                 for batch in frame {
-                    try face.applyRemote(batch)
                     guard let epoch = batch.epoch else { throw FaceWireError.invalidFeedOrder }
                     if batch.replacesAll { self.epoch = epoch; appliedBarriers.removeAll() }
                     appliedBarriers.formUnion(batch.barriers)

@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacFourVerbs+CrossAppDrag.swift` | Settle a drag against two checked application anchors |
+// Blueprint: | `MacFourVerbs+CrossAppDrag.swift` | Settle a drag against two checked window anchors: another app's window, or another named window of the same app; a drop on a window lands on its open ground, never on an item in it nor where another window covers it |
 
 extension MacFourVerbs {
 
@@ -59,6 +59,11 @@ extension MacFourVerbs {
                       .contains(Self.normalize(destination)),
                   let window = targets.first(where: { $0.kind == "window" }) else { return resolved }
             return .hit(window)
+        }
+        if anchored.pid == before.pid, case .none = resolveDrop(anchored.targets),
+           let dropped = await performWindowDrop(source: source, spokenSource: spokenSource, start: start, destination: destination,
+               seconds: seconds, holding: holding, button: button, attention: attention, before: before, turn: turn, context: context) {
+            return dropped
         }
         let endTarget: ActTarget
         let end: MacPointerPosition
@@ -123,11 +128,67 @@ extension MacFourVerbs {
                 before: anchoredAfterRaise,
                 excluding: source.excludedFrames + dropTarget.excludedFrames + before.obstructions,
                 seconds: seconds, holding: holding, button: button, attention: attention,
-                physicalOnly: dropTarget.physicalOnly, receipt: raiseDetail,
+                receipt: raiseDetail,
                 secrets: (before.targets + anchoredAfterRaise.targets).filter(\.secret).compactMap(\.frame),
-                described: description
+                described: description,
+                sourceAim: PointerAim(before, source), destinationAim: PointerAim(anchoredAfterRaise, dropTarget)
             , turn: turn, context: context)
         }
+    }
+
+    func performWindowDrop(
+        source: ActTarget, spokenSource: String, start: MacPointerPosition, destination: String,
+        seconds: Double?, holding: String?, button: String?, attention: BurstAttention?, before: Sighting,
+        turn: Turn, context: MacOperationContext
+    ) async -> MacFourVerbsReply? {
+        guard let pid = before.pid, let sourceWindow = before.window?.nativeWindow else { return nil }
+        let dropped: Sighting
+        switch await sight(part: nil, pid: pid, window: destination, turn: turn, context: context) {
+        case .seen(let seen): dropped = seen
+        case .blind(let reply): return Self.string(reply.detail["error"]) == "window_not_found" ? nil : reply
+        }
+        guard dropped.pid == pid, let window = dropped.window, window.pid == pid, let native = window.nativeWindow,
+              native != sourceWindow else { return nil }
+        let screen = SystemMacVisualObstructionProbe.windows()
+        let above = screen.prefix { !($0.ownerPID == pid && MacAXWindowIdentity.rectsMatch(window.frame, $0.frame)) }
+        let covering = above.count < screen.count ? above.filter { $0.layer == 0 }.map(\.frame) : []
+        let dropTarget: ActTarget
+        let dropPoint: MacPointerPosition
+        switch crossAppDragDropEnd(source: source, start: start, destination: destination,
+            destinationAppName: dropped.appName ?? before.appName ?? "this app", anchored: dropped, before: before, covering: covering,
+            resolveDrop: { targets -> Resolution in
+                if let published = targets.first(where: { $0.kind == "window" }) { return .hit(published) }
+                guard let frame = dropped.visibleFrame ?? dropped.windowFrame else { return .none(nearest: []) }
+                return .hit(ActTarget(handle: "", label: window.title ?? destination, kind: "window", ordinal: nil,
+                    enabled: true, frame: frame, regionOnly: true)) }) {
+        case .refused(let reply): return reply
+        case .resolved(let target, let point):
+            dropTarget = target
+            dropPoint = point
+        }
+        return await performPointer(
+            PhysicalVerb.drag.rawValue, at: start, to: dropPoint, saying: spokenSource,
+            destination: Self.spokenName(dropTarget, requestedAs: destination), before: before,
+            excluding: source.excludedFrames + dropTarget.excludedFrames + dropped.obstructions,
+            seconds: seconds, holding: holding, button: button, attention: attention,
+            secrets: (before.targets + dropped.targets).filter(\.secret).compactMap(\.frame),
+            sourceAim: PointerAim(before, source), destinationAim: PointerAim(dropped, dropTarget)
+        , turn: turn, context: context)
+    }
+
+    static func openGround(of window: ActTarget, in frame: MacAXFrame, among targets: [ActTarget],
+                           under covering: [MacAXFrame] = []) -> MacPointerPosition? {
+        guard let center = MacPointerPosition(x: frame.x + frame.w / 2, y: frame.y + frame.h / 2) else { return nil }
+        let items = targets.compactMap(\.frame).filter { item in
+            item.w > 0 && item.h > 0 && item.w * item.h < frame.w * frame.h / 4
+                && item.x < frame.x + frame.w && item.x + item.w > frame.x && item.y < frame.y + frame.h && item.y + item.h > frame.y
+        }
+        func distance(_ item: MacAXFrame) -> Double { hypot(item.x + item.w / 2 - center.x, item.y + item.h / 2 - center.y) }
+        let nearest = items.sorted { distance($0) < distance($1) }.prefix(max(0, 64 - window.excludedFrames.count - covering.count))
+        guard let point = MacRegionAim.point(in: frame, preferred: center, excluding: window.excludedFrames + covering + nearest,
+                                             allowAlternate: true),
+              !items.contains(where: { point.isInside($0) }) else { return nil }
+        return point
     }
 
     private enum CrossAppDropEnd {
@@ -137,7 +198,7 @@ extension MacFourVerbs {
 
     private func crossAppDragDropEnd(
         source: ActTarget, start: MacPointerPosition, destination: String, destinationAppName: String,
-        anchored: Sighting, before: Sighting, resolveDrop: ([ActTarget]) -> Resolution
+        anchored: Sighting, before: Sighting, covering: [MacAXFrame] = [], resolveDrop: ([ActTarget]) -> Resolution
     ) -> CrossAppDropEnd {
         let endTarget: ActTarget
         switch resolveDrop(anchored.targets) {
@@ -178,8 +239,9 @@ extension MacFourVerbs {
                 ]
             ))
         }
-        guard let end = Self.safeAimPoint(for: endTarget, in: endFrame,
-            describedBy: destination) else {
+        guard let end = endTarget.kind == "window"
+            ? Self.openGround(of: endTarget, in: endFrame, among: anchored.targets, under: covering)
+            : Self.safeAimPoint(for: endTarget, in: endFrame, describedBy: destination) else {
             return .refused(MacFourVerbsReply(
                 ok: false,
                 text: MacCrossAppDrag.destinationObstructedWords(in: destinationAppName),
@@ -339,6 +401,11 @@ extension MacFourVerbs {
         case .seen(let seen): reread = seen
         case .blind(let reply):
             return .refused(movedRefusal(rereadError: reply.detail["error"] ?? .string("look_failed")))
+        }
+        guard reread.isFront else {
+            return .refused(raisedRefusal(
+                text: "\(destinationAppName) came forward and then lost the front before I dragged, so I didn't drag. Look again and drag again.",
+                error: "destination_left_front_after_raise"))
         }
 
         guard reread.pid == window.pid, let native = window.nativeWindow, reread.window?.nativeWindow == native,

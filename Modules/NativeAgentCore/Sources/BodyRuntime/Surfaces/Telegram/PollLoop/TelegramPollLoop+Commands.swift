@@ -11,10 +11,13 @@ extension TelegramPollLoop {
                       id: String = Turn.mintID()) -> Turn {
         var turn = Turn(dataRoot: dataRoot, id: id, run: run, session: session)
         turn.verifiedSessionID = session
+        let sender = message.fromUserId.map(String.init)
+        let owner = TelegramConfig.ownerUserId(allowedChatIds: allowedChatIds, allowedUserIds: allowedUserIds).map(String.init)
         turn.envelope = TurnEnvelope(surface: "telegram", verifiedChatId: String(message.chatId),
-            verifiedUserId: message.fromUserId.map(String.init),
+            verifiedUserId: sender,
             deliveryRoute: .init(surface: "telegram", destinationId: String(message.chatId),
-                threadId: message.destination.threadId.map(String.init), requesterUserId: message.fromUserId.map(String.init)))
+                threadId: message.destination.threadId.map(String.init), requesterUserId: sender),
+            senderIsNotOwner: sender != nil && owner != nil ? sender != owner : nil)
         return turn
     }
     func handleControlHandoff(update: TelegramUpdate, message: TelegramMessage, text: String,

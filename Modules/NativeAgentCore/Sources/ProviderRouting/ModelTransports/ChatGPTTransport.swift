@@ -55,7 +55,7 @@ public final class ChatGPTTransport: HTTPProviderProfile {
         if let policy = call.memoryPolicyScope { return "nativeagent-policy-\(policy.rawValue)" }
         let workshopScope = WorkshopSurfaceVocabulary.isWorkshopSurface(call.surface)
             ? "nativeagent-workshop" : nil
-        for candidate in [call.session, workshopScope, call.purpose.isEmpty ? nil : "purpose-" + call.purpose, call.turn?.id] {
+        for candidate in [call.cacheScope ?? call.session, workshopScope, call.purpose.isEmpty ? nil : "purpose-" + call.purpose, call.turn?.id] {
             if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty {
                 return raw

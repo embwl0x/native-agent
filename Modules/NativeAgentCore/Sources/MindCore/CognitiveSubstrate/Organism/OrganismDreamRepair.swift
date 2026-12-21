@@ -58,6 +58,13 @@ public struct OrganismDreamRepairEvidence: Codable, Sendable, Equatable, Identif
 }
 
 public struct OrganismDreamRepairReceipt: Codable, Sendable, Equatable, Identifiable {
+    public struct Progress: Codable, Sendable, Equatable {
+        public let generation: UInt64
+        public let captured: [String]
+        public let moved: [String]
+        public let remaining: [String]
+    }
+
     public var id: UUID
     public var generatedAt: Date
     public var reason: String
@@ -66,6 +73,7 @@ public struct OrganismDreamRepairReceipt: Codable, Sendable, Equatable, Identifi
     public var evidence: [OrganismDreamRepairEvidence]
     public var flagCount: Int
     public var sourceFieldGeneration: UInt64
+    public var progress: Progress?
 
     public init(
         id: UUID,
@@ -96,6 +104,7 @@ public struct OrganismDreamRepairReceipt: Codable, Sendable, Equatable, Identifi
         case evidence
         case flagCount
         case sourceFieldGeneration
+        case progress
     }
 
     public init(from decoder: Decoder) throws {
@@ -110,6 +119,7 @@ public struct OrganismDreamRepairReceipt: Codable, Sendable, Equatable, Identifi
             flagCount: try c.decodeIfPresent(Int.self, forKey: .flagCount) ?? 0,
             sourceFieldGeneration: try c.decodeIfPresent(UInt64.self, forKey: .sourceFieldGeneration) ?? 0
         )
+        progress = try c.decodeIfPresent(Progress.self, forKey: .progress)
     }
 
     public static let empty = OrganismDreamRepairReceipt(
@@ -215,14 +225,24 @@ public enum OrganismDreamRepair {
         edge.uncertainty >= 0.18 || (edge.eligibility >= 0.45 && edge.weight >= 0.12)
     }
 
+    struct Applied {
+        let captured: [String]
+        var operations: [OrganismRepairOperation] = []
+        var moved: Set<String> = []
+    }
+
     package struct Plan: Sendable {
+        fileprivate let captured: [String]
         fileprivate var edits: [FieldEdit] = []
 
-        func apply(to field: inout OrganismField, within opportunity: OrganismResidualRepairOpportunity? = nil) -> [OrganismRepairOperation] {
-            edits.compactMap { edit in
-                guard let result = edit.apply(to: &field, within: opportunity), result.changed else { return nil }
-                return result.operation
+        func apply(to field: inout OrganismField, within opportunity: OrganismResidualRepairOpportunity? = nil) -> Applied {
+            var applied = Applied(captured: captured)
+            for edit in edits {
+                guard let result = edit.apply(to: &field, within: opportunity), let id = result.moved else { continue }
+                applied.operations.append(result.operation)
+                applied.moved.insert(id)
             }
+            return applied
         }
     }
 
@@ -231,7 +251,7 @@ public enum OrganismDreamRepair {
         case edge(String, weight: Double, uncertainty: Double?, eligibility: Double)
 
         func apply(to field: inout OrganismField, within opportunity: OrganismResidualRepairOpportunity? = nil)
-            -> (operation: OrganismRepairOperation, changed: Bool)? {
+            -> (operation: OrganismRepairOperation, moved: String?)? {
             switch self {
             case let .soften(id, charge, activation):
                 guard opportunity?.chargedNodeIDs.contains(id) != false, var node = field.nodes[id], hasRepairableCharge(node),
@@ -240,7 +260,7 @@ public enum OrganismDreamRepair {
                 node.charge = charge
                 node.activation = activation
                 field.nodes[id] = node
-                return (.init(id: "soften:\(id)", kind: .softenHighArousal, targetID: id, delta: delta), true)
+                return (.init(id: "soften:\(id)", kind: .softenHighArousal, targetID: id, delta: delta), id)
             case let .edge(id, weight, uncertainty, eligibility):
                 guard opportunity?.noisyEdgeIDs.contains(id) != false, var edge = field.edges[id],
                       eligibility <= edge.eligibility.clamped01() else { return nil }
@@ -261,7 +281,7 @@ public enum OrganismDreamRepair {
                 edge.weight = weight
                 edge.eligibility = eligibility
                 if edge != original { field.edges[id] = edge }
-                return (.init(id: "\(verb):\(id)", kind: kind, targetID: id, delta: weight - original.weight), edge != original)
+                return (.init(id: "\(verb):\(id)", kind: kind, targetID: id, delta: weight - original.weight), edge != original ? id : nil)
             }
         }
     }
@@ -299,7 +319,7 @@ public enum OrganismDreamRepair {
             let edits = try JSONDecoder().decode([Edit].self, from: answer.serializedData(pretty: false))
             guard edits.count <= maximumOperations else { throw invalidPlan }
             var working = field
-            var plan = Plan()
+            var plan = Plan(captured: nodes.map(\.id) + edges.map(\.id))
             var seen: [OrganismRepairOperationKind: Set<Int>] = [:]
             for edit in edits {
                 guard seen[edit.kind, default: []].insert(edit.target).inserted,
@@ -333,17 +353,18 @@ public enum OrganismDreamRepair {
         }
     }
 
+    @discardableResult
     static func record(
-        _ fieldOperations: [OrganismRepairOperation],
+        _ applied: Applied,
         into body: inout OrganismPersistentState,
         at date: Date,
         signal: SomaticSignal? = nil,
         residualEvidenceCount: Int = 0,
         makeUUID: () -> UUID
-    ) {
+    ) -> OrganismDreamRepairReceipt {
         let state = body.dreamRepairState
         let field = body.field
-        let operations = fieldOperations
+        let operations = applied.operations
         let feltSummary = signal.map { feltDaySummary(from: $0.metadata, limit: maximumFeltSummaryCharacters) } ?? ""
         let evidence = if signal != nil {
             evidenceLinks(feltSummary: feltSummary, operations: operations)
@@ -355,15 +376,18 @@ public enum OrganismDreamRepair {
             )]
         }
         let generation = field.mutationGeneration
-        let hasTargets = field.nodes.values.contains(where: hasRepairableCharge)
-            || field.edges.values.contains(where: hasRepairableNoise)
-        let receipt = OrganismDreamRepairReceipt(
+        let remaining = field.nodes.values.filter(hasRepairableCharge).map(\.id).sorted()
+            + field.edges.values.filter(hasRepairableNoise).map(\.id).sorted()
+        var receipt = OrganismDreamRepairReceipt(
             id: makeUUID(), generatedAt: date, reason: signal?.kind.rawValue ?? "residual_pressure",
             feltDaySummaryCharacters: feltSummary.count, operations: operations, evidence: evidence, flagCount: 0,
-            sourceFieldGeneration: hasTargets ? min(state.lastReceipt?.sourceFieldGeneration ?? 0, generation) : generation
+            sourceFieldGeneration: remaining.isEmpty ? generation : min(state.lastReceipt?.sourceFieldGeneration ?? 0, generation)
         )
+        receipt.progress = .init(generation: generation, captured: applied.captured,
+            moved: applied.moved.sorted(), remaining: remaining)
         body.field.lastUpdatedAt = date
         body.dreamRepairState = .init(receiptCount: min(state.receiptCount, Int.max - 1) + 1, lastReceipt: receipt)
+        return receipt
     }
 
     private static func evidenceLinks(

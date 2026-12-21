@@ -34,12 +34,16 @@ extension ChatActions {
             ),
             ActionDescriptor(SearchChatHistoryArgs.self, name: "search_chat_history",
                 run: { context, input in
-                    try await context.client.impl_search_chat_history(input: input, invokedAs: context.tool, turn: context.turn)
+                    try await context.client.impl_search_chat_history(input: input, invokedAs: context.tool, turn: context.turn,
+                        searchHits: context.invocation[SessionHistoryReader.SearchHits.self])
                 }, toolClass: .read,
                 description: """
-                    Search persisted conversation transcripts, including this conversation; scope/session_id narrows it. For work \
-                    status/resumption, start at app {} for Desk state, original evidence and document discovery. Returns ranked snippets with \
-                    conversation ids, titles, roles, timestamps and is_current_session when known. Background reads never show/detach a \
+                    Search saved messages by words, recorded speaker, relay or missing attribution. \
+                    Set speaker to owner for the user's own words, or use peer:<id>, myself, helper:<id> or unknown. Match relay details \
+                    with or without a speaker. A time bound across conversations without a query or message filters gives one digest per conversation; with session_id it gives messages. \
+                    Search includes this conversation. Narrow it with scope or session_id. Message hits give snippets, conversation ids, \
+                    titles, roles, timestamps, recorded attribution and is_current_session when known. For work status/resumption, start at \
+                    app {} for Desk state, original evidence and document discovery. Background reads never show/detach a \
                     conversation: resolve with chat.list, then session_id, no query, sort:newest, limit:12 messages (not exchanges). Follow \
                     next_call for older pages and chat.message for truncated bodies; order collected messages chronologically and disclose \
                     coverage/truncation.
@@ -47,7 +51,8 @@ extension ChatActions {
             ),
             ActionDescriptor(ReadChatMessageArgs.self, name: "read_chat_message",
                 run: { context, input in
-                    try await context.client.impl_read_chat_message(input: input, invokedAs: context.tool, turn: context.turn)
+                    try await context.client.impl_read_chat_message(input: input, invokedAs: context.tool, turn: context.turn,
+                        searchHits: context.invocation[SessionHistoryReader.SearchHits.self])
                 }, toolClass: .read,
                 description: """
                     Page a full persisted message using the exact work.context/chat.search locator, rather than rephrasing a query for another \

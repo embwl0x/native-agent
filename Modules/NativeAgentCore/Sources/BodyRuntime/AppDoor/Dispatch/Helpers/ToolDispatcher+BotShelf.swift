@@ -102,7 +102,7 @@ extension ToolDispatcher {
             }
         } else {
             let selected = try definitions.get(botReference(args.botID, definitions: definitions, dataRoot: dataRoot))
-            guard let latest = try shelf.entriesByBot()[selected.id]?.last else {
+            guard let latest = try shelf.latestReply(bot: selected.id) else {
                 return .object(["status": .string("empty"), "agent_name": .string(selected.name),
                     "session_id": .string(selected.sessionID),
                     "detail": .string("No settled reply yet. This does not start or repeat a run.")])
@@ -213,14 +213,16 @@ extension ToolDispatcher {
         var shortenedChange = false
         let rows: [JSONValue] = try zip(page.rows, page.entries).map { row, entry in
             shortenedChange = shortenedChange || entry.changedSinceLastGood.count > 240
-            return .object([
+            var fields: [String: JSONValue] = [
                 "id": .string(row.id.uuidString), "bot": .string(row.botId.uuidString),
                 "agent_name": agentNames[row.botId].map(JSONValue.string) ?? .null,
                 "runAt": try botJSON(row.runAt), "headline": .string(row.headline),
                 "status": .string(entry.runtimeStatus.rawValue),
                 "session_id": .string(entry.sessionID ?? "bot-" + entry.botId.uuidString.lowercased()),
                 "changedSinceLastGood": .string(String(entry.changedSinceLastGood.prefix(240))),
-            ])
+            ]
+            if entry.completedWithIncompleteCoverage { fields["runHealth"] = .string(entry.runHealth.rawValue) }
+            return .object(fields)
         }
         var resultFields: [String: JSONValue] = [
             "status": .string("ok"),

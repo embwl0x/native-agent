@@ -1,7 +1,7 @@
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `ThinkingGlow.swift` | `ThinkingGlow`: leaf-layer working shimmer and composer rim driven by turn state, fading when reply text begins |
+// Blueprint: | `ThinkingGlow.swift` | `ThinkingGlow`: leaf-layer working shimmer and composer rim lit while the agent's activity thinks or acts (and, for the whole turn, writes), giving way when reply text begins, when it needs the user, stops or turns still |
 
 struct ThinkingGlow: View {
     enum Kind { case shimmer, rim, workingRim }
@@ -12,15 +12,20 @@ struct ThinkingGlow: View {
     @Environment(AppModel.self) private var appModel: AppModel?
 
     var body: some View {
-        ThinkingGlowLayer(
-            kind: kind,
-            cornerRadius: cornerRadius,
-            thinking: appModel.map { model in
-                let sessionId = sessionId ?? model.activeChatSessionId
-                return wholeTurn ? model.turnPart("isWorking", for: sessionId) { $0?.isWorking == true }
-                    : model.turnPart("isThinking", for: sessionId) { $0?.isThinking == true }
-            } ?? false
-        )
+        let activity = appModel.flatMap { model in
+            model.turnPart("agentActivity", for: sessionId ?? model.activeChatSessionId, AgentActivity.turn)
+        } ?? AgentActivity(.rest)
+        TimelineView(activity.schedule) { context in
+            ThinkingGlowLayer(kind: kind, cornerRadius: cornerRadius, thinking: lit(activity.kind(at: context.date)))
+        }
+    }
+
+    private func lit(_ activity: AgentActivity.Kind) -> Bool {
+        switch activity {
+        case .thinking, .acting: true
+        case .writing: wholeTurn
+        case .rest, .needsYou, .still, .trouble, .stopping: false
+        }
     }
 }
 
@@ -31,7 +36,8 @@ private struct ThinkingGlowLayer: View {
 
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @State private var shown = false
     @State private var running = false
 

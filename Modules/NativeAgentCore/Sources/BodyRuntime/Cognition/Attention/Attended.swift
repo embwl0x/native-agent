@@ -16,16 +16,14 @@ public struct Attended: Sendable {
     public let mode: String
     public let unread: String?
     public let night: JSONValue?
-    let hour: (happening: String, opportunity: HourOpportunity)?
 
     public init(node: AttentionNode?, drive: Double?, happenings: [Experience], readings: JSONValue?, mode: String, unread: String? = nil,
                 night: JSONValue? = nil, earlierDrive: Attention.EarlierDrive? = nil, crossedByHappening: [String: JSONValue] = [:],
-                weighedAtNothing: Set<String> = [], hour: (happening: String, opportunity: HourOpportunity)? = nil) {
+                weighedAtNothing: Set<String> = []) {
         self.node = node; self.drive = drive; self.happenings = happenings; self.readings = readings; self.mode = mode; self.unread = unread
         self.night = night; self.earlierDrive = earlierDrive
         self.crossedByHappening = crossedByHappening
         self.weighedAtNothing = weighedAtNothing
-        self.hour = hour
     }
 
     public var happeningIDs: [String] {

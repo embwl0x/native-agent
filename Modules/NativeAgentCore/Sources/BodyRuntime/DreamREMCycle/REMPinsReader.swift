@@ -2,7 +2,7 @@ import Synchronization
 import Foundation
 import Darwin
 import PersistenceCore
-// Blueprint: | `REMPinsReader.swift` | Certify saved pins against current GROWTH and proposal revisions before recall |
+// Blueprint: | `REMPinsReader.swift` | Certify saved pins against GROWTH in mind and proposal revisions before recall |
 
 
 public struct REMPin: Sendable, Codable, Equatable {
@@ -30,8 +30,8 @@ public enum REMPinsReader {
         }
     }
 
-    public static func read(dataRoot: URL) throws -> [String: [REMPin]]? {
-        try REMPinsDecodedCache.shared.read(dataRoot: dataRoot)
+    public static func read(dataRoot: URL) async throws -> [String: [REMPin]]? {
+        try await REMPinsDecodedCache.shared.read(dataRoot: dataRoot)
     }
 
     public static func latest(_ index: [String: [REMPin]], latestN: Int = 3) -> [REMPin] {
@@ -45,58 +45,56 @@ private final class REMPinsDecodedCache: Sendable {
 
     private typealias FileStamp = SnapshotTailOpLog.FileStamp
 
-    private struct Entry {
+    private struct Entry: Sendable {
         let revisions: [FileStamp]
-        let growthRevision: FileStamp?
+        let growth: String?
         let index: [String: [REMPin]]
 
-        func matchesGrowth(at url: URL) -> Bool {
-            guard let growthRevision else { return true }
-            return SnapshotTailOpLog.fileStamp(url) == growthRevision
+        func holds(dataRoot: URL) async throws -> Bool {
+            guard let growth else { return true }
+            return try await REMConsolidator.growthText(dataRoot: dataRoot) == growth
         }
     }
 
     private let entries = Mutex<[String: Entry]>([:])
-    func read(dataRoot: URL) throws -> [String: [REMPin]]? {
+    func read(dataRoot: URL) async throws -> [String: [REMPin]]? {
         let url = REMConsolidator.pinsIndexURL(dataRoot: dataRoot)
         let key = url.standardizedFileURL.path
-        return try entries.withLock { entries in
-            do {
-                let savedRevision = try indexRevision(url)
-                guard savedRevision != .absent else {
-                    entries.removeValue(forKey: key)
-                    return nil
+        do {
+            let savedRevision = try indexRevision(url)
+            guard savedRevision != .absent else {
+                entries.withLock { _ = $0.removeValue(forKey: key) }
+                return nil
+            }
+            let store = REMProposalStore(dataRoot: dataRoot)
+            let sources = [store.proposalsURL, store.basePath]
+            let revisions = try [savedRevision] + sources.map(sourceRevision)
+            let previous = entries.withLock { $0[key] }.flatMap { $0.revisions == revisions ? $0 : nil }
+            let entry: Entry
+            if let previous, try await previous.holds(dataRoot: dataRoot) {
+                entry = previous
+            } else {
+                var growth: String?
+                let index = try await REMConsolidator.projectREMPins(store: store) {
+                    let text = try await REMConsolidator.growthText(dataRoot: dataRoot)
+                    growth = text
+                    return text
                 }
-                let store = REMProposalStore(dataRoot: dataRoot)
-                let growthURL = REMConsolidator.pinsGrowthURL(dataRoot: dataRoot)
-                let sources = [store.proposalsURL, store.basePath]
-                let revisions = try [savedRevision] + sources.map(sourceRevision)
-                let previous = entries[key]
-                let entry: Entry
-                if let previous, previous.revisions == revisions, previous.matchesGrowth(at: growthURL) {
-                    entry = previous
-                } else {
-                    var growthRevision: FileStamp? = nil
-                    let index = try REMConsolidator.projectREMPins(store: store, growthURL: growthURL) {
-                        let revision = try sourceRevision(growthURL)
-                        guard revision != .absent else { throw CocoaError(.fileReadNoSuchFile) }
-                        growthRevision = revision
-                    }
-                    entry = Entry(revisions: revisions, growthRevision: growthRevision, index: index)
-                }
-                guard try [indexRevision(url)] + sources.map(sourceRevision) == entry.revisions,
-                      entry.matchesGrowth(at: growthURL) else {
-                    throw PersistenceCoreError.ioFailure("The pin index or its sources changed during validation.")
-                }
-                if previous == nil, entries.count >= 64 {
+                entry = Entry(revisions: revisions, growth: growth, index: index)
+            }
+            guard try [indexRevision(url)] + sources.map(sourceRevision) == entry.revisions else {
+                throw PersistenceCoreError.ioFailure("The pin index or its sources changed during validation.")
+            }
+            entries.withLock { entries in
+                if entries[key] == nil, entries.count >= 64 {
                     entries.remove(at: entries.startIndex)
                 }
                 entries[key] = entry
-                return entry.index
-            } catch {
-                entries.removeValue(forKey: key)
-                throw REMPinsReader.ReadError.unavailable(url, error)
             }
+            return entry.index
+        } catch {
+            entries.withLock { _ = $0.removeValue(forKey: key) }
+            throw REMPinsReader.ReadError.unavailable(url, error)
         }
     }
 

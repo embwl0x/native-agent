@@ -26,7 +26,7 @@ struct ChatAttachmentDropTarget: ViewModifier {
                         .fill(NativeAgentShell.softFill)
                         .overlay {
                             RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
-                                .strokeBorder(NativeAgentShell.tertiary, lineWidth: 1)
+                                .strokeBorder(ShellInk.faint, lineWidth: 1)
                         }
                         .padding(NativeAgentSpacing.xs)
                         .allowsHitTesting(false)

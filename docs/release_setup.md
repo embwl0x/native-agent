@@ -10,7 +10,15 @@ For the phone archive, see [App Store submission](app_store_submission.md).
 copy the reviewed root `Package.resolved` into their generated workspaces.
 Install XcodeGen before generating either project. The build scripts use the
 resolved versions and skip package updates. [Local installation](../CONTRIBUTING.md)
-`script/build_and_run.sh` assembles the signed bundle. Local signing defaults
+`script/build_and_run.sh` assembles the signed bundle. Local builds use
+incremental Swift compilation in batches for the app and its package targets.
+The installer selects optimized Release (`-O`). Direct builds default to Debug
+(`-Onone`). Keep the checkout's `DerivedData` between edits so the compiler can
+reuse unchanged files. The first build for a configuration or toolchain can
+still compile the whole dependency graph. The DMG builder, `script/release.sh`,
+keeps its own `DerivedData/ReleaseBundle` and whole-module optimizations.
+
+Local signing defaults
 to `development` and requires an Apple Development identity, matching profile,
 and entitlements. Explicit `adhoc` mode disables iCloud. The selected signing
 mode reports its own failures. [Contributing](../CONTRIBUTING.md)

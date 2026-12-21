@@ -24,8 +24,9 @@ extension AppActions {
                 "required": .array(required.map(JSONValue.string))]).serializedData(pretty: false))
     }
 
+    static let queueReport = ToolSchema.enumStringSchema(["quiet", "reply"])
     static let queueAddSchema = arguments("my_queue", ["text": ToolSchema.strSchema(),
-        "when": SchedulerJobNormalizer.intentionWhenSchema, "until": .object([:]),
+        "when": SchedulerJobNormalizer.intentionWhenSchema, "until": .object([:]), "report": queueReport,
         "say": ToolSchema.strSchema(), "action": .object([:]),
         "pursuit": .object(["type": .string("object"), "additionalProperties": .bool(false),
             "properties": .object(["title": ToolSchema.strSchema(), "why": ToolSchema.strSchema(), "done": ToolSchema.strSchema(),
@@ -44,10 +45,15 @@ extension AppActions {
     }()
     static let queueWaitSchema = ToolSchema.nullable(causeSchema)
     static let queueUpdateSchema = arguments("my_queue", ["id": ToolSchema.strSchema(),
+        "text": ToolSchema.strSchema("The step's new words, whole; they replace the old ones."),
         "action": .object([:]), "say": .object([:]), "when": SchedulerJobNormalizer.intentionWhenSchema,
-        "until": .object([:]), "wait_for": queueWaitSchema], required: ["id"])
+        "until": .object([:]), "report": queueReport, "wait_for": queueWaitSchema], required: ["id"])
 
     static let agentJobSchema = arguments("agent_job", [
+        "codex_thread": ToolSchema.strSchema("""
+            Codex only. Continue this exact existing UUID from codex.sessions with a new job. Omit for a fresh chat. Without where, use \
+            the thread's checked folder read-only. For a session another client owns, use codex.queue separately. Never resend an uncertain turn.
+            """),
         "agent": ToolSchema.strSchema("""
             Who takes the job: a contact's name or peer:<id> from agent.contacts, or self for a line of my own: a turn of mine in its own work \
             conversation, with my hand, Trust and present.
@@ -75,7 +81,7 @@ extension AppActions {
             """)]),
         "brief": ToolSchema.strSchema("The job in your words: what to make or change, and what done looks like."),
         "continue": ToolSchema.strSchema("""
-            For agent self only: the id of an ended line of your own that this conversation started; brief becomes its next turn in its own \
+            With the same worker, name the prior job id when sending back a shortfall on its commission. For self: the id of an ended line of your own that this conversation started; brief becomes its next turn in its own \
             conversation under the same id, and it keeps what it was born with, so no instructions, as, provider, model, effort, from, result, done \
             or desk. A working line is waited for with await_with first.
             """),

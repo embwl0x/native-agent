@@ -21,6 +21,7 @@ extension ContextPreparation {
         let allowedPrivacy: [String]
         let userMemoryCore: [String]
         let memoryRecallDisabled: Bool
+        let livedRecallDisabled: Bool
         let excludedSourceOwners: Set<String>
 
         init(
@@ -42,6 +43,7 @@ extension ContextPreparation {
             allowedPrivacy = request.allowedPrivacy.map(\.rawValue).sorted()
             userMemoryCore = request.userMemoryCore
             memoryRecallDisabled = !request.memoryRecallEnabled
+            livedRecallDisabled = !request.livedRecallEnabled
             self.excludedSourceOwners = excludedSourceOwners
         }
     }
@@ -82,6 +84,7 @@ extension ContextPreparation {
             if excludedSourceOwners.contains(source.descriptor.owner) { continue }
             if !request.memoryRecallEnabled,
                ["nativeagent.memory-v2", "nativeagent.knowledge-graph"].contains(source.descriptor.owner) { continue }
+            if !request.memoryRecallEnabled || !request.livedRecallEnabled, source.descriptor.owner == "nativeagent.lived-moments" { continue }
             if source.descriptor.owner == "nativeagent.memory-v2",
                let memoryPersonaPrefix,
                let record = ContextPersonaSourceNaming.memoryRecord(in: source.descriptor.canonicalLocator),
@@ -241,7 +244,7 @@ extension ContextPreparation {
                 derived: generationDerived, cacheState: cacheState, readFailures: readFailures, activation: activation,
                 utility: feedbackByAtom.mapValues(\.utility), decay: feedbackByAtom.mapValues(\.decay),
                 reachability: feedbackByAtom.mapValues(\.reachability),
-                servedTurnsAgo: servedTurnsAgo(sessionID: request.sessionID, recentExchanges: request.recentExchanges))
+                servedTurnsAgo: servedTurnsAgo(sessionID: request.sessionID, recentDeliveryKeys: request.recentDeliveryKeys))
             let verifier = Self.verifier(compiledProjectionProviders, generation: generation, surface: request.surface)
             let associated = try await associate(selection.packet, seeds: selection.seeds, rowLimit: selection.rowLimit, need: selection.need, generation: generation,
                                                  graph: associationGraph, reader: request.memoryRecallEnabled ? associationReader : nil)
@@ -253,6 +256,8 @@ extension ContextPreparation {
                 [String]
             ) async -> Void)?
             if recordsFeedback {
+                let textFingerprint = ContextStableID.delivery(text: request.userMessage)
+                let selectionFingerprint = request.deliveryKey ?? textFingerprint
                 feedbackHandler = { [weak self] signal, atomIDs, evidenceIDs in
                     await self?.recordFeedback(
                         signal: signal,
@@ -260,7 +265,7 @@ extension ContextPreparation {
                         evidenceIDs: evidenceIDs,
                         generationID: generation.generation.id,
                         sessionID: request.sessionID,
-                        historyMessageFingerprint: ContextStableID.digest(parts: [request.userMessage])
+                        historyMessageFingerprint: signal == .selection ? selectionFingerprint : textFingerprint
                     )
                 }
             } else {
@@ -281,6 +286,7 @@ extension ContextPreparation {
                 generation: generation,
                 need: selection.need,
                 turnTime: request.turnTime,
+                unpursued: feedbackByAtom.compactMapValues { $0.unpursued > 0 ? $0.unpursued : nil },
                 budgetExpansion: selection.expansion,
                 deliveryHandler: deliveryHandler,
                 feedbackHandler: feedbackHandler,
@@ -299,15 +305,18 @@ extension ContextPreparation {
         activation: [ContextAtomID: Double], utility: [ContextAtomID: Double], decay: [ContextAtomID: Double],
         reachability: [ContextAtomID: Double], servedTurnsAgo: [ContextAtomID: Int]
     ) throws -> (packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, need: NeedSignal, expansion: ContextFlowBudgetExpansion?) {
+        let embedding = request.queryEmbedding
+        let scope = ContextCorrectionScope.TurnScope(message: request.userMessage, recentTurns: request.recentTurns,
+            plainReadings: embedding.map { [$0.values] + $0.ownWordsValues.prefix(1) } ?? [],
+            fingerprint: embedding?.modelFingerprint, model: embedding?.modelID)
         let mandatory = Set(generation.atoms.lazy.filter {
             derived.protectedAgreementAtomIDs.contains($0.draft.id) && ($0.draft.kind == .correction
-                ? ContextCorrectionScope.applies($0.draft, message: request.userMessage, recentTurns: request.recentTurns)
-                : !request.suppressedAtomIDs.contains($0.draft.id) && !derived.precoveredSourceIDs.contains($0.draft.sourceID)
-                    && ContextCorrectionScope.names($0.draft, message: request.userMessage, recentTurns: request.recentTurns))
+                || !request.suppressedAtomIDs.contains($0.draft.id) && !derived.precoveredSourceIDs.contains($0.draft.sourceID))
+                && ContextCorrectionScope.protects($0.draft, in: scope)
         }.map(\.draft.id))
         func makeNeed(_ characterBudget: Int) -> NeedSignal {
             NeedSignal(
-                message: request.userMessage, surface: request.surface, origin: request.origin,
+                message: request.userMessage, recallSubject: request.recallSubject, surface: request.surface, origin: request.origin,
                 authorization: ContextSelectionAuthorization(allowedOrigins: [request.origin],
                     allowedPrivacy: request.allowedPrivacy, allowedSourceIDs: derived.allowedSourceIDs,
                     permissionLabels: request.permissionLabels),
@@ -318,6 +327,7 @@ extension ContextPreparation {
                 mandatoryAtomIDs: mandatory, deletedAtomIDs: request.suppressedAtomIDs.subtracting(mandatory),
                 queryEmbedding: request.queryEmbedding?.values, alternateQueryEmbedding: request.queryEmbedding?.alternateValues,
                 ownWordsQueryEmbeddings: request.queryEmbedding?.ownWordsValues,
+                participantNames: request.queryEmbedding?.participants ?? [],
                 queryEmbeddingModelFingerprint: request.queryEmbedding?.modelFingerprint,
                 queryEmbeddingModelID: request.queryEmbedding?.modelID, availableGenerationID: generation.generation.id,
                 characterBudget: characterBudget, packetAtomExpandThresholdChars: request.packetAtomExpandThresholdChars,

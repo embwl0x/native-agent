@@ -19,8 +19,8 @@ public enum SessionTurnDelivery {
 
     public struct Recipient: Sendable {
         public let progress: TurnEventSink
-        public let finish: @Sendable () async -> Void
-        public init(progress: @escaping TurnEventSink, finish: @escaping @Sendable () async -> Void = {}) {
+        public let finish: @Sendable (_ failure: (any Error)?) async -> Void
+        public init(progress: @escaping TurnEventSink, finish: @escaping @Sendable (_ failure: (any Error)?) async -> Void = { _ in }) {
             self.progress = progress
             self.finish = finish
         }
@@ -49,18 +49,22 @@ public enum SessionTurnDelivery {
     public static func presentingTools(_ sink: @escaping TurnEventSink) -> TurnEventSink {
         let shown = ShownToolNames()
         return { event in
-            switch event {
-            case .toolUse(let id, let name, let input):
-                let call = shown.use(name, input: input, id: id)
-                await sink(.toolUse(id: id, name: call.name, input: call.input))
-            case .toolResult(let id, let name, let output):
-                await sink(.toolResult(id: id, name: shown.result(name, id: id), output: output))
-            case .notice(let kind, let text):
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { await sink(.notice(kind: kind, text: trimmed)) }
-            case .final, .error: break
-            default: await sink(event)
-            }
+            if let event = Self.presented(event, names: shown) { await sink(event) }
+        }
+    }
+
+    static func presented(_ event: TurnStreamEvent, names: ShownToolNames) -> TurnStreamEvent? {
+        switch event {
+        case .toolUse(let id, let name, let input):
+            let call = names.use(name, input: input, id: id)
+            return .toolUse(id: id, name: call.name, input: call.input)
+        case .toolResult(let id, let name, let output):
+            return .toolResult(id: id, name: names.result(name, id: id), output: output)
+        case .notice(let kind, let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : .notice(kind: kind, text: trimmed)
+        case .final, .error: return nil
+        default: return event
         }
     }
 
@@ -127,10 +131,10 @@ public enum SessionTurnDelivery {
         }
         do {
             let result = try await operation(progress)
-            await settle { await recipient?.finish() }
+            await settle { await recipient?.finish(nil) }
             return result
         } catch {
-            await settle { await recipient?.finish() }
+            await settle { await recipient?.finish(error) }
             throw error
         }
     }

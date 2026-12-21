@@ -160,14 +160,14 @@ extension AgentScreen {
         else if let entry {
             let ago = age(now.timeIntervalSince(entry.runAt))
             switch entry.runtimeStatus {
-            case .completed: state = now.timeIntervalSince(entry.runAt) < 3600 ? "✓ done " + ago : StandingBotSchedule.words(bot.cadence) + " · " + ago
+            case .completed: state = now.timeIntervalSince(entry.runAt) < 3600 ? "✓ done " + ago : bot.scheduleWords + " · " + ago
             case .failed: state = "✗ failed " + ago
             case .stopped: state = "✗ stopped " + ago
             case .interrupted: state = "✗ interrupted " + ago
             case .waitingForApproval: state = "waiting approval " + ago
             case .waitingOnPerson: state = "waiting on " + person + " " + ago
             }
-        } else { state = StandingBotSchedule.words(bot.cadence) + " · never run" }
+        } else { state = bot.scheduleWords + " · never run" }
         return bot.paused ? state + " · paused" : state
     }
 

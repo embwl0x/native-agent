@@ -8,16 +8,16 @@ import ProviderRouting
 import MindCore
 import MacNerves
 import Darwin
-// Blueprint: | `TranscriptsFacade.swift` | Root-scoped transcript extents, press, live rows and session publication scheduling |
+// Blueprint: | `TranscriptsFacade.swift` | Share live row merging between the display and independent Chat reads while keeping reader extents and publication in the window |
 
 @MainActor
 @Observable
 private final class ChatTranscriptSlot {
+    static let minimumOpeningRows = 64
     @ObservationIgnored var messages: [ChatMessage] = []
     @ObservationIgnored var saved: [ChatMessage] = []
     @ObservationIgnored var savedIsComplete = false
-    @ObservationIgnored var completeReaders: Set<UUID> = []
-    @ObservationIgnored var openingRowCount = 64
+    @ObservationIgnored var readers: [UUID: TranscriptExtent] = [:]
     @ObservationIgnored var live: [LiveRow] = []
     @ObservationIgnored lazy var cardReads = LatestRead()
     var groups = MessageGrouper.GroupedTranscript(base: [])
@@ -106,10 +106,13 @@ public final class TranscriptsFacade {
         catch { return false }
     }
 
-    public func readSessionIndex() async throws -> [NativeAgentShared.ChatSession] {
+    public func readSessionIndex(identitiesOnly: Bool = false) async throws -> [NativeAgentShared.ChatSession] {
         let result = await sessionTransactions.indexRead.read({
-            do { return Result<[NativeAgentShared.ChatSession], Error>.success(try await list()) }
-            catch { return .failure(error) }
+            do {
+                let rows = if identitiesOnly { try await sessionIdentities(enforcingRetention: false) }
+                    else { try await list() }
+                return Result<[NativeAgentShared.ChatSession], Error>.success(rows)
+            } catch { return .failure(error) }
         }, publish: { result in
             switch result {
             case .success(let rows): publishSessionIndexRead(rows)
@@ -324,11 +327,19 @@ public final class TranscriptsFacade {
         _ = slot.structureVersion
         return slot.groups.readingTail(from: slot.messages)
     }
-    public func holdComplete(reader: UUID, for sessionId: String) {
-        slot(for: sessionId).completeReaders.insert(reader)
+    public func openingRowLimit(for request: TranscriptReaderRequest) -> Int {
+        max(ChatTranscriptSlot.minimumOpeningRows, request.openingParagraphCount)
     }
-    public func releaseComplete(reader: UUID, for sessionId: String) {
-        storage[sessionId]?.completeReaders.remove(reader)
+    public func holdRows(reader: UUID, for sessionId: String, count: Int, through anchor: String?, preceding: Int = 0) {
+        let slot = slot(for: sessionId)
+        var extent = TranscriptExtent(rows: max(count, slot.readers[reader]?.rows ?? 0))
+        if let anchor, !slot.live.contains(where: { $0.message.id == anchor }) || slot.saved.contains(where: { $0.id == anchor }) {
+            extent.anchors[anchor] = preceding
+        }
+        slot.readers[reader] = extent
+    }
+    public func releaseRows(reader: UUID, for sessionId: String) {
+        storage[sessionId]?.readers.removeValue(forKey: reader)
     }
     public func transcriptReadStatus(for sessionID: String) -> TranscriptReadout.ReadStatus {
         slot(for: sessionID).readStatus
@@ -379,15 +390,23 @@ public final class TranscriptsFacade {
     }
     private func reproject(_ sessionId: String, extentChanged: Bool = false) {
         let slot = slot(for: sessionId)
-        let savedIDs = Set(slot.saved.map(\.id))
-        slot.live.removeAll { row in
+        let rows = Self.projectedRows(slot.saved, live: &slot.live)
+        if extentChanged || rows != slot.messages || !loadedSessions.contains(sessionId) { publishMessages(rows, for: sessionId) }
+    }
+
+    func liveRows(for sessionId: String) -> [LiveRow] { storage[sessionId]?.live ?? [] }
+
+    nonisolated static func projectedRows(_ saved: [ChatMessage], live: inout [LiveRow]) -> [ChatMessage] {
+        guard !live.isEmpty else { return saved }
+        let savedIDs = Set(saved.map(\.id))
+        live.removeAll { row in
             guard !row.leads else { return false }
             if savedIDs.contains(row.message.id) { return true }
-            return slot.saved.contains { $0.role == "assistant" && !$0.macChatPartial && !$0.macChatCancelled && !row.seen.contains($0.id) }
+            return saved.contains { $0.role == "assistant" && !$0.macChatPartial && !$0.macChatCancelled && !row.seen.contains($0.id) }
         }
-        let leading = Dictionary(slot.live.filter(\.leads).map { ($0.message.id, $0.message) }, uniquingKeysWith: { first, _ in first })
-        let replaced = slot.live.filter(\.leads).reduce(into: Set<String>()) { $0.formUnion($1.replaces) }
-        var rows: [ChatMessage] = slot.saved.compactMap { row in
+        let leading = Dictionary(live.filter(\.leads).map { ($0.message.id, $0.message) }, uniquingKeysWith: { first, _ in first })
+        let replaced = live.filter(\.leads).reduce(into: Set<String>()) { $0.formUnion($1.replaces) }
+        var rows: [ChatMessage] = saved.compactMap { row in
             guard !replaced.contains(row.id) else { return nil }
             guard var over = leading[row.id] else { return row }
             over.inlineCards = row.inlineCards
@@ -399,8 +418,8 @@ public final class TranscriptsFacade {
             }
             return over
         }
-        rows += slot.live.map(\.message).filter { !savedIDs.contains($0.id) }
-        if extentChanged || rows != slot.messages || !loadedSessions.contains(sessionId) { publishMessages(rows, for: sessionId) }
+        rows += live.map(\.message).filter { !savedIDs.contains($0.id) }
+        return rows
     }
     public func settleLive(_ sessionId: String, only messageId: String? = nil) {
         let slot = slot(for: sessionId)
@@ -485,9 +504,11 @@ public final class TranscriptsFacade {
         return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached).applied
     }
     @discardableResult
-    public func refreshDisplayedMessages(sessionId: String, cached: Bool = true, minimumRows: Int = 64) async throws -> Bool {
+    public func refreshDisplayedMessages(sessionId: String, cached: Bool = true, minimumRows: Int = 64,
+                                         deferMirrors: Bool = false) async throws -> Bool {
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return false }
-        return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached, opening: true, minimumRows: minimumRows).applied
+        return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached, opening: true,
+                                                 minimumRows: minimumRows, deferMirrors: deferMirrors).applied
     }
     public func removeMessage(id messageId: String, from sessionId: String) {
         let slot = slot(for: sessionId)
@@ -502,14 +523,23 @@ public final class TranscriptsFacade {
         slot.live[index].message.content = content
         reproject(sessionId)
     }
-    internal func readPublishedTranscript(safeSessionId: String, cached: Bool, opening: Bool = false, minimumRows: Int = 64)
+    internal func readPublishedTranscript(safeSessionId: String, cached: Bool, opening: Bool = false,
+                                          minimumRows: Int = 64, deferMirrors: Bool = false)
         async throws -> (projection: TranscriptReadout, applied: Bool) {
         let current = slot(for: safeSessionId)
-        if opening { current.openingRowCount = max(current.openingRowCount, minimumRows) }
-        let limit: Int? = !opening || !current.completeReaders.isEmpty ? nil : current.openingRowCount
+        var extent = TranscriptExtent(rows: max(ChatTranscriptSlot.minimumOpeningRows, minimumRows))
+        if opening {
+            for held in current.readers.values {
+                extent.rows = max(extent.rows, held.rows)
+                extent.anchors.merge(held.anchors, uniquingKeysWith: max)
+            }
+        }
         var applied = false
         let outcome: Result<TranscriptReadout, Error> = await current.cardReads.read {
-            do { return .success(try await readTranscriptProjection(safeSessionId: safeSessionId, cached: cached, limit: limit)) }
+            do {
+                return .success(try await readTranscriptProjection(safeSessionId: safeSessionId, cached: cached,
+                    extent: opening ? extent : nil, deferMirrors: deferMirrors))
+            }
             catch { return .failure(error) }
         } publish: { read in
             switch read {

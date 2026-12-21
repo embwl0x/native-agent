@@ -3,7 +3,7 @@ import NativeAgentShared
 import GRDB
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MemoryStorage+Codecs.swift` | `MemoryStorage`: `validateTemporalEvidence`, `contentHash` |
+// Blueprint: | `MemoryStorage+Codecs.swift` | Memory and proposal row codecs, validated roots and temporal evidence, embeddings and content hashes |
 
 extension MemoryStorage {
     static func validateTemporalEvidence(_ memory: StoredMemory) throws {
@@ -89,6 +89,10 @@ extension MemoryStorage {
         """
 
     static func decodeMemoryProjection(_ row: Row) throws -> StoredMemory {
+        try decodeMemoryWithRoots(row).memory
+    }
+
+    static func decodeMemoryWithRoots(_ row: Row) throws -> (memory: StoredMemory, roots: [MemoryRoot]) {
         let memory = try StoredMemory(
             id: row.decode(forColumn: "id"),
             content: row.decode(forColumn: "content"),
@@ -109,12 +113,11 @@ extension MemoryStorage {
         catch { throw MemoryStorageError.databaseUnavailable("""
             Memory \(memory.id) has unreadable temporal evidence: \(error.localizedDescription). Repair the saved row before recall.
             """) }
-        try requireRoots(memory.metadata, of: "Memory \(memory.id)")
-        return memory
+        return (memory, try requireRoots(memory.metadata, of: "Memory \(memory.id)"))
     }
 
-    static func requireRoots(_ metadata: JSONValue?, of row: String) throws {
-        do { _ = try MemoryRoot.roots(in: metadata) }
+    static func requireRoots(_ metadata: JSONValue?, of row: String) throws -> [MemoryRoot] {
+        do { return try MemoryRoot.roots(in: metadata) }
         catch { throw MemoryStorageError.databaseUnavailable("\(row) has unreadable roots: \(error.localizedDescription). Repair the saved row.") }
     }
 
@@ -141,7 +144,7 @@ extension MemoryStorage {
             rejectionReason: row.decode(forColumn: "rejection_reason"),
             metadata: decodeMetadata(row.decode(forColumn: "metadata_json"))
         )
-        try requireRoots(proposal.metadata, of: "Proposal \(proposal.id)")
+        _ = try requireRoots(proposal.metadata, of: "Proposal \(proposal.id)")
         return proposal
     }
 }

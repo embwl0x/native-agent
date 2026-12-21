@@ -3,14 +3,12 @@ import SwiftUI
 import NativeAgentShared
 import UIKit
 import UserNotifications
-// Blueprint: | `ContentView.swift` | Phone shell, primary navigation and pending notification destinations |
+// Blueprint: | `ContentView.swift` | Phone shell, primary navigation (the tab bar in the text ink, its selected tab read by glass and weight; the Table's count of what waits on the user in the one accent) and pending notification destinations |
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     private let phoneRequests = PhoneRequests.shared
     @Environment(ChatStore.self) private var chatStore
-    @Environment(\.colorScheme) private var colorScheme
-    @AppStorage(HazeColor.key) private var hazeColorRaw = HazeColor.defaultValue.rawValue
     @Environment(PairingStore.self) private var pairingStore
     @Environment(PairedMacClient.self) private var bridgeClient
     @Environment(VoiceInputController.self) private var voiceInput
@@ -31,6 +29,8 @@ struct ContentView: View {
     @State private var opensAdvanced = ContentView.opensAdvanced(forScreen: ContentView.initialScreen)
     @State private var advancedDestination: AdvancedView.Destination? = ContentView.initialScreen == "diagnostics" ? .diagnostics : nil
     @State private var agentDestination: AdvancedView.Destination?
+
+    init() { Self.inkTabBadges() }
 
     private var foregroundGroup: NAMobileSnapshotGroup {
         switch selection {
@@ -59,7 +59,11 @@ struct ContentView: View {
         Task {
             do {
                 if try await Task.detached(priority: .utility) { try !SharedChatInbox.pendingFiles().isEmpty }.value { selection = .chat }
-            } catch { chatStore.errorBanner = "Sharing is unavailable: \(error.localizedDescription)" }
+            } catch {
+                chatStore.errorBanner = PhoneNoticeCauses.shared.noted(
+                    "I couldn't check for items shared to me from other apps. Diagnostics on this iPhone has the cause.",
+                    cause: "Sharing is unavailable: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -216,7 +220,7 @@ struct ContentView: View {
                 }
                 .tag(ShellSurface.control)
         }
-        .tint(HazeColor(stored: hazeColorRaw).control(dark: colorScheme == .dark, labelled: false))
+        .tint(AlivePalette.text)
         .environment(\.symbolVariants, .none)
         .environment(\.faceRouter, FaceRouter(follow: followFaceLink))
         .onAppear {
@@ -266,6 +270,14 @@ struct ContentView: View {
         .onDisappear {
             notificationOpenRefreshTask?.cancel()
             notificationOpenRefreshTask = nil
+        }
+    }
+
+    private static func inkTabBadges() {
+        let item = UITabBarItem.appearance()
+        item.badgeColor = UIColor(AlivePalette.needsYouFill)
+        for state in [UIControl.State.normal, .selected] {
+            item.setBadgeTextAttributes([.foregroundColor: UIColor(AlivePalette.onNeedsYou)], for: state)
         }
     }
 

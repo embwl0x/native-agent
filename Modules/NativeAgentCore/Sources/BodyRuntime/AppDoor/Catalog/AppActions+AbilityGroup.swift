@@ -10,6 +10,12 @@ import MindCore
 // Blueprint: | `AppActions+AbilityGroup.swift` | Ability action declarations |
 
 extension AppActions {
+    private static let abilitySourceSchema = resultObject([
+        "version": ToolSchema.strSchema(), "code": ToolSchema.strSchema(),
+        "offset": ToolSchema.intSchema(), "total_chars": ToolSchema.intSchema(),
+        "next_call": resultObject([:]), "note": ToolSchema.strSchema(),
+    ])
+
     private static let abilityReadResultSchema: JSONValue = {
         let string = ToolSchema.strSchema()
         let nullableString = ToolSchema.nullable(string)
@@ -18,7 +24,7 @@ extension AppActions {
             "status": string, "reason": string, "detail": string])
         return nestedResultReceipt(resultObject([
             "status": ToolSchema.enumStringSchema(["ok", "not_found", "unavailable", "failed"],
-                "ok returns a part or built-in guidance. not_found can include nearest_ids. unavailable and failed carry the read's cause. "
+                "ok returns a part. not_found can include nearest_ids. unavailable and failed carry the read's cause. "
                     + "In a script, these failures throw AppError with the original nested receipt."),
             "id": string, "kind": string, "name": string, "description": string, "ability_status": nullableString, "verb": string,
             "declares": resultObject([
@@ -26,14 +32,31 @@ extension AppActions {
                 "actions": ToolSchema.nullable(resultArray(string)), "reach": ToolSchema.nullable(resultObject([:])),
                 "wake": ToolSchema.nullable(resultArray(string)), "face": ToolSchema.nullable(resultObject([:])),
                 "resident": ToolSchema.nullable(ToolSchema.boolSchema()), "mode": string,
+                "answers": AbilityStore.partArgumentSchemas["answers"]!,
             ]),
             "versions": resultObject(["current": version, "previous": version, "waiting": nullableString, "last_clean": nullableString,
                 "waiting_validation": nullableString]),
-            "source": resultObject(["version": string, "code": string, "offset": ToolSchema.intSchema(), "total_chars": ToolSchema.intSchema(),
-                "next_call": resultObject([:]), "note": string]),
-            "step": step, "built_in": ToolSchema.boolSchema(), "guidance": string, "note": string,
+            "source": abilitySourceSchema,
+            "step": step, "guidance": string, "note": string,
             "unavailableReason": string, "reason": string, "detail": string, "nearest_ids": resultArray(string),
             "effects": string, "remedy": resultObject([:]),
+        ]))
+    }()
+
+    private static let abilityVersionResultSchema: JSONValue = {
+        let string = ToolSchema.strSchema()
+        return nestedResultReceipt(resultObject([
+            "status": ToolSchema.enumStringSchema(["ok", "unavailable", "failed"],
+                "An unavailable digest or unreadable retained file carries the read's cause."),
+            "id": string, "kind": string, "name": string, "description": string, "verb": string,
+            "source": abilitySourceSchema,
+            "declares": resultObject([
+                "params": .object([:]), "input_schema": resultObject([:]), "actions": resultArray(string),
+                "reach": resultObject([:]), "wake": resultArray(string), "face": resultObject([:]),
+                "resident": ToolSchema.boolSchema(), "answers": AbilityStore.partArgumentSchemas["answers"]!,
+            ]),
+            "verb_links": resultObject([:]), "verb_links_error": string,
+            "requested_version": string, "reason": string, "detail": string, "effects": string,
         ]))
     }()
 
@@ -216,8 +239,9 @@ extension AppActions {
                           meter?:{value,max,start?},ask?:{label,tell?}}],\
                           block?:{kind:"document",key,text?,format?:plain|markdown|code,language?,copy?}|\
                           {kind:"leaf",key,leaf,ref,alt,revision?,cards?,choices?,ids?}|\
-                          {kind:"chart",key,chart:{mark:line|bar|area|point|sector|cell,x?:axis label,y?:axis label,series:[{name,points:[[x,y]]}],\
-                          stack?:stacked|grouped|normalized,grid?,legend?,ticks?:{x?,y?},marks?:[{y}|{from,to}|{x},label?,tone?]}}|\
+                          {kind:"chart",key,chart:{mark:line|bar|area|point|sector|cell,x?:axis label,y?:axis label,series:[{name,points:[[x,y]|[x,y,low,high]],ink?:1-12, not on sector or cell}],\
+                          stack?:stacked|grouped|normalized,grid?,legend?,ticks?:{x?,y?},highlight?:series name,link?:word,multiples?:line and point only,\
+                          marks?:[{y,label?,tone?}|{from,to,label?,tone?}|{x,label?,tone?}|{span:[x1,x2],label?,tone?}|{at:[x,y],label,tone?}]}}|\
                           {kind:"canvas",key,canvas:{width,height,items:[{kind:"rect",x,y,w,h,r?}|{kind:"ellipse",x,y,w,h}|\
                           {kind:"line",x1,y1,x2,y2,round?}|{kind:"path",points:[[x,y]|[cx,cy,x,y]|[c1x,c1y,c2x,c2y,x,y]],smooth?,closed?,round?}|\
                           {kind:"arc",cx,cy,r,from,to,round?}|{kind:"text",x,y,text,size?,weight?:regular|medium|semibold|bold,\
@@ -235,14 +259,14 @@ extension AppActions {
                           A count is a row's value; progress \
                           is its meter, a bar of value out of max (max above 0, value and start from 0 to max; the words stay in value); a number control or field with both min and \
                           max draws as a slider that sets once, when the drag ends; a chart of numbers is a chart block (1 to 8 named series of \
-                          1 to 512 [x,y] points, every x a number or every x a label, y a number), read by the agent as a table; one leading \
+                          1 to 512 [x,y] points, or [x,y,low,high] with an uncertainty, every x a number or every x a label, y a number), read by the agent as a table; one leading \
                           number, a bounded value, a status table or a timeline is a composition block {kind:'stat'|'gauge'|'table'|'timeline',\
                           key,<kind>:{…}} whose fields may bind to the face's reads by name (shapes in guide:pane.show); a ring \
                           or diagram drawn from the face's values is a canvas block: width and height (1 to 4000) are its own units, origin \
                           top-left, y down, scaled to fit; at most 400 items drawn in order; shapes take fill?, stroke? and line? (stroke \
                           width), a line (x1,y1 to x2,y2) stroke? and line? only; an arc's from and to are degrees, 0 at 12 o'clock, clockwise; every item takes label? (what it is, read by \
                           the agent and VoiceOver), opacity? and ask?:{tell?,label?}; a row's or item's ask is a thing the user taps to speak to you, \
-                          its tell (any JSON up to 2 KB) and the controls' values starting your turn; a colour is primary, secondary, tertiary, accent, good, warn, bad or \
+                          its tell (any JSON up to 2 KB) and the controls' values starting your turn; a colour is primary, secondary, tertiary, accent, good, warn, bad, calm, attention, grid, rule, track, series1 to series12 or \
                           #RRGGBB(AA), or a gradient; an item with an id glides when the face draws again, and items take motion, glow and \
                           the rest of the craft in guide:pane.show, where kit.draw's finished pieces are too. columns lays sections side by side, left to right, wrapping, each section's span widening it, and one \
                           column on a narrow window. A picture, or a drawing kept as its own file, \
@@ -289,12 +313,21 @@ extension AppActions {
                           Source max: 524288 bytes. converts: optional original source SHA-256 digests from Tools census, binding conversion counterparts to \
                           this exact version.
                           """,
-                  tool: "ability_manage", input: verb("save"), lifecycle: .change, schema: abilitySaveSchema),
+                  tool: "ability_manage", input: verb("save"), lifecycle: .change, schema: abilitySaveSchema, answer: ["id"],
+                  whole: ["id": [:]]),
         AppAction("ability.read", "tools", """
-            One of my abilities: what it declares, its status and versions, and its code in pages; a built-in skill's guidance reads too
+            One of my abilities: what it declares, its status and versions, and its code in pages
             """,
                   [.required("id"), .optional("offset", .integer), .optional("step", .integer)], subject: ["id"], tool: "ability_manage", input: verb("read"),
-                  read: true, resultSchema: abilityReadResultSchema),
+                  read: true, resultSchema: abilityReadResultSchema, answer: ["source", "guidance"],
+                  whole: ["source": ["source.offset": .null], "guidance": [:]]),
+        AppAction("ability.read-version", "tools", """
+            Read an exact retained version of a part or of the turn program, by id and the digest ability.read or a run receipt names. Follow source.next_call for the same version.
+            """,
+                  [.required("id"), .required("version"), .optional("offset", .integer)], subject: ["id"], tool: "ability_manage",
+                  input: verb("read-version"),
+                  read: true, resultSchema: abilityVersionResultSchema, answer: ["source"],
+                  whole: ["source": ["source.offset": .null]]),
         AppAction("ability.list", "tools", """
             List the abilities. First page gives totals by state and ids of newer versions waiting to be kept. Rows give run_counts and last_run_at. \
             Follow next_call when has_more.

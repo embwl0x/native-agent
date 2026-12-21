@@ -5,7 +5,7 @@ import PersistenceCore
 // Blueprint: | `FirstPartyModelDiscovery.swift` | Credential-bound first-party model list publication, freshness and cache decoding |
 
 public enum FirstPartyModelDiscovery {
-    public static let routeIDs = ["anthropic", "anthropic_oauth_direct", "openai", "xai_oauth_direct", "meta", "google"]
+    public static let routeIDs = ["anthropic", "anthropic_oauth_direct", "openai", "xai_oauth_direct", "meta", "google", "deepseek"]
 
     public static let cacheFileNames: [String] = routeIDs.map(cacheFileName)
 
@@ -102,7 +102,7 @@ public enum FirstPartyModelDiscovery {
         guard isLiveRoute(route) else { return nil }
         let list = currentList(route: route, dataRoot: dataRoot)
         guard list.isLive else { return nil }
-        return list.row(for: modelID)
+        return list.row(for: route == "deepseek" ? FirstPartyModelCatalog.deepSeekModelID(modelID) : modelID)
     }
 
 
@@ -173,6 +173,7 @@ public enum FirstPartyModelDiscovery {
         case "xai_oauth_direct": "xAI"
         case "meta": "Meta"
         case "google": "Google"
+        case "deepseek": "DeepSeek"
         case "moonshot": "Moonshot"
         default: "The provider"
         }
@@ -205,6 +206,7 @@ public enum FirstPartyModelDiscovery {
         case "openai": URL(string: "https://api.openai.com/v1/models")
         case "xai_oauth_direct": URL(string: "https://api.x.ai/v1/language-models")
         case "meta": URL(string: "https://api.meta.ai/v1/models")
+        case "deepseek": URL(string: "https://api.deepseek.com/models")
         case "google": URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
         default: nil
         }

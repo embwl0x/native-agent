@@ -1,27 +1,24 @@
 import Foundation
-// Blueprint: | `PersonaContextDocumentSource.swift` | Persona document identity and source generation |
+// Blueprint: | `PersonaContextDocumentSource.swift` | Persona document identity, the persona that holds it, and its text |
 
 public struct PersonaContextDocumentSource: Sendable, Equatable {
     public let id: String
-    public let fileURL: URL
+    public let persona: String
     public let content: String
     public let canonicalOrder: Int
-    public let optional: Bool
     public let surfaceOverride: Bool
 
     public init(
         id: String,
-        fileURL: URL,
+        persona: String,
         content: String,
         canonicalOrder: Int,
-        optional: Bool,
         surfaceOverride: Bool
     ) {
         self.id = id
-        self.fileURL = fileURL
+        self.persona = persona
         self.content = content
         self.canonicalOrder = canonicalOrder
-        self.optional = optional
         self.surfaceOverride = surfaceOverride
     }
 }

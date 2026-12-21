@@ -7,7 +7,7 @@ import SenseCore
 import Foundation
 import ProviderRouting
 import MindCore
-// Blueprint: | `AppActions+TraceGroup.swift` | Trace action declarations |
+// Blueprint: | `AppActions+TraceGroup.swift` | Trace action declarations including conversation and cutoff for kept calls |
 
 extension AppActions {
     static func traceGroup() throws -> [AppAction] {
@@ -18,7 +18,8 @@ extension AppActions {
             """,
                   [.required("line"), .optional("event_key")], tool: "home_arrive", versionExempt: true),
 
-        .fold("time_now", "*", "The date and time now: local, UTC, epoch, weekday and day of year", read: true),
+        .fold("time_now", "*", "The date and time now: local, UTC, epoch, weekday and day of year", read: true, answer: ["iso_local"],
+              whole: ["iso_local": [:]]),
         .fold("context_expand", "chat", """
             Read deeper context by its offered atom id, history: id, body: joint, memory: id, a retained result: handle, or \
             kg: entity id; atoms, history: and memory: page by characters (offset/max_characters/next_offset; 12000-character cap on atoms and \
@@ -34,12 +35,13 @@ extension AppActions {
               [.optional("detail", .options("compact", "full"))], read: true),
         .fold("recent_trace_summary", "diagnostics", """
             Read traces from the life record. Events require a verified conversation or a nonblank session_id unless scope:all, which reads every \
-            conversation and the background life. Receipts and a receipt_id span all conversations unless session_id is explicit. Receipt pages \
+            conversation and the background life. Receipts and a receipt_id span all conversations unless scoped to one. Receipt pages \
             show one line per dispatch, up to 50, with non-read actions first. since scans the retained window. coverage counts matches and marks \
             gaps; next_call continues the page.
             """,
               [.optional("view", .receiptView), .optional("effects_only", .boolean), .optional("since"), .optional("limit", .integer), .optional("before"), .optional("offset", .integer), .optional("completed_turns", .integer), .optional("kind"), .optional("name"),
-                  .optional("status"), .optional("scope", .options("conversation", "all")), .optional("session_id"), .optional("turn_id"), .optional("receipt_id"), .optional("fields", .shortStrings)], read: true),
+                  .optional("status"), .optional("scope", .options("conversation", "all")), .optional("session_id"), .optional("turn_id"), .optional("receipt_id"), .optional("fields", .shortStrings)],
+              read: true, answer: ["traces"]),
         .fold("recent_trace_summary", "diagnostics", id: "trace.model_calls", """
             Model calls: per-turn counts by purpose and rounds per turn (p50, p90) for the last 24 hours and 7 days, the top five purposes by total \
             milliseconds, and the week's five heaviest asks with their first six calls; reads retained traces without a model call
@@ -53,6 +55,22 @@ extension AppActions {
             """,
               [.optional("since"), .optional("by", .options("model", "surface", "day", "turn")), .optional("turn_id"), .optional("limit", .integer)],
               input: ["view": .string("usage")], read: true),
+        .fold("recent_trace_summary", "diagnostics", id: "trace.calls", """
+            My landed calls of one action across all conversations unless scoped to one, newest first through an optional cutoff (default 1, max 20). \
+            Secret, redacted or over 16 KiB args are excluded. In scripts app.past(action) gives the newest and .again(changes) repeats it
+            """,
+              [.required("action"), .optional("limit", .integer), .optional("before"),
+               .optional("scope", .options("conversation", "all")), .optional("session_id")], input: ["view": .string("calls")], read: true,
+              resultSchema: traceCallsResultSchema, answer: ["calls"]),
         ]
     }
+
+    private static let traceCallsResultSchema: JSONValue = {
+        let string = ToolSchema.strSchema()
+        return nestedResultReceipt(resultObject([
+            "status": string, "action": string,
+            "calls": resultArray(resultObject(["action": string, "args": .object(["type": .string("object")]), "at": string])),
+            "why": string,
+        ]))
+    }()
 }

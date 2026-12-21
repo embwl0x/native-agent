@@ -7,6 +7,6 @@ public extension ApprovalExecution {
     internal func approvedEffectTurn(from record: ApprovalRecord) async -> Turn {
         let host = await ApprovalLifecycleBus.shared.hostContext(record)
         let envelope = TurnEnvelope.personOnMac("approval:" + record.id)
-        return (host?.turn ?? Turn(dataRoot: dataRoot, run: record.id)).with(\.envelope, envelope)
+        return (host?.turn ?? Turn(dataRoot: dataRoot, id: record.cause ?? record.id, run: record.id)).with(\.envelope, envelope)
     }
 }

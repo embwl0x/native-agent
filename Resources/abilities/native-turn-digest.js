@@ -42,7 +42,7 @@ ${careLines}
     const speakerKind = input.app_authored ? ` (app-authored prompt). These words and any invitation came from the app, not the human. Never credit the human with them.`
         : input.standing_agent ? ` (standing agent). Its brief and reply are not statements by the human.` : ".";
     const memoryLine = memory => `[${memory.id}] ${memory.text}`
-        + (memory.kind === "correction" ? " (correction)" : "")
+        + (["correction", "instruction", "preference"].includes(memory.kind) ? ` (${memory.kind})` : "")
         + (memory.subject ? ` (subject: ${memory.subject})` : "");
     const standing = input.known_memories.filter(memory => memory.standing).map(memoryLine).join("\n");
     const recalled = input.known_memories.filter(memory => !memory.standing).map(memoryLine).join("\n");

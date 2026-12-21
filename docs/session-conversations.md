@@ -68,6 +68,9 @@ writes none. Every note records the run and conversation that wrote it; one the
 helper keeps is refused, saying why, once the helper is deleted or its assignment
 rewritten since that turn began. A settings change and a note are one write with one audit row,
 and the notebook stays out of the audit and the brief version.
+The helper sees its notebook access at admission. A steered run sees
+read-only guidance. The action checks the current steering again before
+writing. A writable run sees the same limit the action enforces.
 `BotChatContract.instructions` puts it in the helper's system instructions as
 "What you have learned doing this work:"; on the chat path the standing
 instructions ride with the message, in a line commissioned `as` the helper they
@@ -102,15 +105,80 @@ The helper's event record keeps its latest event only.
 
 A scheduled run is stamped as one on its shelf entry. It begins with its helper's
 last good observation: the newest completed, unsteered, scheduled entry under the
-current assignment, with its coverage. That observation rides as private working
-memory, never in the saved request. The run's final answer leads with what changed
-since then, which the entry keeps as `changedSinceLastGood`, and the entry's
-coverage runs from that observation. An incomplete run never replaces it and says
-so in its uncertainties; a rewritten assignment starts fresh; event, manual and
-asked runs neither receive nor become one (`BotRunner`, `ShelfStore.lastGood`).
+current assignment with explicitly complete coverage. That observation rides
+as private working memory. A later run reports the change separately in
+`changed`, saved as `changedSinceLastGood`, so the answer can keep its assigned
+format. Coverage runs from that observation. Incomplete checks and older runs
+without an explicit coverage decision stay on the shelf and cannot advance it.
+A rewritten assignment starts fresh. Event, manual and asked runs neither
+receive nor become an observation (`BotRunner`, `ShelfStore.lastGood`).
+A run continued after an approval keeps what it was: its schedule stamp, its
+report format and verdict, and its private brief to the agent. A check due
+before a schedule's end but delivered after it is recorded as missed.
+
+When executing a recurring, event or conditional job, the helper supplies
+`coverage_gap` in its existing result turn. A short reason means coverage is
+partial. Explicit null means the helper reports complete coverage. If the
+report is incomplete, the app retains the valid answer and fields and
+requests just the missing information once within the same token budget.
+No action can execute on this correction. A still incomplete report fails
+and any retained answer remains partial. A gap keeps the answer and the reason,
+including when the notification verdict is negative. Private briefings carry
+the gap to the agent. Ordinary chat and plain on-demand jobs keep free text.
+When a run completes with partial coverage, Helpers labels it “Partly checked ·
+coverage incomplete” and shows the saved uncertainties. Its `bot.replies`
+row carries `runHealth: "partial"` alongside the runtime `status`.
+`bot.reply` keeps the exact run status, coverage dates and uncertainties.
+Without a run ID it opens the helper's latest indexed entry in append order.
+`bot.list` counts saved checks across assignments, including one-off runs and
+excluding direct chat replies. `checks.completedWithIncompleteCoverage`, when
+present, counts a subset of `checks.completed`. The latest check by run time
+has separate `lastStatus`, `lastHealth` and `lastCoverage`. A completed check
+can be partial. Unreported coverage is distinct from complete coverage.
+
+A timed or event assignment can have a fixed end. The app resolves relative
+durations once at the edit, with days, weeks and months on the Mac's local
+Gregorian calendar. A pause does not move that end. The existing scheduler
+and event admission check it before automatic work, including after waiting
+for a provider. At or after the end no new automatic run starts. The helper
+and its history stay available on demand. Changing a brief or reopening
+the app does not renew the assignment.
+
+A helper can report privately with `brief_agent_when`. A scheduled or event run
+uses the same structured verdict as a user notification. The literal `always`
+sends every report without requesting a verdict. A negative on a completed
+check with full coverage stays quiet. A match, uncertain verdict or failed run goes to the agent's thoughts
+as soon as the scheduler has the saved result. The scheduler and the
+result reader use the same delivery keyed by the saved run. The reader
+can recover a pending report after interruption. The shelf retains its
+audience, peer sources and file limits. Attention accepts the redacted
+report with its `bot.reply` address before delivery is acknowledged.
+Acknowledgement checks just the named entries and leaves the agent’s
+own read cursor independent. The run identifies automatic reporting
+separately from the history of direct messages. A missed scheduled
+check has its own occurrence key while unattended work is allowed. An edit that keeps the
+same cadence leaves the next check in place. Direct questions and Run once
+keep their existing return addresses.
+
+A requested check can finish while its asking turn is still working. When
+that turn has queued the run, received its whole text through an exact
+`bot.reply` read and saved a completed reply, its conversation records the
+result as shown inline. A waiting return checks the exact conversation,
+operation, helper and run again at admission. Only a batch fully accounted
+for can close without another model turn. The shelf unread flag stays
+independent. A list, incomplete answer, failed check, artifact, outstanding
+approval or different conversation cannot establish this receipt. A watched
+shelf and its conversation share one workspace arrival for the same finished
+check.
 
 `ConversationAnchor` permits a direct session to become the user conversation
 anchor. The anchor is independent of the room selected in the Mac window.
+At launch the coordinator and window share one selection. An existing
+choice this launch takes precedence. Otherwise the body looks among active
+person conversations for the anchor, the remembered conversation, a main
+app conversation and then the first available conversation, in that order.
+It creates a chat if none qualify. The window asks for the opening rows
+only after it has the selected identity.
 `TranscriptsFacade` supplies saved and live transcript readings to the
 [Face](../Modules/NativeAgentCore/FACE_LINK.md); the live turn and the durable
 row share their message identity.
@@ -132,6 +200,13 @@ establishes only the recorded dispatch status. A missing field means no matching
 receipts were available for the saved row. A `null` field means the source row
 or its dispatch evidence could not be read. Either allows for work outside
 the retained evidence.
+
+When a script's search already read a complete transcript for that evidence,
+the same invocation can use its exact hit rows for `chat.message` while the
+file revision, access and session still match. The rows carry the original
+message positions and coverage. The message read still resolves current files,
+other copies, disclosure and attribution. The invocation holds no transcript
+after it ends.
 
 `HumanConversationReader` reads up to 2,048 physical transcript rows and
 1 MiB, exposing up to 128 user and assistant rows. The same bounded reading

@@ -59,8 +59,9 @@ extension AppModel {
 
     @discardableResult
     func clearActiveChatMessages(sessionId: String? = nil) async -> AppMutationResult {
-        let result = await performChatMutation(.clearConversation(session: sessionId ?? activeChatSessionId), success: "Chat messages cleared")
-        if !result.succeeded { systemToasts.push(error: statusText) }
+        let session = sessionId ?? activeChatSessionId
+        let result = await performChatMutation(.clearConversation(session: session), success: "Chat messages cleared")
+        if result.succeeded { forgetSpoken(session, before: Date()) } else { systemToasts.push(error: statusText) }
         return result
     }
 

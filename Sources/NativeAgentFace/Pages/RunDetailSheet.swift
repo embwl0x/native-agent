@@ -4,12 +4,13 @@ import NativeAgentShared
 
 struct RunDetailSheet: View {
     let run: RunRecord
-    @Environment(\.dismiss) private var dismiss
+    @SheetDismiss private var dismiss
     @Environment(AppModel.self) private var appModel
 
     var body: some View {
         PageSheetHost(title: "Run detail", onDone: { dismiss() }) {
             FaceDocumentReader(identity: run, presentation: { _ in try await appModel.documentPresentation(.run(run.id)) }).padding(NativeAgentSpacing.lg)
+                .scrollsInPlace()
         }
     }
 }

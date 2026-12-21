@@ -9,7 +9,7 @@ import Observation
 import PersistenceCore
 import DeskCore
 import UserNotifications
-// Blueprint: | `MacIntegrationFacade.swift` | `MacIntegrationFacade`, `LatestRead`; Shared checked grants and watch readiness |
+// Blueprint: | `MacIntegrationFacade.swift` | Publish checked grants and refresh watch readiness when local access or the authored catalog changes |
 
 @MainActor @Observable
 public final class MacIntegrationFacade: MacAssistantStatusClient {
@@ -155,14 +155,19 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
         _ = await refresh(refreshWatches: false, afterRemindersDenial: true)
     }
 
-    private func refresh(refreshWatches: Bool, afterRemindersDenial: Bool) async -> Result<MacIntegrationPermissionStore.Snapshot, Error> {
+    private func refresh(refreshWatches: Bool, afterRemindersDenial: Bool, recoversWatches: Bool = true) async -> Result<MacIntegrationPermissionStore.Snapshot, Error> {
         if permissionWatcher == nil {
             let permissions = dataRoot.appendingPathComponent("security/mac_integration_permissions.json")
-            let watcher = await FileChangeWatcher.armed(paths: [permissions]) { [weak self] _ in
-                Task { @MainActor in await self?.refresh() }
+            let catalog = dataRoot.appendingPathComponent("abilities/mac-watch-catalog.js").standardizedFileURL
+            let watcher = await FileChangeWatcher.armed(paths: [permissions, catalog]) { [weak self] path in
+                Task { @MainActor in
+                    if path == catalog { await self?.refreshWatches() }
+                    else { _ = await self?.refresh() }
+                }
             }
             if permissionWatcher == nil { permissionWatcher = watcher } else { watcher.cancel() }
         }
+        var needsWatches = false
         let (result, _, _) = await permissionRead.read {
             let result: Result<MacIntegrationPermissionStore.Snapshot, Error>
             do { result = .success(try await MacIntegrationPermissionStore(dataRoot: dataRoot).snapshotChecked()) }
@@ -171,6 +176,7 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
             let gap = await Task.detached(priority: .userInitiated) { Self.mailReadPathGap() }.value
             return (result, grants, gap)
         } publish: { result, grants, gap in
+            let previousAccess = recoversWatches && checkedPermissions != nil ? localStatusProjection() : nil
             let remindersWereReadable = remindersReadable
             if case .success(let prior)? = checkedPermissions, case .success(let snapshot) = result,
                prior.permissions["mail"] != snapshot.permissions["mail"] { keepMailCheck(nil) }
@@ -182,11 +188,17 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
             }) { keepMailCheck(nil) }
             let grantsChanged = systemStatuses != grants
             systemStatuses = grants
+            if let previousAccess { needsWatches = previousAccess != localStatusProjection() }
             if grantsChanged { Self.SystemStatusesDidChange(root: dataRoot).post() }
             wakeRemindersAfterAccessRecovery(wasReadable: afterRemindersDenial ? false : remindersWereReadable)
         }
-        if case .unavailable = watchState { await self.refreshWatches(refreshPermissions: false) }
-        else if refreshWatches, watchState.response != nil { await self.refreshWatches(refreshPermissions: false) }
+        if recoversWatches {
+            switch watchState {
+            case .unavailable, .stale: needsWatches = true
+            case .current, .loading: break
+            }
+        }
+        if needsWatches || (refreshWatches && watchState.response != nil) { await self.refreshWatches(refreshPermissions: false) }
         return result
     }
 
@@ -254,7 +266,7 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
 
     private func readWatches(lightweight: Bool, refreshPermissions: Bool) async throws -> MacAssistantStatusResult {
         let result = await watchRead.read {
-            if refreshPermissions { await refresh(refreshWatches: false) }
+            if refreshPermissions { _ = await refresh(refreshWatches: false, afterRemindersDenial: false, recoversWatches: false) }
             do {
                 guard let deviceSync else { throw CocoaError(.featureUnsupported) }
                 let availableTools = ToolDispatcher.catalogRegisteredToolNames
@@ -334,7 +346,8 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
     }
 
     public func checkMail() async {
-        guard case .success(let snapshot) = await refresh(refreshWatches: false), snapshot.permissions["mail"]?.read == true else {
+        guard case .success(let snapshot) = await refresh(refreshWatches: false, afterRemindersDenial: false, recoversWatches: false),
+              snapshot.permissions["mail"]?.read == true else {
             await refreshWatches(refreshPermissions: false)
             return
         }
@@ -346,7 +359,7 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
             } catch {
                 evidence = (status: "failed", word: "Check failed", next: UserFacingError.cause(error, action: "check Mail"))
             }
-            await refresh(refreshWatches: false)
+            _ = await refresh(refreshWatches: false, afterRemindersDenial: false, recoversWatches: false)
             return evidence
         } publish: { evidence in
             permissionRead.write { keepMailCheck(evidence) }

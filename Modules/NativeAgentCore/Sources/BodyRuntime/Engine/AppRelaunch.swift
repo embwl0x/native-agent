@@ -74,14 +74,14 @@ public actor AppRelaunch {
 
 
     private var spawnRelauncher: (@Sendable (_ argv: [String]) throws -> Void)?
-    private var scheduleTerminate: (@Sendable (_ graceSeconds: TimeInterval) -> Void)?
+    private var scheduleTerminate: (@Sendable () -> Void)?
     private let dataRoot = PersistenceCore.defaultDataRoot()
     private let currentPID = ProcessInfo.processInfo.processIdentifier
 
     private init() {}
 
     public func configure(
-        scheduleTerminate: @escaping @Sendable (_ graceSeconds: TimeInterval) -> Void,
+        scheduleTerminate: @escaping @Sendable () -> Void,
         spawnRelauncher: @escaping @Sendable (_ argv: [String]) throws -> Void
     ) {
         self.scheduleTerminate = scheduleTerminate
@@ -321,7 +321,7 @@ public actor AppRelaunch {
     }
 
     private static func terminateAfterSettlement(
-        originRun: String?, grace: TimeInterval, scheduleTerminate: @escaping @Sendable (TimeInterval) -> Void
+        originRun: String?, grace: TimeInterval, scheduleTerminate: @escaping @Sendable () -> Void
     ) {
         Task.detached {
             if let originRun {
@@ -340,7 +340,7 @@ public actor AppRelaunch {
                     FileHandle.standardError.write(Data("[restart] originating turn \(originRun) did not settle: \(error); requesting quit anyway\n".utf8))
                 }
             }
-            scheduleTerminate(0)
+            scheduleTerminate()
         }
     }
 

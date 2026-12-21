@@ -2,232 +2,94 @@ import Foundation
 import AppKit
 import NativeAgentShared
 
-// Blueprint: | `OAuthSignInButton.swift` | `OAuthSignInButton`: sign-in, CLI consent and persisted credential presentation |
+// Blueprint: | `OAuthSignInButton.swift` | `OAuthSignInButton`: the inline browser sign-in (first run, the empty chat) on an `OAuthSignInFlow`, its words in `OAuthSignInPresentation`, and the `OAuthProvider` accounts that sign in that way |
 
 import SwiftUI
 struct OAuthSignInButton: View {
     @ViewBuilder static func accountButtons(offered: Bool = true) -> some View {
         OAuthSignInButton(provider: .chatgpt, offered: offered)
-        OAuthSignInButton(provider: .anthropic, offered: offered)
         OAuthSignInButton(provider: .xai, offered: offered)
     }
 
     let provider: OAuthProvider
     var offered = true
     @Environment(AppModel.self) private var appModel
+    @State private var flow: OAuthSignInFlow
 
-    private var authStatus: ProviderSignInStatus? {
-        appModel.face.slot(.settings).select("providers.oauth.\(provider.id)", as: SettingsFace.self) {
-            $0?.providers.snapshot?.oauthStatuses[provider.id]
-        }
+    init(provider: OAuthProvider, offered: Bool = true) {
+        self.provider = provider
+        self.offered = offered
+        _flow = State(initialValue: OAuthSignInFlow(provider: provider))
     }
-    private var status: OAuthSignInPresentation.State {
-        flowTask != nil ? .running : (authStatus?.isSignedIn == true ? .complete : .idle)
+
+    private var authStatus: ProviderSignInStatus? { OAuthSignInPresentation.status(of: provider, in: appModel) }
+    private var state: OAuthSignInPresentation.State {
+        flow.running ? .running : (authStatus?.isSignedIn == true ? .complete : .idle)
     }
-    @State private var lastError: String? = nil
-    private var authStatusText: String? { authStatus?.detail }
-    @State private var flowTask: Task<Void, Never>? = nil
-    @State private var credentialOperationRunning = false
-    private var cliSessionOffer: CodexCLISessionOffer? {
-        provider.id == "openai_oauth_direct"
-            ? appModel.face.slot(.settings).select("providers.cliOffer", as: SettingsFace.self) { $0?.providers.snapshot?.codexCLISessionOffer }
-            : nil
-    }
-    @State private var showingCLIConsentRepairConfirmation = false
-    @State private var cliConsentRepairMessage: String? = nil
 
     var body: some View {
-        if offered || flowTask != nil || credentialOperationRunning { controls }
+        if offered || flow.busy { controls }
     }
 
     private var controls: some View {
-        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+        let words = OAuthSignInPresentation.buttonControl(providerDisplayShort: provider.displayShort, state: state)
+        return VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             HStack(spacing: NativeAgentSpacing.sm) {
-                Button {
-                    guard flowTask == nil, !credentialOperationRunning else { return }
-                    flowTask = Task { await runFlow() }
-                } label: {
+                Button { flow.start(appModel) } label: {
                     HStack(spacing: NativeAgentSpacing.sm) {
-                        if case .running = status {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: provider.iconSystemName)
-                        }
-                        Text(buttonControl.title)
+                        if state == .running { ProgressView().controlSize(.small) }
+                        Text(words.title)
                     }
+                    .frame(minHeight: NativeAgentShellLayout.glyphButtonSize)
                 }
                 .buttonStyle(.shellPlain)
                 .shellControlSurface()
-                .disabled(buttonControl.isDisabled || flowTask != nil || credentialOperationRunning)
-
-                if buttonControl.showsCancel {
-                    Button("Cancel", role: .cancel) {
-                        flowTask?.cancel()
-                    }
-                    .buttonStyle(.shellPlain)
-                }
-
-                if status == .complete {
-                    Button("Sign out") {
-                        startCredentialAct(.signOutProvider(id: provider.id))
-                    }
-                    .buttonStyle(.shellPlain)
-                    .disabled(flowTask != nil || credentialOperationRunning)
-                }
-
-                Spacer()
-            }
-            .font(ShellType.label)
-
-            if let detail = buttonControl.guidance ?? authStatusText {
-                Label(detail, systemImage: status == .complete ? "checkmark.seal.fill" : "key.fill")
-                    .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
-            }
-            if let err = lastError ?? authStatus?.error {
-                Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.trouble)
-            }
-            if status != .complete, provider.id == "openai_oauth_direct",
-               let offer = cliSessionOffer {
-                switch offer {
-                case .available(let email, let alreadyDeclined):
-                    VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                        Label(
-                            email.map { "I found an existing Codex CLI sign-in on this Mac (\($0))." }
-                                ?? "I found an existing Codex CLI sign-in on this Mac (~/.codex).",
-                            systemImage: "terminal"
-                        )
-                        .font(ShellType.caption)
-                        .foregroundStyle(NativeAgentShell.secondary)
-                        HStack(spacing: NativeAgentSpacing.sm) {
-                            Button("Use it") {
-                                startCredentialAct(.decideCodexCLIConsent(allow: true))
-                            }
-                            .buttonStyle(.shellPlain)
-                            .shellControlSurface()
-                            if !alreadyDeclined {
-                                Button("Ignore") {
-                                    startCredentialAct(.decideCodexCLIConsent(allow: false))
-                                }
-                                .buttonStyle(.shellPlain)
-                            }
-                        }
-                        .font(ShellType.label)
-                    }
-                    .padding(.top, NativeAgentSpacing.xs)
-                    .disabled(status == .running || credentialOperationRunning)
-                case .unavailable(let reason):
-                    VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                        Label("Codex CLI sign-in adoption is unavailable.", systemImage: "exclamationmark.triangle.fill")
-                            .font(ShellType.captionSemibold)
-                            .foregroundStyle(NativeAgentShell.trouble)
-                        Text(reason)
-                            .font(ShellType.caption)
-                            .foregroundStyle(NativeAgentShell.secondary)
-                        Button("Repair saved consent…") {
-                            showingCLIConsentRepairConfirmation = true
-                        }
-                        .font(ShellType.label)
+                .disabled(words.isDisabled || flow.busy)
+                if words.showsCancel {
+                    Button("Cancel", role: .cancel) { flow.cancel() }
                         .buttonStyle(.shellPlain)
-                        .shellControlSurface()
-                    }
-                    .padding(.top, NativeAgentSpacing.xs)
-                    .disabled(status == .running || credentialOperationRunning)
                 }
+                Spacer(minLength: 0)
             }
-            if credentialOperationRunning { ShellLoadingState(text: "Updating sign-in…") }
-            if let cliConsentRepairMessage {
-                Label(cliConsentRepairMessage, systemImage: "checkmark.circle")
+            .font(ShellType.labelMedium)
+            if let detail = words.guidance ?? authStatus?.detail {
+                Text(detail)
                     .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error = flow.lastError ?? authStatus?.error {
+                Text(error)
+                    .font(ShellType.caption)
+                    .foregroundStyle(ShellInk.trouble)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if state != .complete, provider.id == OAuthProvider.chatgpt.id {
+                CodexCLIOfferView(flow: flow)
             }
         }
-        .onDisappear {
-            flowTask?.cancel()
-        }
-        .confirmationDialog(
-            "Repair saved Codex CLI consent?",
-            isPresented: $showingCLIConsentRepairConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Back up and reset") {
-                startCredentialAct(.repairCodexCLIConsent) {
-                    cliConsentRepairMessage = "I backed up and reset the saved consent. Choose Use it or Ignore again."
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("""
-                I'll keep the unreadable bytes in a backup, then reset only this consent decision. I won't change \
-                or delete your Codex CLI sign-in.
-                """)
-        }
+        .onDisappear { flow.cancel() }
     }
-
-    private var buttonControl: OAuthSignInPresentation.ButtonControl {
-        OAuthSignInPresentation.buttonControl(
-            providerDisplayShort: provider.displayShort,
-            state: status
-        )
-    }
-
-
-    @MainActor
-    private func runFlow() async {
-        defer { flowTask = nil }
-        lastError = nil
-        do {
-            let result = try await appModel.committedFaceAct(.beginOAuth(provider: provider.id))
-            if let failure = result.publicationFailure { appModel.systemToasts.push(error: failure.localizedDescription) }
-        } catch {
-            lastError = Task.isCancelled || error is CancellationError ? "Sign-in cancelled." : error.localizedDescription
-        }
-    }
-
-    @MainActor
-    private func startCredentialAct(_ act: FaceAct, onSuccess: (@MainActor () -> Void)? = nil) {
-        guard !credentialOperationRunning, flowTask == nil else { return }
-        credentialOperationRunning = true
-        Task {
-            defer { credentialOperationRunning = false }
-            lastError = nil
-            do {
-                _ = try await appModel.committedFaceAct(act)
-                onSuccess?()
-            } catch {
-                lastError = error.localizedDescription
-            }
-        }
-    }
-
 }
 
-
-struct OAuthProvider {
+struct OAuthProvider: Equatable {
     let id: String
     let displayShort: String
-    let iconSystemName: String
 
     static let chatgpt = OAuthProvider(
         id: "openai_oauth_direct",
-        displayShort: "ChatGPT",
-        iconSystemName: "person.crop.circle.badge.checkmark"
+        displayShort: "ChatGPT"
     )
 
     static let anthropic = OAuthProvider(
         id: "anthropic_oauth_direct",
-        displayShort: "Claude",
-        iconSystemName: "brain.head.profile"
+        displayShort: "Claude"
     )
 
     static let xai = OAuthProvider(
         id: "xai_oauth_direct",
-        displayShort: "xAI Grok",
-        iconSystemName: "sparkles"
+        displayShort: "xAI Grok"
     )
-
 }
 
 enum OAuthSignInPresentation {
@@ -244,18 +106,21 @@ enum OAuthSignInPresentation {
         var guidance: String? = nil
     }
 
+    @MainActor static func status(of provider: OAuthProvider, in appModel: AppModel) -> ProviderSignInStatus? {
+        appModel.face.slot(.settings).select("providers.oauth.\(provider.id)", as: SettingsFace.self) {
+            $0?.providers.snapshot?.oauthStatuses[provider.id]
+        }
+    }
+
     static func buttonControl(providerDisplayShort: String, state: State) -> ButtonControl {
         switch state {
         case .running:
             return ButtonControl(
                 title: "Signing in…", isDisabled: true,
-                showsCancel: true, guidance: "Finish signing in in your browser"
+                showsCancel: true, guidance: "Finish signing in in your browser. I'll pick it up here."
             )
         case .complete:
-            return ButtonControl(
-                title: "Re-authenticate \(providerDisplayShort)",
-                isDisabled: false
-            )
+            return ButtonControl(title: "Sign in to \(providerDisplayShort) again", isDisabled: false)
         case .idle:
             return ButtonControl(title: "Sign in with \(providerDisplayShort)", isDisabled: false)
         }

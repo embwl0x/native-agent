@@ -180,6 +180,7 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     public var fingerprintFamily: String?
     public var owedSinceGap: Date?
     public var lastSessionBridgeAt: Date?
+    var lastSoundEchoNodeIds: Set<UUID> = []
     public var soundRutSignature: String?
     public var soundRutLastSurfacedAt: Date?
     public var soundRutTurnsSinceSurfaced: Int

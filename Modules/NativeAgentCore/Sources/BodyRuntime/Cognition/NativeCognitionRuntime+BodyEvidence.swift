@@ -45,7 +45,7 @@ extension NativeCognitionRuntime {
         )
         settleStoppedBodyReads(dataRoot: dataRoot)
         let memoryIntegrityReading = await makeMemoryIntegrityReading(dataRoot: dataRoot, now: now)
-        let dreamIntegrityReading = makeDreamIntegrityReading(dataRoot: dataRoot, now: now)
+        let dreamIntegrityReading = await makeDreamIntegrityReading(dataRoot: dataRoot, now: now)
         let toolCapabilityReading = await makeToolCapabilityReading(dataRoot: dataRoot, now: now)
         let approvalPathReading = makeApprovalPathReading(dataRoot: dataRoot, now: now)
 
@@ -218,11 +218,11 @@ extension NativeCognitionRuntime {
     private nonisolated static func makeDreamIntegrityReading(
         dataRoot: URL,
         now: Date
-    ) -> DreamIntegrityReading {
-        let source = FileBackedDreamDiary.cutoffSource
+    ) async -> DreamIntegrityReading {
+        let source = DreamDiary.boundarySource
         let latest: Date?
         do {
-            latest = try FileBackedDreamDiary(dataRoot: dataRoot).readCutoff()?.lastDreamedAt
+            latest = try await DreamDiary(dataRoot: dataRoot).readCutoff()?.lastDreamedAt
             bodySourceRead(source, dataRoot: dataRoot)
         } catch {
             _ = bodySourceFailure(error, source: source, dataRoot: dataRoot)

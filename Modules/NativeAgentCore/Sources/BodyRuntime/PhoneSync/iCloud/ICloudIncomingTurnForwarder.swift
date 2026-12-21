@@ -150,7 +150,9 @@ public struct ICloudIncomingTurnForwarder: Sendable {
             "targetSourceKey": routeKey
         ]
         let chatClient = port.residentChatClient()
-        let turn = admittedTurn.with(\.macContinuation, takeover)
+        let attribution = !suppressUserAppend && admittedTurn.messageAttribution?.speaker != .owner
+            ? MessageAttribution.direct(turn: admittedTurn, surface: "ios") : admittedTurn.messageAttribution
+        let turn = admittedTurn.with(\.macContinuation, takeover).with(\.messageAttribution, attribution)
         guard !supersededByControlHandoff(phone, resolvedSessionID, receivedAtHandoffGeneration) else {
             return await consumeSupersededMessage(phone, resolvedSessionID)
         }
@@ -298,11 +300,19 @@ public struct ICloudIncomingTurnForwarder: Sendable {
                     return .undispatched
                 }
                 return await TurnTraceContext.$turnId.withValue(turn.id) { () -> MacSyncEngine.ICloudChatOutcome in
+                    let presence = Mutex(PhoneTurnPresence())
+                    let present: @Sendable (String?) -> Void = { line in
+                        guard let line else { return }
+                        sendICloudPresence(line, sender: progress, sessionID: resolvedSessionID,
+                            correlationID: msg.id, replyTo: route.replyTo, targetSourceKey: routeKey)
+                    }
+                    present(presence.withLock { $0.heard() })
                     if helper {
                         let textProgress = Mutex(ICloudTextDeltaCoalescer())
                         do {
                             let reply = try await port.helperReply(message: msg.text, sessionID: resolvedSessionID,
                                 attachments: incomingAttachments, fileAccess: chatFileAccess, progress: { event in
+                                    present(presence.withLock { $0.line(after: event) })
                                     guard case .delta(let text) = event,
                                           let flush = textProgress.withLock({ $0.push(delta: text) }) else { return }
                                     sendICloudTextDelta(flush, turn: turn, sender: progress, sessionID: resolvedSessionID,
@@ -324,6 +334,7 @@ public struct ICloudIncomingTurnForwarder: Sendable {
                         do {
                             for try await event in execution.events {
                                 if Task.isCancelled { break }
+                                present(presence.withLock { $0.line(after: event) })
                                 guard case .delta(let text) = event, !text.isEmpty,
                                       let flush = movement.push(delta: text) else { continue }
                                 sendICloudTextDelta(flush, turn: turn, sender: progress, sessionID: resolvedSessionID,

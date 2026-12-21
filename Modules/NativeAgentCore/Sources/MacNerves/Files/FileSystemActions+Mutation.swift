@@ -137,22 +137,58 @@ extension FileSystemActions {
         }
         let dataRoot = ctx.dataRoot ?? PersistenceCore.defaultDataRoot()
         let entry = NativeAgentWorkspaceRoot.resolveFileEntryPath(rawPath, dataRoot: dataRoot)
-        let resolved = NativeAgentWorkspaceRoot.resolveFileMutationPath(rawPath, dataRoot: dataRoot)
-        if let refusal = entryFolderRefusal(entry, ctx) ?? mutationRefusal(resolved, ctx) { return refusal }
-        if isWithinRoots(dataRoot, [resolved]) {
-            return errResult("Cannot trash NativeAgent's data root or a folder containing it.", code: "path_not_allowed")
+
+        func refusal(for entry: URL) -> JSONValue? {
+            let resolved = NativeAgentWorkspaceRoot.canonicalFileURL(entry)
+            if let refusal = entryFolderRefusal(entry, ctx) ?? mutationRefusal(resolved, ctx) { return refusal }
+            if isWithinRoots(dataRoot, [resolved]) {
+                return errResult("Cannot trash NativeAgent's data root or a folder containing it.", code: "path_not_allowed")
+            }
+            return nil
         }
-        do {
-            var destination: NSURL?
-            let mutation = PhysiologySelfWriteRegistry.shared.beginMutation(at: [entry])
-            defer { mutation.release() }
-            try FileManager.default.trashItem(at: entry, resultingItemURL: &destination)
-            var receipt = PhysiologySelfWriteRegistry.shared.confirm(.absent, at: entry, mutation: mutation.id).receipt
-            receipt.merge(["ok": .bool(true), "status": .string("completed"),
-                "path": .string(entry.path), "trash_path": destination?.path.map(JSONValue.string) ?? .null,
-                "message": .string("Moved to the Trash. Restore it from the Trash if needed.")]) { _, new in new }
-            return .object(receipt)
-        } catch { return errResult(error.localizedDescription, code: "trash_failed") }
+        if let refusal = refusal(for: entry) { return refusal }
+
+        func trashFailure(_ reason: String, error: NSError? = nil) -> JSONValue {
+            let cause = error?.userInfo[NSUnderlyingErrorKey] as? NSError
+            let detail = [reason, error?.localizedDescription, cause?.localizedDescription].compactMap { $0 }.joined(separator: " ")
+            return errResult("Could not move '\(entry.path)' to the Trash where it can be restored. \(detail) Do not delete it as a substitute.",
+                code: "trash_failed", path: entry)
+        }
+
+        let files = FileManager.default
+        let cancelled = errResult("The move to the Trash was cancelled.", code: "cancelled", path: entry)
+        func moveToTrash(_ entry: URL) -> JSONValue {
+            guard !Task.isCancelled else { return cancelled }
+            do {
+                var destination: NSURL?
+                let mutation = PhysiologySelfWriteRegistry.shared.beginMutation(at: [entry])
+                defer { mutation.release() }
+                try files.trashItem(at: entry, resultingItemURL: &destination)
+                var receipt = PhysiologySelfWriteRegistry.shared.confirm(.absent, at: entry, mutation: mutation.id).receipt
+                receipt.merge(["ok": .bool(true), "status": .string("completed"),
+                    "path": .string(entry.path), "trash_path": destination?.path.map(JSONValue.string) ?? .null,
+                    "message": .string("Moved to the Trash. Restore it from the Trash if needed.")]) { _, new in new }
+                return .object(receipt)
+            } catch {
+                return trashFailure("macOS could not perform the move.", error: error as NSError)
+            }
+        }
+
+        guard !isLink(entry), (try? entry.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true else {
+            return moveToTrash(entry)
+        }
+        guard !Task.isCancelled else { return cancelled }
+        var coordinationError: NSError?
+        var result: JSONValue?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: entry, options: .withoutChanges,
+            writingItemAt: entry, options: .forMoving, error: &coordinationError) { _, coordinatedEntry in
+            guard coordinatedEntry.path.utf8.elementsEqual(entry.path.utf8) else {
+                result = trashFailure("The iCloud document moved during file coordination. Check its current path before trying again.")
+                return
+            }
+            result = refusal(for: coordinatedEntry) ?? moveToTrash(coordinatedEntry)
+        }
+        return result ?? trashFailure("macOS did not grant coordinated access to the iCloud document.", error: coordinationError)
     }
     static func transferFile(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, copy: Bool) -> JSONValue {
         let path = input["path"]?.stringValue ?? "", destination = (input["destination"]?.stringValue ?? "")

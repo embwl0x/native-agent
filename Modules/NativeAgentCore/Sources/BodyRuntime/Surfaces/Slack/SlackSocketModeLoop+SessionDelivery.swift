@@ -34,7 +34,7 @@ extension SlackSocketModeLoop {
                 sessionId: context.sessionID)
         }
         let preview = replyPreview(for: inbound, sessionId: context.sessionID)
-        return .init(progress: noticeSink(for: inbound, preview: preview), finish: {
+        return .init(progress: noticeSink(for: inbound, preview: preview), finish: { _ in
             await preview.finish()
             await deliveryJournal.releaseHandler(eventId: inbound.eventId)
             do {

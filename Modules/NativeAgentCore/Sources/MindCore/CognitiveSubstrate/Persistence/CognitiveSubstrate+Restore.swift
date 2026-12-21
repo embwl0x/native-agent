@@ -2,7 +2,7 @@ import NativeAgentShared
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+Restore.swift` | `CognitiveSubstrate`: `backupPersistentStateForDoctor`, `restorePersistentState` |
+// Blueprint: | `CognitiveSubstrate+Restore.swift` | Doctor backup and checked restore excluding forgotten memory nodes and cooldowns |
 
 extension CognitiveSubstrate {
     public func backupPersistentStateForDoctor() async throws -> URL {
@@ -48,6 +48,7 @@ extension CognitiveSubstrate {
         )
 
         var bundle: CognitiveSQLiteRestoreBundle
+        let forgottenIDs: Set<String>
         let decoded: (episodes: [UUID: CognitiveEpisodeReference], proposals: [UUID: CognitiveSchemaProposal],
                       timeline: [UUID: CognitiveDevelopmentalTimelineEvent], reflections: [UUID: CognitiveReflectionReceipt],
                       cares: [UUID: CognitiveCare], migration: CognitiveCareMigration?)
@@ -57,11 +58,14 @@ extension CognitiveSubstrate {
             bundle = try await store.loadRestoreBundle(
                 artifactFamilies: restoreArtifactFamilyLoads()
             )
-            let recordIDs = Set(bundle.nodes.flatMap { Self.memoryRecordIDs(from: $0) })
+            var recordIDs = Set(bundle.nodes.flatMap { Self.memoryRecordIDs(from: $0) })
+            if let records = bundle.artifacts["affect"]?.first?.objectValue?["refeltRecords"]?.objectValue {
+                recordIDs.formUnion(records.keys)
+            }
             let memory = recordIDs.isEmpty ? nil : try await MemoryStore.resolvedStorage(dataRoot: conversationDataRoot)
             await waitForMaintenanceTransition(includingReplay: true)
-            if let memory {
-                let forgottenIDs = try memory.forgottenMemoryIDs(matching: recordIDs)
+            forgottenIDs = try memory?.forgottenMemoryIDs(matching: recordIDs) ?? []
+            if !forgottenIDs.isEmpty {
                 bundle.nodes.removeAll { !forgottenIDs.isDisjoint(with: Self.memoryRecordIDs(from: $0)) }
             }
             decoded = try decodeRestoreBundle(bundle)
@@ -90,7 +94,8 @@ extension CognitiveSubstrate {
         let retiredViews = bundle.artifacts.removeValue(forKey: "standing_view") ?? []
         let retiredSeeds = bundle.artifacts.removeValue(forKey: "thought_seed") ?? []
 
-        let resident = residentRestoreArtifacts(at: dependencies.now())
+        let reconciledAt = dependencies.now()
+        let resident = residentRestoreArtifacts(at: reconciledAt)
         var reconciled = bundle
         for (family, rows) in resident {
             if residentRestoreIsAuthoritative {
@@ -124,7 +129,8 @@ extension CognitiveSubstrate {
             careMigration = careMigration ?? decoded.migration
         }
         for (id, care) in cares where care.origin == .seed { cares[id]?.open = nil }
-        applyRestoreBundle(reconciled)
+        applyRestoreBundle(reconciled, at: reconciledAt)
+        _ = removeForgottenRefeelEntries(forgottenIDs)
         if !residentRestoreIsAuthoritative {
             let saved = bundle.artifacts["capsule_presentation"]?.first?.objectValue?["fingerprintFamily"]?.stringValue
             let delivered = capsulePresentationState.fingerprintFamily
@@ -182,8 +188,7 @@ extension CognitiveSubstrate {
             Self.ablationArtifactKind: ablations.isEmpty ? [] : [Self.ablationPayload(ablations)],
         ]
         if residentRestoreIsAuthoritative || affect != CognitiveAffectState() {
-            rows["affect"] = [affect.toJSON(
-                lastUserPresenceAt: lastUserPresenceAt, lastWarmPresenceAt: lastWarmPresenceAt)]
+            rows["affect"] = [affectArtifactPayload(at: now)]
         }
         if residentRestoreIsAuthoritative || capsulePresentationDirty {
             rows["capsule_presentation"] = [capsulePresentationArtifactPayload(at: now)]
@@ -424,11 +429,12 @@ extension CognitiveSubstrate {
         }
     }
 
-    private func applyRestoreBundle(_ bundle: CognitiveSQLiteRestoreBundle) {
+    private func applyRestoreBundle(_ bundle: CognitiveSQLiteRestoreBundle, at now: Date) {
         if !residentRestoreIsAuthoritative {
             field.mergeRestoredNodes(
                 bundle.nodes,
                 decayAnchorsByID: bundle.nodeDecayAnchors,
+                at: now,
                 configuration: configuration
             )
         }
@@ -438,7 +444,7 @@ extension CognitiveSubstrate {
 
         verificationNodeMayExist = field.peekNodes().contains { $0.turnKind == .verification }
         ablations = payloads(Self.ablationArtifactKind).first.flatMap(Self.decodeAblations) ?? [:]
-        restoreAffect(from: payloads("affect"))
+        restoreAffect(from: payloads("affect"), at: now)
         if let pending = payloads("attention_landing").first?.objectValue?["pending"], pending != .null {
             attentionLanding = AttentionLanding(payload: pending)
         } else { attentionLanding = nil }

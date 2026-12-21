@@ -41,8 +41,8 @@ extension ProvidersFacade {
             let split = ChatComposerModelGroup.splitsByVendor(account.offeredModels.map(\.id))
             return account.offeredModels.map { model in
                 PartFace.Control.Option(id: InlineInteractionRegistry.modelOptionID(providerID: account.provider_id, modelID: model.id),
-                                        label: "\(account.display_name) · \(model.name)",
-                                        path: ChatComposerModelGroup.menuPath(account: account.display_name, modelID: model.id,
+                                        label: "\(account.shownName) · \(model.name)",
+                                        path: ChatComposerModelGroup.menuPath(account: account.shownName, modelID: model.id,
                                                                              name: model.name, splitByVendor: split))
             }
         }
@@ -51,8 +51,9 @@ extension ProvidersFacade {
         for provider in settings.providers.sorted(by: {
             ($0.auth_status.eligible ? 0 : 1, $0.display_name) < ($1.auth_status.eligible ? 0 : 1, $1.display_name)
         }) {
-            let row = faceAccount(provider, started: state.probes[provider.provider_id])
-            if provider.connectionRevision != "absent" || provider.auth_status.eligible || Self.holdsCredential(provider.auth_status) {
+            let signedIn = settings.oauthStatuses[provider.provider_id == "codex" ? "openai_oauth_direct" : provider.provider_id]?.isSignedIn == true
+            let row = faceAccount(provider, signedIn: signedIn, started: state.probes[provider.provider_id])
+            if provider.connectionRevision != "absent" || provider.auth_status.eligible || Self.holdsCredential(provider.auth_status) || signedIn {
                 accounts.append(row)
             } else {
                 unconnected.append(row)
@@ -62,14 +63,17 @@ extension ProvidersFacade {
             accounts.append(.init(id: "accounts-empty", title: "No accounts listed",
                                   detail: "Refresh Models to read the account catalog.", tone: .attention))
         }
+        let eligible = settings.providers.contains { $0.auth_status.eligible }
         let showGroups = !accounts.isEmpty || !settings.activeProviders.isEmpty || !settings.routing.pinnedModels.isEmpty
             || !settings.routing.unusablePicks.isEmpty || !settings.rowSet.unsupportedStoredKeys.isEmpty
             || settings.preferences.values.contains { !$0.reasoningEffort.isEmpty || $0.serviceTier != "default" }
         if let offer = settings.codexCLISessionOffer { accounts.append(faceCLIOffer(offer)) }
-        if !unconnected.isEmpty {
-            accounts.append(.init(id: "accounts-add", title: "Add a provider", value: "\(unconnected.count) available", rows: unconnected))
-        }
-        var sections: [PartFace.Section] = [.init(id: "accounts", title: "Accounts", style: .list, rows: accounts)]
+        if eligible, !unconnected.isEmpty {
+            accounts.append(.init(id: "accounts-add", title: "Add a provider",
+                                  detail: unconnected.map(\.title).joined(separator: ", "), rows: unconnected))
+        } else { accounts += unconnected }
+        var sections: [PartFace.Section] = [.init(id: "accounts", title: eligible || settings.providers.isEmpty ? "Accounts" : "Add a provider",
+                                                  style: .list, rows: accounts)]
         if showGroups {
             sections += ProviderSurfaceGroups.all.map { faceGroup($0, settings: settings, selections: selections, options: options) }
         }
@@ -113,7 +117,7 @@ extension ProvidersFacade {
     nonisolated private func faceLine(_ settings: ProviderSettingsSnapshot, selections: [String: ProviderTurnChoice]) -> String {
         guard let chat = selections["chat"], !chat.model.isEmpty else { return "Chat has no readable model and account choice." }
         func words(_ pick: ProviderTurnChoice) -> String {
-            let account = settings.providers.first { $0.provider_id == pick.provider }?.display_name ?? pick.provider
+            let account = settings.providers.first { $0.provider_id == pick.provider }?.shownName ?? pick.provider
             let name = Self.modelsForProvider(pick.provider, providers: settings.providers).first { $0.id == pick.model }?.name
             let shown = account.replacingOccurrences(of: " \\(OAuth[^)]*\\)", with: "", options: .regularExpression)
             return "\(name.flatMap { $0.isEmpty ? nil : $0 } ?? pick.model) on \(shown)"
@@ -143,7 +147,7 @@ extension ProvidersFacade {
         let pickAccount = pick.flatMap { pick in settings.providers.first { $0.provider_id == pick.provider } }
         let pickRow = pick.flatMap { pick in pickAccount?.models.first { $0.id == pick.model } }
         if let pick, let selected, !options.contains(where: { $0.id == selected }) {
-            let account = pickAccount?.display_name ?? pick.provider
+            let account = pickAccount?.shownName ?? pick.provider
             let label = pickRow?.offer_note.map { "\(account) · \(pickRow?.name ?? pick.model) (\($0))" } ?? "\(account) · \(pick.model) (saved; unavailable)"
             options.insert(.init(id: selected, label: label), at: 0)
         }
@@ -155,8 +159,7 @@ extension ProvidersFacade {
             .init("provider.choose", ["group": .string(group.id), "setting": .string(setting)])
         }
         var rows: [PartFace.Row] = [
-            .init(id: prefix + "model", title: "Model", detail: offered.isEmpty ? emptyWords
-                    : "A model is chosen with its thinking and Fast in one choice; left out, they take the model's default thinking and Fast off.",
+            .init(id: prefix + "model", title: "Model", detail: offered.isEmpty ? emptyWords : nil,
                   value: offered.isEmpty ? pick?.model : nil, tone: offered.isEmpty || unresolvedSelection ? .attention : nil,
                   control: offered.isEmpty ? nil : .choice(options, selected: selected, call: choose("model")))
         ]
@@ -174,7 +177,7 @@ extension ProvidersFacade {
                 }
             } else {
                 rows.append(.init(id: prefix + "capabilities", title: "Thinking choices unavailable",
-                    detail: "Refresh Models to read \(pick.model)'s capabilities on \(pick.provider).", tone: .attention))
+                    detail: "Refresh Models to read \(pick.model)'s capabilities on \(pickAccount?.shownName ?? pick.provider).", tone: .attention))
             }
             if model?.supportsFast == true {
                 rows.append(.init(id: prefix + "fast", title: "Fast", control: .toggle(pick.fast, call: choose("fast"))))
@@ -194,7 +197,8 @@ extension ProvidersFacade {
             }
             else if let pick = selections[surface],
                     settings.providers.first(where: { $0.provider_id == pick.provider })?.auth_status.eligible != true {
-                problem = "\(pick.provider)'s account is unavailable. Reconnect it in Accounts."
+                let name = settings.providers.first { $0.provider_id == pick.provider }?.shownName ?? pick.provider
+                problem = "\(name)'s account is unavailable. Reconnect it under Accounts or Add a provider."
             } else if selections[surface] == nil { problem = "This activity's model and account are unavailable. Choose them above." }
             else { problem = nil }
             if let problem {
@@ -207,34 +211,40 @@ extension ProvidersFacade {
             footer: group.caption + (mixed ? ". Mixed choices; choosing here sets every activity in this group." : ""), rows: rows)
     }
 
-    nonisolated private func faceAccount(_ provider: ProviderInfo, started: Date?) -> PartFace.Row {
+    nonisolated private func faceAccount(_ provider: ProviderInfo, signedIn: Bool, started: Date?) -> PartFace.Row {
         let status = provider.auth_status
-        let (word, tone): (String, PartFace.Tone) = switch status.state {
-        case "ready": ("Ready", .done)
-        case "saved": ("Saved, not yet checked", .attention)
-        case "failed": ("Could not check", .failed)
-        case "rejected": ("Key rejected", .failed)
-        default: (status.state.isEmpty ? "Status unavailable" : status.state.replacingOccurrences(of: "_", with: " "), .attention)
-        }
         let saved = Self.holdsCredential(status)
+        let setup = saved || signedIn || provider.connectionRevision.map { $0 != "absent" } ?? false
+        let (word, tone): (String?, PartFace.Tone?) = switch status.state {
+        case "ready": ("Ready", nil)
+        case "saved": ("Not checked", nil)
+        case "failed": ("Check failed", .attention)
+        case "rejected": ("Rejected", .failed)
+        case "unavailable": ("Can't read", .failed)
+        case "needs_install": (setup ? "Not connected" : nil, .attention)
+        default: (setup ? "Not connected" : nil, setup ? .attention : nil)
+        }
         let account: [String: PartFace.Value] = ["provider": .string(provider.provider_id)]
-        let entry: String? = switch (provider.auth_modes.contains("api_key"), provider.auth_modes.contains("oauth")) {
-        case (true, false): "Enter a key in the protected entry on the Mac."
-        case (false, true): "Sign in in the protected entry on the Mac."
-        case (true, true): "Enter a key or sign in in the protected entry on the Mac."
+        let kind: String? = switch (provider.auth_modes.contains("api_key"), provider.auth_modes.contains("oauth")) {
+        case (true, false): "API key"
+        case (false, true): "Sign-in"
+        case (true, true): "API key or sign-in"
         case (false, false): nil
         }
-        var actions: [PartFace.Action] = saved ? [.init(id: "provider.test", label: "Test the connection", call: .init("provider.test", account)),
-            .init(id: "provider.disconnect", label: "Disconnect", role: .destructive, call: .init("provider.disconnect", account))] : []
-        if !status.eligible, provider.auth_modes.contains("api_key") || provider.auth_modes.contains("oauth") {
+        var actions: [PartFace.Action] = []
+        if kind != nil, !status.eligible || setup && !saved {
             actions.append(.init(id: "provider.sign_in", label: provider.auth_modes.contains("api_key") ? "Add key" : "Sign in",
-                                 doors: ["mac"], call: .init("provider.sign_in", account)))
+                                 role: saved || status.eligible ? nil : .primary, doors: ["mac"], call: .init("provider.sign_in", account)))
         }
-        return .init(id: provider.provider_id, title: provider.display_name,
-                     detail: [status.detail, provider.models_note,
-                              status.eligible ? nil : entry]
-                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                     value: started == nil ? word : "Checking connection…", at: started.map { $0.formatted(.iso8601) },
+        if saved { actions.append(.init(id: "provider.test", label: "Test the connection", call: .init("provider.test", account))) }
+        if setup, saved || kind != nil {
+            actions.append(.init(id: "provider.disconnect", label: "Disconnect", role: .destructive, call: .init("provider.disconnect", account),
+                                 aside: true))
+        }
+        let says: [String?] = [tone == nil ? kind : status.detail, saved ? provider.models_note : nil]
+        return .init(id: provider.provider_id, title: provider.shownName,
+                     detail: says.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                     value: started == nil ? word : "Checking…", at: started.map { $0.formatted(.iso8601) },
                      tone: started == nil ? tone : .live, actions: actions.isEmpty ? nil : actions)
     }
 
@@ -248,10 +258,10 @@ extension ProvidersFacade {
             var actions: [PartFace.Action] = [.init(id: "codex.use_session", label: "Use it", call: Self.codexAnswer("use"))]
             if !alreadyDeclined { actions.append(.init(id: "codex.ignore_session", label: "Ignore", call: Self.codexAnswer("ignore"))) }
             return .init(id: "codex-cli-session", title: "Codex CLI sign-in",
-                         detail: email.map { "Found an existing sign-in on this Mac (\($0))." } ?? "Found an existing sign-in on this Mac.",
-                         value: alreadyDeclined ? "Ignored" : "Available", tone: alreadyDeclined ? nil : .attention, actions: actions)
+                         detail: email.map { "\($0), found on this Mac" } ?? "Found on this Mac",
+                         value: alreadyDeclined ? "Ignored" : nil, actions: actions)
         case .unavailable(let reason):
-            return .init(id: "codex-cli-session", title: "Codex CLI sign-in adoption unavailable", detail: reason, tone: .attention,
+            return .init(id: "codex-cli-session", title: "Codex CLI sign-in", detail: reason, value: "Needs repair", tone: .attention,
                          actions: [.init(id: "codex.repair_consent", label: "Back up and reset consent", role: .destructive,
                                          call: Self.codexAnswer("repair"))])
         }

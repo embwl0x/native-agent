@@ -257,6 +257,7 @@ public struct FaceItemView: View {
     private let onRead: ((String?) -> Void)?
     @State private var viewer = UUID()
     @Environment(\.faceHoldsDocuments) private var holdsDemands
+    @Environment(\.faceStyle) private var style
     public init(item: String, readCall: PartFace.Call? = nil, revision: String? = nil, door: any FaceDoor,
                 reader: (any FaceDoor)? = nil, session: FacePageSession, leaf: ((PartFace.Block) -> AnyView)? = nil,
                 observation: UUID? = nil, onRead: ((String?) -> Void)? = nil) {
@@ -269,10 +270,10 @@ public struct FaceItemView: View {
         Group {
             if let held = session.collections.items[item] {
                 if let face = held.face { FaceView(face: face, door: held.door.scoped(to: held.request.scope), session: session, leaf: leaf) }
-                else if let failure = held.failure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
+                else if let failure = held.failure { Text(failure).foregroundStyle(style.inks.bad).textSelection(.enabled) }
                 else if held.cancelled { Text("Stopped waiting for this item.").foregroundStyle(.secondary) }
-                else { HStack { Text("Waiting on " + reader.waitingOn + "…"); Button("Cancel") { session.collections.cancel(item) } } }
-            } else { Text("Waiting on " + reader.waitingOn + "…").foregroundStyle(.secondary) }
+                else { FaceWaitingLine(words: "Waiting on " + reader.waitingOn + "…", cancel: { session.collections.cancel(item) }) }
+            } else { FaceWaitingLine(words: "Waiting on " + reader.waitingOn + "…") }
         }
         .onAppear { hold() }
         .onChange(of: request) { _, _ in hold() }
@@ -377,6 +378,7 @@ public struct FaceSelectionView: View {
             .listStyle(.plain)
             #if os(macOS)
             .scrollContentBackground(.hidden)
+            .transformEnvironment(\.faceListColumnWidth) { $0 = $0 ?? .infinity }
             #endif
             .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
     }
@@ -387,8 +389,8 @@ public struct FaceSelectionView: View {
     private var pushed: some View {
         Group {
             if let selection {
-                VStack(alignment: .leading, spacing: 12) {
-                    Button("Back") { self.selection = nil }
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
+                    Button("Back") { self.selection = nil }.faceQuietButton()
                     detail(selection, selectedRow).id(selection)
                 }
             } else { list }

@@ -43,33 +43,37 @@ extension NativeAgentEngine {
                           value: status.text, tone: tone, open: open, actions: actions))
         try Task.checkCancellation()
         let macDetail: String
+        let macValue: String
         let macTone: PartFace.Tone
         switch permissions {
         case .success(let snapshot):
-            macDetail = snapshot.permissions.values.contains(where: { $0.read || $0.write })
-                ? "On — macOS still asks for each app." : "Off. Choose what I may reach."
+            let on = snapshot.permissions.values.contains(where: { $0.read || $0.write })
+            macDetail = on ? "macOS still asks before I use each app." : "Choose what I may reach."
+            macValue = on ? "On" : "Off"
             macTone = .plain
         case .failure(let error):
             macDetail = UserFacingError.message(error, action: "load the saved Mac Integration permissions")
+            macValue = "Unavailable"
             macTone = .failed
         }
-        rows.append(.init(id: "mac-access", title: "Use my Mac", detail: macDetail,
+        rows.append(.init(id: "mac-access", title: "Use my Mac", detail: macDetail, value: macValue,
                           tone: macTone, open: "page:trust"))
         if let snapshot = await memory.readEmbeddingSnapshot() {
-            let meaning: String
+            let value: String, meaning: String
             switch snapshot.effectiveBackend {
-            case ManagedEmbeddingProvider.coreMLBackend: meaning = "On — I find memories by what they mean."
-            case ManagedEmbeddingProvider.mockBackend: meaning = "Off — I find memories by matching words."
-            case ManagedEmbeddingProvider.failClosedBackend: meaning = "Semantic recall is unavailable."
-            default: meaning = "The memory lookup model is unavailable. Open Doctor for its reported cause."
+            case ManagedEmbeddingProvider.coreMLBackend: (value, meaning) = ("On", "I find memories by what they mean.")
+            case ManagedEmbeddingProvider.mockBackend: (value, meaning) = ("Off", "I find memories by matching words.")
+            case ManagedEmbeddingProvider.failClosedBackend: (value, meaning) = ("Unavailable", "I can't find memories by meaning right now.")
+            default: (value, meaning) = ("Unavailable", "My memory lookup isn't working. Diagnostics says why.")
             }
-            rows.append(.init(id: "semantic-status", title: "Memory lookup now", detail: snapshot.lastLoadError,
-                              value: meaning,
+            rows.append(.init(id: "semantic-status", title: "Memory lookup now",
+                              detail: [meaning, snapshot.lastLoadError].compactMap { $0 }.joined(separator: "\n"),
+                              value: value,
                               tone: snapshot.effectiveBackend == ManagedEmbeddingProvider.failClosedBackend ? .failed : .plain,
                               open: "page:memories"))
         } else {
             rows.append(.init(id: "semantic-status", title: "Memory lookup unavailable",
-                              detail: state.embeddingsError ?? "The embedding runtime has not loaded.", tone: .failed, open: "page:memories"))
+                              detail: state.embeddingsError ?? "My memory lookup hasn't loaded yet.", tone: .failed, open: "page:memories"))
         }
         do {
             try await memory.checkPageObservation(.settings)

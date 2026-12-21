@@ -169,14 +169,16 @@ extension CognitiveSubstrate {
                       unreadable: inout [String], turn: Turn) async -> String? {
         guard read.configuration.enabled, request.mode == .inject, request.resolvedTurnKind == .live,
               selfKnowledgeReadFailure == nil else { return nil }
-        let lines = Self.earnedTraits(from: read, among: reachable).map(\.line)
+        let earned = Self.earnedTraits(from: read, among: reachable)
+        let lines = earned.map(\.line), whens = earned.map(\.when)
         let moment = request.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lines.count > 1, !moment.isEmpty else { return nil }
+        guard !lines.isEmpty, !moment.isEmpty else { return nil }
         do {
-            guard let lookup = try await careVectorLookup(queries: [moment] + lines, among: reachable, turn: turn),
+            guard let lookup = try await careVectorLookup(queries: [moment], standing: whens, among: reachable, turn: turn),
                   let vector = lookup.queries[moment] else { return nil }
-            let traits = lines.map { VectorMath.cosine(vector, lookup.queries[$0]) }
-            let pool = traits + reachable.compactMap { care in lookup.cares[care.id].map { VectorMath.cosine(vector, $0) } }
+            let comparison = VectorMath.CosineQuery(vector)
+            let traits = whens.map { comparison.score(lookup.queries[$0]) }
+            let pool = traits + reachable.compactMap { care in lookup.cares[care.id].map { comparison.score($0) } }
             let standing = VectorMath.standout(pool)
             let fit = traits.indices.filter { standing[$0] != nil }.max { traits[$0] < traits[$1] }
             TurnTraceBus.fireFromContext(kind: "mind.self.tendency", payload: .object([
@@ -202,7 +204,7 @@ extension CognitiveSubstrate {
         }
         if let failure = selfKnowledgeReadFailure { return CognitiveTurnSelf(unavailable: failure) }
         let earned = Self.earnedTraits(from: read, among: reachable)
-        let trait = earned.first { $0.line == fitting } ?? earned.first
+        let trait = fitting.flatMap { line in earned.first { $0.line == line } }
         let person = speaker.map { CognitiveCareProvenance.personKey($0, aliases: read.carePersonAliases) }
             .flatMap { read.carePeopleAvailable || CognitiveCareProvenance.independentPersonKey($0) ? $0 : nil }
         return CognitiveTurnSelf(trait: trait?.line, withPerson: person.flatMap { read.personLines[$0] })

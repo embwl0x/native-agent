@@ -4,7 +4,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `CapabilitiesFace+Inventory.swift` | Read senses, grown abilities, chat tools and guidance |
+// Blueprint: | `CapabilitiesFace+Inventory.swift` | Read senses, grown abilities, chat tools and the build row |
 
 extension CapabilitiesFace {
     nonisolated static func senseRowID(_ record: SenseRecord) -> String { "sense." + record.id + "@" + String(record.version) }
@@ -14,12 +14,12 @@ extension CapabilitiesFace {
         let footer = "Live watches and recent sense changes are on Home, under My senses."
         guard SensesHub.shared.registry != nil else {
             return [.init(id: "senses", title: "Senses", footer: footer, rows: [.init(id: "senses-unattached", title: "Senses are not connected yet",
-                detail: "The sense registry is not attached to this app. Doctor's Senses installation reading (launch.senses) names why.",
+                detail: "My senses aren't attached to this app. Diagnostics says why.",
                 tone: .attention)])]
         }
         let records: [SenseRecord]
         do { records = try await SensesHub.shared.presentationRecords().0 }
-        catch { return [issue("senses", "Senses", "Senses registry unavailable: " + error.localizedDescription)] }
+        catch { return [issue("senses", "Senses", "I can't read my senses: " + error.localizedDescription)] }
         let rows = (records.filter { $0.status != .on } + records.filter { $0.status == .on }).map { record -> PartFace.Row in
             let state = switch record.status {
             case .unavailable: "Unavailable"
@@ -34,15 +34,17 @@ extension CapabilitiesFace {
             }
             let cost: String
             if record.origin == .builtIn && record.version == 1 {
-                cost = "Growth cost: $0"
+                cost = "It cost nothing to grow."
             } else if let usd = record.growthCostUSD, usd.isFinite, usd >= 0 {
-                cost = "Growth cost: " + usd.formatted(.currency(code: "USD"))
+                cost = "It cost " + usd.formatted(.currency(code: "USD")) + " to grow."
             } else {
-                cost = "Growth cost: not recorded"
+                cost = "Its growing cost wasn't recorded."
             }
-            var lines = ["\(origin) · \(record.uses) uses · \(record.corrections) corrections"]
+            func times(_ n: Int) -> String { n == 1 ? "once" : "\(n) times" }
+            var lines = ["\(origin), version \(record.version). "
+                + (record.lastUsedAt == nil ? "Never used" : "Used \(times(record.uses))") + ", corrected \(times(record.corrections))."]
             if let reason = record.unavailableReason { lines.append(reason) }
-            lines.append(record.lastUsedAt == nil ? "Never used · \(cost)" : cost)
+            lines.append(cost)
             let version: [String: PartFace.Value] = ["sense_id": .string(record.id), "version": .int(Int64(record.version))]
             var actions: [PartFace.Action] = []
             if record.status != .draft {
@@ -53,7 +55,7 @@ extension CapabilitiesFace {
             if record.language != .native {
                 actions.append(.init(id: "sense.share", label: "Share sense", doors: ["mac"], call: .init("sense.share", version)))
             }
-            return .init(id: senseRowID(record), title: "\(record.corner.surfaceName) · v\(record.version)",
+            return .init(id: senseRowID(record), title: record.corner.surfaceName,
                 detail: lines.joined(separator: "\n"), value: state,
                 at: record.lastUsedAt.map(NativeTimestampFormat.plainZulu), tone: record.status == .unavailable ? .attention : nil,
                 actions: actions.isEmpty ? nil : actions)
@@ -104,7 +106,7 @@ extension CapabilitiesFace {
                     actions.append(.init(id: "ability.off", label: "Turn off", role: .destructive, doors: ["mac"],
                                          call: .init("ability.off", ["id": .string(tool.id)])))
                 }
-                var lines = [firstLine(tool.description)] + (refusal.map { ["Approve unavailable: " + $0] } ?? [])
+                var lines = (tool.description.isEmpty ? [] : [toldWords + "\n" + tool.description]) + (refusal.map { ["Approve unavailable: " + $0] } ?? [])
                 let wakes = tool.fields["wake"]?.arrayValue?.isEmpty == false
                 switch wakeUsage {
                 case .success(let usage):
@@ -140,10 +142,6 @@ extension CapabilitiesFace {
         return (page?.id ?? key, page?.title ?? key.prefix(1).uppercased() + String(key.dropFirst()))
     }
 
-    nonisolated private static func firstLine(_ text: String) -> String {
-        String(text.split(whereSeparator: \.isNewline).first ?? "")
-    }
-
     @MainActor static func body(_ engine: NativeAgentEngine) -> PartFaces.Body {
         { [weak engine] item in
             guard let engine else { throw PartCallError(code: "unavailable", message: "The Capabilities owner has closed.") }
@@ -152,6 +150,11 @@ extension CapabilitiesFace {
                 guard let tool = tools.authored.first(where: { abilityRowID($0) == item }) else { throw staleBody() }
                 return abilityDocument(tool)
             }
+            if item.hasPrefix("capability.") {
+                let id = String(item.dropFirst("capability.".count))
+                guard let record = engine.trust.capabilitySummary?.records.first(where: { $0.id == id }) else { throw staleBody() }
+                return capabilityDocument(record)
+            }
             if item.hasPrefix("tools."), let bucket = ChatToolCatalogBucket(rawValue: String(item.dropFirst("tools.".count))) {
                 return try toolGroupDocument(engine, bucket: bucket)
             }
@@ -159,21 +162,17 @@ extension CapabilitiesFace {
                 guard let tool = catalog.tools.first(where: { "tool." + $0.name == item }) else { throw staleBody() }
                 return toolDocument(tool, status: catalog.status(for: tool).title)
             }
-            if item.hasPrefix("skill.") {
-                guard let skill = try await tools.refreshSkills(includingSource: true).first(where: { "skill." + $0.id == item }) else {
-                    throw staleBody()
-                }
-                guard let body = skill.body else {
-                    throw PartCallError(code: "no_text", message: skill.status == "unavailable" ? skill.description : "This guidance has no text to show.")
-                }
-                return body
-            }
             throw staleBody()
         }
     }
 
+    private static func capabilityDocument(_ record: CapabilityRecord) -> String {
+        let told = record.description.map { words in toldWords + "\n" + [record.name, words].compactMap { $0 }.joined(separator: "\n") }
+        return [CapabilityRecord.title(for: record), record.userLine, told].compactMap { $0 }.joined(separator: "\n\n")
+    }
+
     private static func toolDocument(_ tool: ChatCatalogTool, status: String) -> String {
-        var lines = [tool.name + " — " + status, tool.description.isEmpty ? "An additional tool I can use for your tasks." : tool.description]
+        var lines = [tool.name + " — " + status, tool.description.isEmpty ? "An additional tool I can use for your tasks." : toldWords + " " + tool.description]
         if let parameters = tool.parametersPreview { lines.append("Takes " + parameters) }
         if let via = tool.dispatchableVia { lines.append("Runs through " + via) }
         return lines.joined(separator: "\n")
@@ -193,7 +192,7 @@ extension CapabilitiesFace {
             do { note(title, try value.serialize(pretty: true)) }
             catch { note(title, "Could not be shown: " + error.localizedDescription) }
         }
-        note("About", tool.description)
+        note(String(toldWords.dropLast()), tool.description)
         var facts: [String] = tool.autoCreated == true ? ["Written by me"] : []
         if let validation = tool.validationStatus { facts.append("Validation: \(validation)") } else { facts.append("Untested") }
         if let uses = tool.useCount { facts.append("Used \(uses) times") } else { facts.append("Use count not recorded") }
@@ -305,26 +304,10 @@ extension CapabilitiesFace {
             "Trust says Full Mac is on, but these tools are still locked. Read the tools again; if that does not help, choose Full Mac again on Trust.")
     }
 
-    @concurrent nonisolated static func guidance(_ tools: ToolsFacade) async -> [PartFace.Section] {
-        let build = PartFace.Row(id: "guidance.build", title: "Build a skill in chat",
+    nonisolated static func guidance() -> [PartFace.Section] {
+        let build = PartFace.Row(id: "guidance.build", title: "Build an ability in chat",
             detail: "Opens chat with the request started in the message box; nothing is sent until you send it.",
             actions: [.init(id: "skill.build", label: "Build in chat", doors: ["mac"], call: .init("skill.build"))])
-        let skills: [SkillRecord]
-        do { skills = try await tools.refreshSkills(includingSource: false) }
-        catch {
-            return [.init(id: "guidance", title: "Guidance", rows: [
-                .init(id: "guidance-read", title: "Could not read the guidance", detail: error.localizedDescription, tone: .failed), build])]
-        }
-        guard !skills.isEmpty else {
-            return [.init(id: "guidance", title: "Guidance", rows: [.init(id: "guidance-empty", title: "No skills yet",
-                detail: "Ask me to build an ability in chat. You can review it here, under My abilities.", tone: .quiet), build])]
-        }
-        let rows = skills.map { skill -> PartFace.Row in
-            let unavailable = skill.status == "unavailable"
-            return .init(id: "skill." + skill.id, title: skill.name, detail: firstLine(skill.description),
-                value: unavailable ? "Unavailable" : "Built in", tone: unavailable ? .failed : nil, open: "page:capabilities/skill." + skill.id)
-        }
-        return [.init(id: "guidance", title: "Guidance", footer: "\(skills.count) skills. I pull up the right one when a conversation calls for it; "
-            + "the full text loads only when it is needed.", rows: rows + [build])]
+        return [.init(id: "guidance", title: "Build", rows: [build])]
     }
 }

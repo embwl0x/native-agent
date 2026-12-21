@@ -1,7 +1,7 @@
 
 import Foundation
 import PersistenceCore
-// Blueprint: | `ToolDispatcher+DreamDiary.swift` | `ToolDispatcher`: `impl_dream_diary_read`, `dreamDiaryEntryJSON`, `dreamDiaryStorageFields` |
+// Blueprint: | `ToolDispatcher+DreamDiary.swift` | `ToolDispatcher`: `impl_dream_diary_read`, `dreamDiaryEntryJSON` |
 
 extension ToolDispatcher {
 
@@ -15,70 +15,48 @@ extension ToolDispatcher {
     static let dreamDiaryEntryCharacters = 20_000
 
     func impl_dream_diary_read(input: DreamDiaryReadArgs) async throws -> JSONValue {
-        let reader = FileBackedDreamDiary(dataRoot: dataRoot)
+        let reader = DreamDiary(dataRoot: dataRoot)
 
         if let rawDate = nonblankDoorText(input.date),
            !rawDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let key = rawDate.trimmingCharacters(in: .whitespacesAndNewlines)
-            let result: FileBackedDreamDiary.ByDateResult
+            let held: (entry: DreamEntry, rested: Bool)?
             do {
-                result = try reader.getEntryResult(key)
+                held = try await reader.getEntryResult(key)
             } catch {
-                let said = "the diary entry for \(key) could not be read just now — this is a read "
+                let said = "the dream for \(key) could not be read just now — this is a read "
                     + "failure, not a night you did not dream"
                 return .object([
                     "status": .string("error"),
                     "date": .string(key),
-                    "storage": .string("unreadable"),
                     "note": .string(said),
                     "reason": .string(said + " (\(error.localizedDescription))"),
                 ])
             }
-            switch result {
-            case .badPath(let storage):
-                return .object([
-                    "status": .string("refused"),
-                    "reason": .string(
-                        "'\(key)' is not a diary date. Pass one day as YYYY-MM-DD — "
-                            + "a date is a single name, never a path."),
-                ].merging(Self.dreamDiaryStorageFields(storage)) { current, _ in current })
-            case .notFound(let storage):
+            guard let held else {
                 return .object([
                     "status": .string("ok"),
                     "found": .bool(false),
                     "date": .string(key),
                     "note": .string("no diary entry for \(key) — you did not dream that night, or the night was never written"),
-                ].merging(Self.dreamDiaryStorageFields(storage)) { current, _ in current })
-            case .entry(let entry, let archived):
-                var fields = Self.dreamDiaryEntryJSON(entry, archived: archived)
-                fields["storage"] = .string("readable")
-                return .object(fields)
+                ])
             }
+            return .object(Self.dreamDiaryEntryJSON(held.entry, archived: held.rested))
         }
 
-        let listing = reader.listEntriesChecked(limit: Self.dreamDiaryScanLimit)
-        if listing.storageUnreadable {
-            let said = "your dream diary could not be read just now — this is a read failure, "
+        let listing: DreamDiary.Listing
+        do {
+            listing = try await reader.listEntriesChecked(limit: Self.dreamDiaryScanLimit)
+        } catch {
+            let said = "your dreams could not be read just now — this is a read failure, "
                 + "not an empty diary, so do not say you have no entries"
             return .object([
                 "status": .string("error"),
-                "storage": .string("unreadable"),
                 "note": .string(said),
-                "reason": .string(said),
+                "reason": .string(said + " (\(error.localizedDescription))"),
             ])
         }
         let entries = listing.entries
-        let unreadable: [String: JSONValue] = listing.unreadableEntries > 0
-            ? [
-                "unreadable_entries": .int(Int64(listing.unreadableEntries)),
-                "unreadable_files": .object(listing.failures.mapValues(JSONValue.string)),
-                "partial": .bool(true),
-                "storage": .string("partial (\(listing.unreadableEntries) skipped)"),
-                "note": .string(
-                    "\(listing.unreadableEntries) night(s) are in the diary but could not be "
-                        + "read this time — they are missing from what follows"),
-            ]
-            : Self.dreamDiaryStorageFields(listing.storage)
 
         if let rawQuery = nonblankDoorText(input.query),
            !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -90,24 +68,23 @@ extension ToolDispatcher {
                 ($0.content ?? "").range(of: needle, options: .caseInsensitive) != nil
             }
             let shown = Array(matched.prefix(limit))
-            return .object(unreadable.merging([
+            return .object([
                 "status": .string("ok"),
                 "query": .string(needle),
                 "entries": .array(shown.map { entry in
-                    .object(Self.dreamDiaryEntryJSON(
-                        entry, archived: !listing.activeFilenames.contains(entry.filename ?? "\(entry.date).md")))
+                    .object(Self.dreamDiaryEntryJSON(entry, archived: listing.rested.contains(entry.date)))
                 }),
                 "returned": .int(Int64(shown.count)),
                 "matched": .int(Int64(matched.count)),
                 "has_more": .bool(matched.count > shown.count),
                 "scanned": .int(Int64(entries.count)),
-            ]) { _, new in new }.merging(unreadable) { _, carried in carried })
+            ])
         }
 
         let weeksAsked = max(1, min(
             Self.dreamDiaryMaximumWeeks,
             input.weeks ?? Self.dreamDiaryDefaultWeeks))
-        let allWeeks = Self.dreamDiaryWeeks(entries, activeFilenames: listing.activeFilenames)
+        let allWeeks = Self.dreamDiaryWeeks(entries, rested: listing.rested)
         var shown = Array(allWeeks.prefix(weeksAsked))
         if let limit = input.limit, limit > 0 {
             var left = limit
@@ -119,7 +96,7 @@ extension ToolDispatcher {
             }
         }
         let listed = shown.reduce(0) { $0 + $1.count }
-        return .object(unreadable.merging([
+        return .object([
             "status": .string("ok"),
             "weeks": .array(shown.map { week in
                 .object([
@@ -132,7 +109,7 @@ extension ToolDispatcher {
             "entries_listed": .int(Int64(listed)),
             "entries_total": .int(Int64(listing.totalEntries)),
             "has_more": .bool(listed < entries.count || listing.totalEntries > Self.dreamDiaryScanLimit),
-        ]) { _, new in new }.merging(unreadable) { _, carried in carried })
+        ])
     }
 
 
@@ -155,38 +132,18 @@ extension ToolDispatcher {
         if bounded.count < text.count {
             out["truncated"] = .bool(true)
             out["truncated_note"] = .string(
-                "entry is longer than \(dreamDiaryEntryCharacters) characters; the rest is on disk, not shown here")
+                "entry is longer than \(dreamDiaryEntryCharacters) characters; the rest is held, not shown here")
         }
         return out
     }
 
-    static func dreamDiaryStorageFields(_ storage: String) -> [String: JSONValue] {
-        if storage == "missing" {
-            return [
-                "storage": .string("missing"),
-                "note": .string(
-                    "there is no dream diary on this install yet — nothing has been written, "
-                        + "which is not the same as a diary that could not be read"),
-            ]
-        }
-        if storage == "unreadable" {
-            return [
-                "storage": .string("unreadable"),
-                "note": .string(
-                    "your dream diary is there but could not be read just now — this is a read "
-                        + "failure, not an empty diary"),
-            ]
-        }
-        return ["storage": .string(storage)]
-    }
-
-    static func dreamDiaryIndexRow(_ entry: DreamEntry, activeFilenames: Set<String>) -> JSONValue {
+    static func dreamDiaryIndexRow(_ entry: DreamEntry, rested: Set<String>) -> JSONValue {
         let night = entry.night
         var row: [String: JSONValue] = [
             "date": .string(entry.date),
             "first_line": .string(String((night.latest.map { $0.title ?? $0.firstLine } ?? "")
                 .prefix(dreamDiaryExcerptCharacters))),
-            "archived": .bool(!activeFilenames.contains(entry.filename ?? "\(entry.date).md")),
+            "archived": .bool(rested.contains(entry.date)),
         ]
         if night.dreams.count > 1 {
             row["dreams"] = .array(night.dreams.map { dream in
@@ -200,12 +157,12 @@ extension ToolDispatcher {
 
     static func dreamDiaryWeeks(
         _ entries: [DreamEntry],
-        activeFilenames: Set<String>,
+        rested: Set<String>,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> [DreamDiaryWeekGroup] {
         DreamDiaryWeeks.weeks(entries, now: now, calendar: calendar).map { week in
-            DreamDiaryWeekGroup(title: week.title, rows: week.entries.map { dreamDiaryIndexRow($0, activeFilenames: activeFilenames) })
+            DreamDiaryWeekGroup(title: week.title, rows: week.entries.map { dreamDiaryIndexRow($0, rested: rested) })
         }
     }
 }

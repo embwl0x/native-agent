@@ -17,7 +17,11 @@ struct NativeAgentFaceApp: App {
         Window("NativeAgent", id: ApplicationLifetime.mainSceneID) {
             Group {
                 switch session.client.state {
-                case .connecting: ShellLoadingState(text: "Connecting…").padding(NativeAgentSpacing.xl)
+                case .connecting:
+                    ShellLoadingState(text: "Connecting…")
+                        .padding(NativeAgentSpacing.xl)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .background { ShellSheet() }
                 case .connected:
                     MainWindowContent()
                         .environment(session.model)
@@ -26,13 +30,17 @@ struct NativeAgentFaceApp: App {
                     NativeEmptyState(title: "I couldn't connect", detail: detail,
                                      action: ShellStateAction(title: "Close") { NSApp.terminate(nil) })
                         .textSelection(.enabled)
-                case .closed: NativeEmptyState(title: "My connection closed", detail: "")
+                        .background { ShellSheet() }
+                case .closed: NativeEmptyState(title: "My connection closed", detail: "").background { ShellSheet() }
                 }
             }
             .frame(minWidth: 820, minHeight: 560)
             .background { MainWindowFrame() }
             .onChange(of: session.model.facePreference(AppearanceController.preferenceKey, as: Bool.self), initial: true) { _, dark in
                 if let dark { appearance.setPreferDark(dark) }
+            }
+            .onChange(of: session.model.presentationHistory, initial: true) { _, reading in
+                if let reading { PresentationOccurrence.received(reading, appModel: session.model) }
             }
             .onChange(of: session.client.state, initial: true) { _, state in
                 if state == .connected { FaceReports.shared.connect(session.client) }
@@ -124,6 +132,7 @@ struct FaceWindowCommands: Commands {
             }
             return
         }
+        FaceHitches.shared.install()
         followBody()
         NSApp.setActivationPolicy(.regular)
         UNUserNotificationCenter.current().delegate = self

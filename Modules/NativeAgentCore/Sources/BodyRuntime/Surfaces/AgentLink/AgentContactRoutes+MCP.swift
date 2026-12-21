@@ -48,13 +48,13 @@ extension AgentContactRoutes {
             }
         }
         switch NativeAgentMCPWire.parse(body, defaultSession: session) {
-        case .message(let message, let replayBody, let callerName, let wait, let project):
+        case .message(let message, let replayBody, let callerName, let reportedThread, let wait, let project):
             guard let held = heldResponse("agent_message") else { return }
             let mcpWait = (seconds: wait.seconds,
                            progressToken: headers["x-nativeagent-relay-sse"] == "1" ? wait.progressToken : nil)
             handleContactMessage(conn: conn, json: message, tasks: self.tasks(),
                 peer: peerTurnContext(principal: principal, protocolName: "mcp", requestBody: replayBody), held: held,
-                mcp: (callerName.map { (session, $0) }, mcpWait, project))
+                mcp: (callerName.map { (session, $0) }, caller == nil ? nil : reportedThread, mcpWait, project))
         case .reply(let request, let session, let offset, let waitSeconds, let artifactID, let project):
             guard let held = heldResponse("agent_reply") else { return }
             Task {

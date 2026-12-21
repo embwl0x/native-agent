@@ -24,9 +24,16 @@ public struct TurnReach: Sendable, Equatable {
 
 struct AgentNowCursor: Sendable {
     let at: Date?
+    var text: String?
+
+    func delivered(in input: String) -> AgentNowCursor {
+        if let text, !text.isEmpty, !input.contains(text) { return AgentNowCursor(at: nil) }
+        return AgentNowCursor(at: at)
+    }
 }
 
 public struct TurnContext: Sendable {
+    var answerObligation: Experience.Obligation?
     var privateWorkingMemory: String = ""
     var innerStream: [String] = []
     public let surface: String
@@ -49,16 +56,19 @@ public struct TurnContext: Sendable {
     public internal(set) var historyMessages: [LLMMessage]
     public internal(set) var turnVolatileBlock: String?
     package var historyReplaySpec: SessionReplaySpec? = nil
-    package var historyRowCharacters: [String: Int] = [:]
+    package var historyIdentities: Set<String> = []
     package var historyContextWindow = "0:"
     public var preparationMs: Int64?
     public internal(set) var usageCreditMemoryIDs: [String] = []
     var partsDelivery: (@Sendable (String) -> Void)? = nil
     var bodyFelt: BodyFelt.Pending? = nil
+    var userEye: UserEye.Pending? = nil
     var agentNow: AgentNowCursor? = nil
+    var recentActsRead: AgentNowCursor? = nil
     var recentLifeActs: Set<String> = []
     var lifeShown: [JSONValue] = []
-    var partsInMind: Set<String> = []
+    var partsInMind: AppActions.PartsInMind = ([], [])
+    var activeDeskWork: [String] = []
     var cognitiveRuntimeContext: String? = nil
     var cognitiveFeelingFrame: CognitiveFeelingFrame?
     public internal(set) var turnReach: TurnReach

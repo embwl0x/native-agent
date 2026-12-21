@@ -30,7 +30,7 @@ extension MyQueue {
             let safeSummary = untrusted.isEmpty ? summary : ""
             var ops: [DeskOp] = []
             for entry in entries(state) {
-                guard case .signal(let pattern)? = when(entry), entry.step.canRun,
+                guard case .signal(let pattern)? = entry.item.nextMove.when, entry.step.canRun,
                       !isOver(entry, at: now), signalMatches(signal, pattern: pattern, dataRoot: store.dataRoot) else { continue }
                 if !untrusted.isEmpty {
                     guard canReleaseTainted(entry.step) else { continue }
@@ -57,7 +57,7 @@ extension MyQueue {
             let state = try store.inCurrentLife(DeskStore.compact(base: feed.base, feed.ops))
             guard let item = state.items.first(where: { $0.handle == expected.item.handle }), let entry = Self.entry(item),
                   entry.step.when == expected.step.when, entry.step.filedAt == expected.step.filedAt,
-                  case .news(let topic)? = when(entry), entry.step.canRun, !isOver(entry, at: now) else { return false }
+                  case .news(let topic)? = entry.item.nextMove.when, entry.step.canRun, !isOver(entry, at: now) else { return false }
             let op = DeskOp(handle: item.handle,
                 body: .appendNote(text: "Released: news: " + summary, author: "system", releaseCondition: When.news(topic).stored))
             try await store.commitUnlocked([op], feed: feed)
@@ -70,8 +70,11 @@ extension MyQueue {
     public struct PromiseFiling: Sendable {
         public let target: String?
         public let step: DeskStep
-        public init(target: String?, step: DeskStep) {
-            self.target = target; self.step = step
+        let expectedUpdatedAt: String?
+        public init(target: String?, expectedUpdatedAt: String?, step: DeskStep) {
+            self.target = target
+            self.expectedUpdatedAt = expectedUpdatedAt
+            self.step = step
         }
     }
 
@@ -90,34 +93,39 @@ extension MyQueue {
                 do {
                     let landing: PromiseLanding
                     if let target = filing.target {
-                        guard let item = current.first(where: { $0.handle == target }) else { throw DeskError.unknownHandle(target) }
+                        guard let item = current.first(where: { $0.handle == target }),
+                              item.updatedAt == filing.expectedUpdatedAt else { throw Superseded() }
+                        let existing = entry(item)
                         var step = filing.step
+                        let addition: String? = item.step.flatMap { previous in
+                            previous.words == filing.step.words || item.notes.contains(where: { $0.text == filing.step.words })
+                                ? nil : filing.step.words
+                        }
                         if let previous = item.step {
                             step = previous
-                            step.words = filing.step.words
                             step.when = filing.step.when
                             step.card = filing.step.card
-                            step.source = filing.step.source
+                            step.evidence = filing.step.evidence
                             step.promiseCaptures = filing.step.promiseCaptures
                             step.peers = filing.step.peers
                             step.elevated = filing.step.elevated
                             step.fileAccessCeiling = filing.step.fileAccessCeiling
-                            step.preserveOrigin(of: previous)
-                            if entry(item) == nil {
+                            if existing == nil {
+                                step.preserveOrigin(of: previous)
                                 step.origin = filing.step.origin
                                 step.session = filing.step.session
                                 step.replyRoute = filing.step.replyRoute
                             }
                         }
-                        if let entry = entry(item) {
-                            let updated = try await update(entry, step: step, store: store)
+                        if let entry = existing {
+                            let updated = try await store.addQueueStep(step, replacing: entry, capturing: true, addition: addition).entry
                             landing = PromiseLanding(id: updated.name, change: updated.step == entry.step ? .reused : .updated)
                         } else {
-                            try await store.attachCapturedStepUnlocked(step, to: item.handle)
+                            try await store.attachCapturedStepUnlocked(step, to: item, addition: addition)
                             landing = PromiseLanding(id: "desk." + item.alias, change: .updated)
                         }
                     } else {
-                        let queued = try await store.addQueueStep(filing.step, matchingWords: false)
+                        let queued = try await store.addQueueStep(filing.step, matchingWords: false, capturing: true)
                         landing = PromiseLanding(id: queued.entry.name, change: queued.change)
                     }
                     results.append(.success(landing))
@@ -149,13 +157,20 @@ extension MyQueue {
     public enum Closure: Sendable, Equatable { case requested, finishedHabit }
 
     @discardableResult
-    public static func finish(_ entry: Entry, dropped: Bool, why: String, store: DeskStore) async throws -> Closure {
+    public static func finish(_ entry: Entry, dropped: Bool, why: String, store: DeskStore, sources: [String] = []) async throws -> Closure {
+        let result = try await finishCommitted(entry, dropped: dropped, why: why, store: store, sources: sources)
+        try result.settlement.get()
+        return result.closure
+    }
+
+    package static func finishCommitted(_ entry: Entry, dropped: Bool, why: String, store: DeskStore, sources: [String])
+        async throws -> (closure: Closure, op: DeskOp, settlement: Result<Void, any Error>) {
         try await DurableFiles.withFileLock(store.opsPath) {
             guard let current = try await Self.entry(entry.item.handle, store: store),
                   current.item.updatedAt == entry.item.updatedAt else { throw Superseded() }
             guard let result = try await store.finishItem(current.item.handle, expectedUpdatedAt: current.item.updatedAt,
-                outcomeSummary: why, canceled: dropped, releasingCheckpointFor: current) else { throw Superseded() }
-            return result.finishedHabit ? .finishedHabit : .requested
+                outcomeSummary: why, canceled: dropped, sources: sources, releasingCheckpointFor: current) else { throw Superseded() }
+            return (result.finishedHabit ? .finishedHabit : .requested, result.op, result.settlement)
         }
     }
 
@@ -193,7 +208,7 @@ extension MyQueue {
     static func finish(
         _ requested: [DeskOp], items: [DeskItem], feed: DeskFeed, store: DeskStore,
         atomicBatch: Bool = false, releasingCheckpointFor checkpointEntry: Entry? = nil
-    ) async throws -> (ops: [DeskOp], finishedHabit: Bool) {
+    ) async throws -> (ops: [DeskOp], finishedHabit: Bool, settlement: Result<Void, any Error>) {
         let handles = Set(items.compactMap { entry($0)?.item.handle })
         let debts = handles.isEmpty ? [] : try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot).filter {
             guard let handle = $0.item.objectValue?["handle"]?.stringValue, !handle.isEmpty else {
@@ -225,8 +240,8 @@ extension MyQueue {
         let dropped = if case .closeItem(_, .canceled)? = checkpointClose?.body { true } else { false }
         let abandonment = try (dropped ? run : nil).map { try PartRunStore.ClaimOwnership($0, root: store.dataRoot) }
         let committed = try await store.commitUnlocked(ops, feed: latest, atomicBatch: atomicBatch).ops
-        guard run != nil || !debts.isEmpty else { return (committed, !endings.isEmpty) }
-        try await settle {
+        guard run != nil || !debts.isEmpty else { return (committed, !endings.isEmpty, .success(())) }
+        let settlement: Result<Void, any Error> = await settle {
             var cleanupFailure: RunCleanupFailure?
             if let entry = checkpointEntry, let run {
                 do {
@@ -238,13 +253,14 @@ extension MyQueue {
             }
             do { try await MyQueueCarried.markFinished(debts, keepProof: true, dataRoot: store.dataRoot) }
             catch {
-                if let cleanupFailure { throw cleanupFailure }
-                throw ToolFailureError("The close committed, but MY QUEUE could not finish settlement: \(error.localizedDescription)",
-                    effects: .occurred, owner: "MY QUEUE", instruction: "Read the Desk to reconcile the recorded ending.")
+                if let cleanupFailure { return .failure(cleanupFailure) }
+                return .failure(ToolFailureError("The close committed, but MY QUEUE could not finish settlement: \(error.localizedDescription)",
+                    effects: .occurred, owner: "MY QUEUE", instruction: "Read the Desk to reconcile the recorded ending."))
             }
-            if let cleanupFailure { throw cleanupFailure }
+            if let cleanupFailure { return .failure(cleanupFailure) }
+            return .success(())
         }
-        return (committed, !endings.isEmpty)
+        return (committed, !endings.isEmpty, settlement)
     }
 
     public struct RunCleanupFailure: Error, LocalizedError, Sendable {

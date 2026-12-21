@@ -106,7 +106,8 @@ public actor TurnAdmission {
                 origin: try turn.origin.map { try JSONValue.fromEncodable($0) }, attachments: arrival.attachments,
                 completion: try turn.rows.codexCompletion.map { try JSONValue.fromEncodable($0) },
                 queryUserMessage: turn.queryUserMessage, threadKind: turn.rows.threadKind, ownedSessionID: turn.rows.ownedSessionID,
-                questionRunID: turn.rows.questionRunID, verifiedSessionID: turn.verifiedSessionID)
+                questionRunID: turn.rows.questionRunID, verifiedSessionID: turn.verifiedSessionID,
+                attribution: turn.messageAttribution)
         } else { turn.rows.hiddenInput = nil }
         switch try await admit(dataRoot: dataRoot, sessionID: sessionID, runID: runID, waitForCapacity: waitForCapacity, arrival: arrival, turn: turn) {
         case .steered(let reading): return .steered(reading)

@@ -96,27 +96,6 @@ extension ToolDispatcher {
         PersonaEngine.canonicalizeKind(kind)
     }
 
-    func personaWriteResultJSON(_ result: PersonaToolWriteResult) -> JSONValue {
-        var obj: [String: JSONValue] = [
-            "status": .string("saved"),
-            "ok": .bool(true),
-            "kind": .string(result.kind),
-            "path": .string(result.path),
-        ]
-        if let backupPath = result.backupPath {
-            obj["backup_path"] = .string(backupPath)
-        } else {
-            obj["backup_path"] = .null
-        }
-        if let bytesWritten = result.bytesWritten {
-            obj["bytes_written"] = .int(Int64(bytesWritten))
-        }
-        if let bytesAppended = result.bytesAppended {
-            obj["bytes_appended"] = .int(Int64(bytesAppended))
-        }
-        return .object(obj)
-    }
-
     struct FullMacToolAccess: Sendable {
         var macPolicy: MacControlPolicy
         var fullMacActive: Bool

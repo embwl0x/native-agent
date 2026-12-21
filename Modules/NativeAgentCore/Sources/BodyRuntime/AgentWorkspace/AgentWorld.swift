@@ -26,7 +26,6 @@ struct AgentWorld: Sendable {
     var desk: DeskState?
     var deskPlan: DeskSequencing.Plan?
     var deskBoardCountSummary: String?
-    var deskFailure: String?
     var split = AgentScreen.DeskSplit()
     var bots: [BotDefinition] = []
     var latest: [UUID: ShelfEntry] = [:]
@@ -47,6 +46,17 @@ struct AgentWorld: Sendable {
     var oldest: Date?
     var profile: PersonalityProfile?
     var work: [AgentScreen.JobGlance] = []
+    var exchanges: HeldSends.Work?
+    var catalogs: [String: JSONValue] = [:]
+
+    mutating func take(_ circulation: DeskCirculation, now: Date) {
+        let plan = circulation.sequencingPlan(at: now)
+        desk = circulation.state
+        deskPlan = plan
+        deskBoardCountSummary = circulation.boardCountSummary
+        let live = Set(work.filter(\.working).compactMap(\.desk))
+        split = AgentScreen.deskSplit(circulation.state, boardItems: circulation.boardItems, plan: plan, live: live, now: now)
+    }
     var repairs: [Experience] = []
     var queueEvidence: (revision: String, context: MyQueue.Context, conditions: [String: Experience])?
     var asksToOpen: [InboxItemRecord] = []

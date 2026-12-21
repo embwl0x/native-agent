@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import SenseCore
-// Blueprint: | `BotChatContract.swift` | Follow Chat unless pinned; reject conflicting settings. |
+// Blueprint: | `BotChatContract.swift` | Helper instructions reflect notebook access and note limits. Resolve Chat routing or the pinned model |
 
 public struct BotChatContract: Sendable, Equatable {
     public let name: String
@@ -52,15 +52,18 @@ public struct BotChatContract: Sendable, Equatable {
         return notes
     }
 
-    public static func instructions(for bot: BotDefinition) throws -> String {
-        let standing = try standingInstructions(for: bot)
+    public static func instructions(for bot: BotDefinition, canLearn: Bool = true) throws -> String {
+        let standing = try standingInstructions(for: bot, canLearn: canLearn)
         guard let learned = try notebook(for: bot) else { return standing }
         return standing + "\n\n" + learned
     }
 
-    static func standingInstructions(for bot: BotDefinition) throws -> String {
-        try completionPolicy("helper-rounds", arguments: [
-            bot.name, bot.personality.map { "\n\n" + $0 } ?? "", bot.name, bot.brief
+    static func standingInstructions(for bot: BotDefinition, canLearn: Bool) throws -> String {
+        let learning = canLearn
+            ? "Keep a useful lesson for next time with app action bot.learn and args {\"text\":\"lesson\"} (up to \(BotDefinition.noteBound) characters)."
+            : "Your notebook is read-only on this run because it carries another agent's input. Skip bot.learn."
+        return try completionPolicy("helper-rounds", arguments: [
+            bot.name, bot.personality.map { "\n\n" + $0 } ?? "", bot.name, bot.brief, learning
         ])
     }
 

@@ -1,164 +1,79 @@
 import Foundation
-import CryptoKit
 import MindCore
 import NativeAgentCore
 import PersistenceCore
-import ProviderRouting
-// Blueprint: | `REMConsolidator+GrowthEviction.swift` | `REMConsolidator`: `runGrowthEviction` |
+// Blueprint: | `REMConsolidator+GrowthEviction.swift` | `REMConsolidator`: `runGrowthEviction` rests the oldest approved lessons and undertaken ways of being once GROWTH holds too many; `retireRestedLessons` keeps a rested lesson from being offered again |
 
 extension REMConsolidator {
 
     func runGrowthEviction(proposalRows: [REMProposalRow]? = nil) async throws -> Int {
         let proposalRows = try proposalRows ?? REMProposalStore(dataRoot: dataRoot).loadAllStrictly()
-        let growth = personaRoot.appendingPathComponent("GROWTH.md")
-        guard FileManager.default.fileExists(atPath: growth.path) else { return 0 }
-
-        let planned = Self.evictionRange(
-            in: try String(contentsOf: growth, encoding: .utf8), proposalRows: proposalRows
-        )
-        let distilled: Result<(slice: String, node: KGNode), Error>?
-        if let planned {
-            do { distilled = .success((planned.slice, try await distillToKGNode(planned.slice))) }
-            catch { distilled = .failure(error) }
-        } else { distilled = nil }
-        return try await DurableFiles.withFileLock(growth) {
-            try await self.evictGrowthUnderLock(growth: growth, proposalRows: proposalRows, distilled: distilled)
+        let mind = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        guard let growth = try await mind.selfText(document: "GROWTH") else { return 0 }
+        let undertaken = try await mind.selfInMind(persona: SelfInMind.canonical)
+            .filter { $0.document == "GROWTH" && $0.origin?.hasPrefix(SelfInMind.undertakenPrefix) == true }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
+        let cap = REMConstants._REM_APPROVED_GROWTH_CHAR_CAP
+        var left = 0
+        for lesson in Self.restingLessons(in: growth, proposalRows: proposalRows, undertaken: undertaken) {
+            try Task.checkCancellation()
+            let rested: SelfInMind.Rested
+            do {
+                rested = try await memory.rest(
+                    document: "GROWTH", passage: lesson,
+                    because: "the night rested the oldest lessons once they passed \(cap) characters",
+                    by: .agent,
+                    context: MemoryWriteContext(turn: nil, senseReads: nil, telling: MemoryRoot.Telling(how: .inferred)))
+            } catch let refusal as ToolFailureError where refusal.effects == .none {
+                continue
+            } catch {
+                if left > 0, !(error is CancellationError) { break }
+                throw error
+            }
+            left += (rested.change.before?.count ?? 0) - (rested.change.after?.count ?? 0)
+            _ = try await Self.retireRestedLessons(rested.change, because: "the night rested it", dataRoot: dataRoot, rows: proposalRows)
         }
+        return left
     }
 
-    private static func evictionRange(
-        in body: String, proposalRows: [REMProposalRow]
-    ) -> (range: Range<String.Index>, slice: String)? {
+    @discardableResult
+    static func retireRestedLessons(
+        _ change: SelfInMind.Change, because: String, dataRoot: URL, rows: [REMProposalRow]? = nil
+    ) async throws -> [REMProposalRow] {
+        let before = change.before ?? "", after = change.after ?? ""
+        let retired = try (rows ?? REMProposalStore(dataRoot: dataRoot).loadAllStrictly()).filter { row in
+            let lesson = row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return row.status == "approved" && REMProposalStore.supportsProposalTarget(row.targetDoc) && !lesson.isEmpty
+                && REMGrowthWriter.containsEntryParagraph(before, lesson) && !REMGrowthWriter.containsEntryParagraph(after, lesson)
+        }
+        for row in retired {
+            try await REMTombstoneStore(dataRoot: dataRoot).record(row, reason: "rested: " + because)
+        }
+        return retired
+    }
+
+    private static func restingLessons(in body: String, proposalRows: [REMProposalRow], undertaken: [String]) -> [String] {
         let approvedRows = proposalRows
             .filter { $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc) }
-        let lessons = Set(approvedRows.map { $0.proposalText.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }.flatMap { REMGrowthWriter.entryParagraphRanges(body, $0) })
-            .sorted { $0.lowerBound == $1.lowerBound ? $0.upperBound > $1.upperBound : $0.lowerBound < $1.lowerBound }
-        guard lessons.map({ String(body[$0]) }).joined().count > REMConstants._REM_APPROVED_GROWTH_CHAR_CAP else { return nil }
-        guard var range = lessons.first else { return nil }
+        let approved: [String] = approvedRows.map { $0.proposalText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let held: [String] = (approved + undertaken).filter { !$0.isEmpty }
+        var found = Set<Range<String.Index>>()
+        for words in held { found.formUnion(REMGrowthWriter.entryParagraphRanges(body, words)) }
+        let lessons: [Range<String.Index>] = found.sorted { (first: Range<String.Index>, second: Range<String.Index>) -> Bool in
+            if first.lowerBound == second.lowerBound { return first.upperBound > second.upperBound }
+            return first.lowerBound < second.lowerBound
+        }
+        guard lessons.map({ String(body[$0]) }).joined().count > REMConstants._REM_APPROVED_GROWTH_CHAR_CAP else { return [] }
+        guard var range = lessons.first else { return [] }
+        var resting = [range]
         for next in lessons.dropFirst() {
             if body[range].count >= REMConstants._REM_GROWTH_EVICT_CHARS { break }
             guard next.lowerBound >= range.upperBound else { continue }
             guard body[range.upperBound..<next.lowerBound].allSatisfy(\.isWhitespace) else { break }
             range = range.lowerBound..<next.upperBound
+            resting.append(next)
         }
-        return (range, String(body[range]))
-    }
-
-    private func evictGrowthUnderLock(
-        growth: URL, proposalRows: [REMProposalRow], distilled: Result<(slice: String, node: KGNode), Error>?
-    ) async throws -> Int {
-        let body = try String(contentsOf: growth, encoding: .utf8)
-        try await REMGrowthEvictionHistory.reconcilePending(
-            growthBody: body,
-            dataRoot: dataRoot,
-            kgNodeExists: { [dataRoot] id in
-                try await Self.growthDistillationNodeExists(id: id, dataRoot: dataRoot)
-            }
-        )
-        guard let planned = Self.evictionRange(in: body, proposalRows: proposalRows),
-              let distilled = try distilled?.get(), planned.slice == distilled.slice else { return 0 }
-        let evictedSlice = planned.slice
-        let evictableStart = planned.range.lowerBound, cursor = planned.range.upperBound
-        let approvedRows = proposalRows
-            .filter { $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc) }
-        let kgNode = distilled.node
-        let historyRecord = REMGrowthEvictionRecord(
-            id: kgNode.id,
-            evictedAt: kgNode.createdAt,
-            summary: kgNode.summary,
-            passage: evictedSlice,
-            sourceLines: kgNode.sourceLines,
-            proposalRefs: Self.proposalRefs(in: evictedSlice, rows: approvedRows),
-            state: .pending
-        )
-        try await REMGrowthEvictionHistory.append(historyRecord, dataRoot: dataRoot)
-        try Task.checkCancellation()
-        try await appendKGNode(kgNode)
-
-        var rebuilt = String(body[..<evictableStart])
-        rebuilt += String(body[cursor...])
-        try DurableFiles.writeDataAtomicDurable(Data(rebuilt.utf8), to: growth)
-        var committed = historyRecord
-        committed.state = .committed
-        try await REMGrowthEvictionHistory.append(committed, dataRoot: dataRoot)
-        return evictedSlice.count
-    }
-
-    private struct KGNode: Codable {
-        let id: String
-        let summary: String
-        let sourceLines: Int
-        let createdAt: String
-    }
-
-    fileprivate static func proposalRefs(
-        in slice: String,
-        rows: [REMProposalRow]
-    ) -> [REMGrowthEvictionProposalRef] {
-        rows.compactMap { row in
-            let text = row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, slice.contains(text) else { return nil }
-            return REMGrowthEvictionProposalRef(
-                proposalId: row.id,
-                targetDoc: row.targetDoc,
-                createdAt: row.createdAt,
-                approvalId: row.approvalId,
-                evidenceDates: row.evidenceDates
-            )
-        }
-    }
-
-    private func distillToKGNode(_ text: String) async throws -> KGNode {
-        let prompt = try completionPolicy("growth-compression", section: "prompt", arguments: [text])
-        let raw = try await llm.complete(
-            prompt: prompt, system: try completionPolicy("growth-compression", section: "system"),
-            model: nil, tools: nil, call: LLMCall(turn: nil, surface: "rem", purpose: "rem")
-        )
-        let summary = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !summary.isEmpty else {
-            throw NSError(
-                domain: "REMConsolidator",
-                code: -210,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "GROWTH distillation returned an empty summary; refusing to "
-                    + "evict the source slice."]
-            )
-        }
-        let id = Self.growthDistillationID(text)
-        return KGNode(
-            id: id,
-            summary: String(summary.prefix(400)) + "\n\n" + REMGrowthEvictionHistory.pointer(id: id),
-            sourceLines: text.split(separator: "\n").count,
-            createdAt: NativeTimestampFormat.plainZulu(clock())
-        )
-    }
-
-    private static func growthDistillationID(_ source: String) -> String {
-        let digest = SHA256.hash(data: Data(source.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        return "growth_\(digest)"
-    }
-
-    fileprivate static func growthDistillationNodeExists(id: String, dataRoot: URL) async throws -> Bool {
-        let sqliteURL = dataRoot
-            .appendingPathComponent("memory", isDirectory: true)
-            .appendingPathComponent("memory.sqlite")
-        let indexer = try KnowledgeGraphIndexer(memorySQLitePath: sqliteURL)
-        return try await indexer.growthDistillationExists(id: id)
-    }
-
-    private func appendKGNode(_ node: KGNode) async throws {
-        let kgDir = dataRoot.appendingPathComponent("memory", isDirectory: true)
-        let indexer = try KnowledgeGraphIndexer(
-            memorySQLitePath: kgDir.appendingPathComponent("memory.sqlite")
-        )
-        try await indexer.upsertGrowthDistillation(
-            id: node.id,
-            summary: node.summary,
-            sourceLines: node.sourceLines,
-            createdAt: node.createdAt
-        )
+        return resting.map { String(body[$0]) }
     }
 }

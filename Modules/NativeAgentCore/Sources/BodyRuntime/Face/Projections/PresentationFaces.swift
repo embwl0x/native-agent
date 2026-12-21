@@ -41,7 +41,20 @@ public final class PresentationFaces {
         return "Readout "+snapshot.status.rawValue+": "+(snapshot.error?.message ?? snapshot.status.rawValue)
     }
 
+    func prepareHeadlines(_ inputs: [(String, JSONValue)]) async {
+        var distinct: [String: JSONValue] = [:]
+        for (key, input) in inputs { distinct[bind(key, input: input)] = input }
+        for (address, input) in distinct {
+            _ = await faces.sourceChanged(id: "presentation-copy", page: address, epoch: 0, input: input)
+        }
+    }
+
     public func prepareSnapshot(_ key: String, input: JSONValue) async -> PartFaceSnapshot {
+        let address = bind(key, input: input)
+        return await faces.sourceChanged(id: "presentation-copy", page: address, epoch: 0, input: input)
+    }
+
+    private func bind(_ key: String, input: JSONValue) -> String {
         let address: String
         switch input.objectValue?["kind"]?.stringValue {
         case "headline", "tool":
@@ -54,6 +67,6 @@ public final class PresentationFaces {
             address = key
         }
         addresses[key] = address
-        return await faces.sourceChanged(id: "presentation-copy", page: address, epoch: 0, input: input)
+        return address
     }
 }

@@ -20,6 +20,7 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
     case refused
     case requestRejected
     case malformedResponse
+    case emptyCompletion
     case routingUnavailable
     case modelUnavailable
 
@@ -50,6 +51,7 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         case .refused: return "The model refused this request. Read the refusal and stop if it is disallowed."
         case .requestRejected: return "The provider rejected this request. Correct the reported request error."
         case .malformedResponse: return "The model returned an unreadable response; try again."
+        case .emptyCompletion: return "The model finished its reply without words or a step, so nothing in that reply was said or done."
         case .routingUnavailable: return "Your model settings could not be loaded; check your model connection in Settings."
         case .modelUnavailable: return "The selected model is unavailable; choose another model."
         }
@@ -229,7 +231,8 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         if admitted, let diagnostic = error as? Diagnostic {
             return Diagnostic(cause: diagnostic.cause, detail: diagnostic.detail,
                               deadlineExpired: diagnostic.deadlineExpired, admitted: true,
-                              repair: diagnostic.repair, tries: diagnostic.tries, retryAfter: diagnostic.retryAfter)
+                              repair: diagnostic.repair, tries: diagnostic.tries, retryAfter: diagnostic.retryAfter,
+                              unreached: diagnostic.unreached)
         }
         if error is any ProviderFailureWrapping { return error }
         if let error = error as? LLMError {
@@ -242,7 +245,14 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         return Diagnostic(cause: classify(error) ?? .malformedResponse,
                           detail: diagnosticDescription(error),
                           deadlineExpired: nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut,
-                          admitted: admitted)
+                          admitted: admitted, unreached: unreached(error))
+    }
+
+    static func unreached(_ error: Error) -> Bool {
+        if let diagnostic = error as? Diagnostic { return diagnostic.unreached }
+        let error = error as NSError
+        return error.domain == NSURLErrorDomain && [NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed].contains(error.code)
     }
 
     public struct Diagnostic: Error, LocalizedError, Sendable, ProviderFailureWrapping {
@@ -253,8 +263,10 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         public let repair: ToolFailureError?
         public let tries: Int
         public let retryAfter: Int?
+        public let unreached: Bool
         public init(cause: ProviderFailure, detail: String, deadlineExpired: Bool = false, admitted: Bool = false,
-                    repair: ToolFailureError? = nil, tries: Int = 1, retryAfter: Int? = nil) {
+                    repair: ToolFailureError? = nil, tries: Int = 1, retryAfter: Int? = nil, unreached: Bool = false) {
+            self.unreached = unreached
             self.cause = cause
             self.detail = String(ContextSecretContentPolicy.redactedFragment(detail).prefix(4096))
             self.deadlineExpired = deadlineExpired
@@ -327,7 +339,7 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                 let connection = ProviderRouter.displayName(for: provider)
                 let signIn = NativeOAuthFlow.signInControl(providerID: provider)
                 let owner = connection + " (" + provider + ") saved " + (signIn == nil ? "API key" : "sign-in")
-                let tap = signIn ?? "Providers → Accounts → \(connection) → Add key → protected connection card"
+                let tap = signIn ?? "Providers → Accounts or Add a provider → \(ProviderInfo.shownName(provider, runtime: connection)) → Add key → protected entry on the Mac"
                 let instruction = "Ask the user to reconnect at \(tap)."
                 failure = ToolFailureError("provider_auth_expired: \(owner): \(detail). \(instruction)", effects: .none, owner: owner, tap: tap,
                     code: "provider_auth_expired", instruction: instruction, recovery: .repair)
@@ -398,6 +410,12 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                 case .overloaded?:
                     code = "provider_overloaded"
                     instruction = "Wait for provider capacity before another request; inspect model choices with setting.get \(group)_model."
+                case .emptyCompletion?:
+                    code = "provider_empty_completion"
+                    instruction = """
+                        Nothing in that reply ran; keep what this turn already did and inspect the selected model with setting.get \
+                        \(group)_model before relying on another request.
+                        """
                 default:
                     code = "provider_response_invalid"
                     instruction = """

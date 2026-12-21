@@ -267,7 +267,25 @@ actor MobileSnapshotBuilder {
         return String(decoding: try encoder.encode(drawing), as: UTF8.self)
     }
 
-    func chatWithinStatusBudget(_ snapshots: [ChatTranscriptSnapshot]) throws -> Data {
+    struct ChatSlice: Sendable {
+        let snapshot: ChatTranscriptSnapshot
+        let bytes: Data
+    }
+
+    func chatSlice(_ snapshot: ChatTranscriptSnapshot) throws -> ChatSlice {
+        ChatSlice(snapshot: snapshot, bytes: try Self.wireBytes(encode(snapshot)))
+    }
+
+    func withoutChatPreviews(_ slices: [ChatSlice]) throws -> [ChatSlice] {
+        try slices.map { slice in
+            guard slice.snapshot.messages.contains(where: { row in
+                row.metadata?.attachments?.contains(where: { $0.preview != nil }) == true
+            }) else { return slice }
+            return try chatSlice(slice.snapshot.omittingAttachmentPreviews())
+        }
+    }
+
+    func chatWithinStatusBudget(_ snapshots: [ChatSlice]) throws -> Data {
         func join(_ slices: ArraySlice<Data>) -> Data {
             var out = Data("[".utf8)
             for (offset, slice) in slices.enumerated() {
@@ -277,33 +295,28 @@ actor MobileSnapshotBuilder {
             out.append(contentsOf: "]".utf8)
             return out
         }
-        func encodeSlices(_ rows: [ChatTranscriptSnapshot]) throws -> [Data] {
-            try rows.map { try Self.wireBytes(encode($0)) }
-        }
         func check(_ slices: ArraySlice<Data>) throws -> Data {
             let data = join(slices)
+            let limit = MacSyncEngine.chatTranscriptGroupByteBudget
+            guard data.count <= limit else { throw DeviceSyncError.payloadTooLarge(actualBytes: data.count, maximumBytes: limit) }
             _ = try encodeStatus(group: .chat, files: ["chat_transcripts.json": data])
             return data
         }
-        let fullSlices = try encodeSlices(snapshots)
+        let fullSlices = snapshots.map(\.bytes)
         do {
             return try check(fullSlices[...])
         } catch DeviceSyncError.payloadTooLarge {
-        } catch {
-            return join(fullSlices[...])
         }
-        let strippedSlices = try encodeSlices(snapshots.map { $0.omittingAttachmentPreviews() })
+        let strippedSlices = try withoutChatPreviews(snapshots).map(\.bytes)
         var count = strippedSlices.count
         while count > 0 {
             do {
                 return try check(strippedSlices.prefix(count))
             } catch DeviceSyncError.payloadTooLarge {
                 count -= 1
-            } catch {
-                return join(strippedSlices.prefix(count))
             }
         }
-        return Data("[]".utf8)
+        return try check([])
     }
 
     private func encodeStatus(group: NAMobileSnapshotGroup, files: [String: Data]) throws -> String {

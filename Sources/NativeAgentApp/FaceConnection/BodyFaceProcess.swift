@@ -53,7 +53,12 @@ actor BodyFaceProcess {
     private func connection() async throws -> BodyFaceConnection {
         guard !closing else { throw FaceWireError.disconnected }
         if let launch { return try await launch.value }
-        if let child, endpoint == nil || !child.isRunning { await withCheckedContinuation { exitWaiters.append($0) } }
+        if let child {
+            let acceptsWindows = await endpoint?.acceptsWindowRequests == true
+            if self.child === child, !acceptsWindows || !child.isRunning {
+                await withCheckedContinuation { exitWaiters.append($0) }
+            }
+        }
         await retirement?.value
         try Task.checkCancellation()
         guard !closing else { throw FaceWireError.disconnected }
@@ -111,16 +116,16 @@ actor BodyFaceProcess {
             guard !closing, childID == id else { await link.close(); throw FaceWireError.disconnected }
             let processID = process.processIdentifier
             let didConnect = connected
+            let didDisconnect = disconnected
             let endpoint = BodyFaceConnection(link: link, source: source, handler: handler, log: log,
                 connected: { connection in
                     try await MacInputRouting.faceConnected(connection, processID: processID)
                     try await didConnect(connection)
                 }, ending: { connection in
                     BodyFaceDoctor.disconnect(connection)
-                }, disconnected: { connection, detail, attached in
+                }, disconnected: { connection, detail, acceptedWindowOpen in
                     if let connection { await MacInputRouting.faceDisconnected(connection) }
-                    await self.disconnected(connection, detail, attached)
-                    await self.connectionClosed(id)
+                    await didDisconnect(connection, detail, acceptedWindowOpen)
                 })
             self.endpoint = endpoint
             reader = Task { await endpoint.run() }
@@ -155,11 +160,6 @@ actor BodyFaceProcess {
             throw WireFailure(code: "face_pipe_close_failed", message: "A NativeAgent window pipe did not close.",
                               cause: failures.joined(separator: "\n"), effects: .unknown)
         }
-    }
-
-    private func connectionClosed(_ id: UUID) {
-        guard childID == id else { return }
-        endpoint = nil
     }
 
     private func exited(_ id: UUID, status: Int32) async {

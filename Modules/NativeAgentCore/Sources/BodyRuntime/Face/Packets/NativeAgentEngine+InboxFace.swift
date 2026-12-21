@@ -4,14 +4,14 @@ import SenseCore
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `NativeAgentEngine+InboxFace.swift` | Inbox's one face reads ForPerson's matters, open decisions as waiting, an answered one that went wrong under Went wrong, put-away ones as folded history, the agent's own decisions of one kind under one row; each answer is its one door call, the user's tap and the agent's call alike |
+// Blueprint: | `NativeAgentEngine+InboxFace.swift` | Draw waiting requests, failures, grouped decisions and folded Inbox history. Derive permitted answer calls for Inbox, Today and Desk from each matter |
 
 extension NativeAgentEngine {
     @MainActor func inboxFaceRead() -> PartFaces.Read {
         let owner = ForPerson.at(dataRoot)
         inbox.faceChanges?.cancel()
         inbox.faceChanges = Task { @MainActor [weak pages] in
-            for await _ in await owner.changes() {
+            for await _ in await owner.changes(inboxOnly: true) {
                 guard !Task.isCancelled, let pages else { return }
                 await pages.refresh(page: "inbox")
             }
@@ -77,12 +77,18 @@ extension NativeAgentEngine {
     }
 
     @concurrent func inboxAnswers() async throws -> [String: [PartFace.Action]] {
-        let waiting = try await ForPerson.at(dataRoot).matters().filter(ForPerson.isRow)
-            .filter { [.unread, .read].contains(ForPerson.reading($0)) && ($0.owes["decide"] != nil || $0.face?.row?.tone == .failed) }
-        return waiting.reduce(into: [:]) { answers, matter in
-            let actions = (inboxFaceRow(matter).actions ?? []).filter { $0.aside != true }
-            if !actions.isEmpty { answers[matter.id] = actions }
+        let matters = try await ForPerson.at(dataRoot).matters()
+        return matters.reduce(into: [:]) { answers, matter in
+            if let actions = Self.inboxAnswers(for: matter) { answers[matter.id] = actions }
         }
+    }
+
+    static func inboxAnswers(for matter: Experience) -> [PartFace.Action]? {
+        guard let row = matter.face?.row, matter.owes["decide"] != nil || row.tone == .failed else { return nil }
+        let reading = ForPerson.reading(matter)
+        guard reading == .unread || reading == .read else { return nil }
+        let answers = inboxActions(matter, row: row, reading: reading).filter { $0.aside != true }
+        return answers.isEmpty ? nil : answers
     }
 
     private func inboxDecisionGroups(_ entries: [(matter: Experience, row: PartFace.Row)], section: String,
@@ -177,15 +183,10 @@ extension NativeAgentEngine {
                      actions: retry?.isEmpty == false ? retry : nil)
     }
 
-    private func inboxFaceRow(_ matter: Experience, tone: PartFace.Tone? = nil) -> PartFace.Row {
-        let reading = ForPerson.reading(matter)
-        guard let face = matter.face, let row = face.row else {
-            return .init(id: matter.id, title: "This item can't be shown.", detail: nil,
-                         at: matter.at, tone: .attention)
-        }
+    private static func inboxActions(_ matter: Experience, row: PartFace.Row, reading: ForPerson.Reading) -> [PartFace.Action] {
         let approval = matter.evidence.contains { $0.source == Matter.approvals }
         let declared = (row.actions ?? []).map { InboxActionRecord(id: $0.id, label: $0.label, description: nil) }
-        let actions: [PartFace.Action] = InboxActionVocabulary.actions(declared: declared, approvalLinked: approval).compactMap { answer in
+        return InboxActionVocabulary.actions(declared: declared, approvalLinked: approval).compactMap { answer in
             guard answer.id != "read" || reading == .unread else { return nil }
             let composed = row.actions?.first { $0.id == answer.id }
             guard let call = composed?.call ?? Self.inboxCall(answer.id, matter: matter.id, approval: approval) else { return nil }
@@ -195,6 +196,15 @@ extension NativeAgentEngine {
             return .init(id: answer.id, label: approval && answer.id == declineID ? "Decline" : answer.label, role: role, doors: composed?.doors,
                          call: call, aside: aside ? true : nil)
         }
+    }
+
+    private func inboxFaceRow(_ matter: Experience, tone: PartFace.Tone? = nil) -> PartFace.Row {
+        guard let face = matter.face, let row = face.row else {
+            return .init(id: matter.id, title: "This item can't be shown.", detail: nil,
+                         at: matter.at, tone: .attention)
+        }
+        let reading = ForPerson.reading(matter)
+        let actions = Self.inboxActions(matter, row: row, reading: reading)
         var detail = Self.inboxBody(summary: row.detail, words: face.words)
         let files = face.artifacts.filter { $0.source == Matter.files }.map(\.id)
         if !files.isEmpty { detail.append("Files: " + files.joined(separator: "\n")) }

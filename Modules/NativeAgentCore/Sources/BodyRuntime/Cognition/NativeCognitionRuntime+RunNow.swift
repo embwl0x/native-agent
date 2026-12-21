@@ -12,6 +12,7 @@ public struct MindClockResult: Sendable {
     public var why: String
     public var fields: [String: JSONValue]
     public var yield: Int?
+    var progress: OrganPulse.Progress?
     public var waits = false
     public var ok: Bool { !["failed", "error", "unavailable", "unweighed", "not_kept", "pending", "preview_refused"].contains(outcome) }
 
@@ -27,6 +28,17 @@ public struct MindClockResult: Sendable {
 
     public static func off(_ reason: String) -> MindClockResult {
         .init("off", reason)
+    }
+
+    func recording(_ receipt: OrganismDreamRepairReceipt) -> Self {
+        guard let progress = receipt.progress else { return self }
+        func token(_ id: String) -> String {
+            String(SHA256Hex.of(utf8: id).prefix(24))
+        }
+        var result = self
+        result.progress = .init(receiptID: receipt.id, generation: progress.generation,
+            captured: progress.captured.map(token), moved: progress.moved.map(token), remaining: progress.remaining.map(token))
+        return result
     }
 
     public var pulseOutcome: OrganPulse.Outcome? {
@@ -108,14 +120,15 @@ extension NativeCognitionRuntime {
                 } else {
                     var repaired = false
                     do {
-                        repaired = try await organismKernel.runResidualRepairIfDue(satisfyWait: true, parent: parent) {
+                        let receipt = try await organismKernel.runResidualRepairIfDue(satisfyWait: true, parent: parent) {
                             !(await self.liveTurnInFlight(besides: session))
                         }
-                        if repaired {
+                        if let receipt {
+                            repaired = true
                             let saved = await persistOrganismContinuity(reason: "residual_pressure_repair")
-                            result = .init(saved ? "repaired" : "failed", saved
+                            result = MindClockResult(saved ? "repaired" : "failed", saved
                                 ? "The existing bounded residual repair ran and was saved."
-                                : "Residual repair ran in memory but continuity was not saved.")
+                                : "Residual repair ran in memory but continuity was not saved.").recording(receipt)
                         } else {
                             result = .init("held", "No bounded field repair was applied.")
                         }
@@ -172,7 +185,8 @@ extension NativeCognitionRuntime {
     public nonisolated static func recordClockRun(_ verb: String, _ result: MindClockResult,
                                                  runID: String = UUID().uuidString.lowercased()) -> MindClockResult {
         if let organ = MindClockVerb(rawValue: verb)?.organ, let outcome = result.pulseOutcome {
-            OrganJudge.beat(organ, outcome, note: outcome == .off ? result.why : "asked: " + result.why, yield: result.yield)
+            OrganJudge.beat(organ, outcome, note: outcome == .off ? result.why : "asked: " + result.why,
+                            yield: result.yield, progress: result.progress)
         }
         var result = result
         result.fields["run_id"] = .string(runID)

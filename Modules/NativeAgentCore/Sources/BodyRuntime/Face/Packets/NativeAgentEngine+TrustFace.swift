@@ -6,13 +6,13 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `NativeAgentEngine+TrustFace.swift` | Trust's What I may do card, checked policy, Mac grants, peers, receipts, privacy and backup controls |
+// Blueprint: | `NativeAgentEngine+TrustFace.swift` | Trust's What I may do card, checked policy, published watch readiness, Mac grants, peers, receipts, privacy and backup controls |
 
 extension NativeAgentEngine {
     var trustFacePaths: [URL] {
         ["trust/policy.json", "security/mac_integration_permissions.json", "agents/peers.json", "agents/conversations.json",
          "agents/discovery.json", "agents/recipes/", "chat/sessions.json", "backups/index.json", "telegram/config.json", "paired_phones.json",
-         "abilities/mac-watch-catalog.js", "connectors/registry.json", "clock/times.json", "workflows/approvals/requests.json"].map { dataRoot.appendingPathComponent($0) }
+         "connectors/registry.json", "clock/times.json", "workflows/approvals/requests.json"].map { dataRoot.appendingPathComponent($0) }
             + [ActivityWatchPaths.policyURL(dataRoot: dataRoot), AgentLocalHealth.url(dataRoot),
                TransportAllowlist.slackMetadataPath(dataRoot: dataRoot)]
     }

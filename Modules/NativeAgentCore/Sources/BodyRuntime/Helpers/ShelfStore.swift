@@ -3,7 +3,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import NativeAgentCore
-// Blueprint: | `ShelfStore.swift` | `ShelfStore`; `append`, `settleApproval`, `lastGood`: indexed history, canonical approvals, a helper's newest complete, unsteered, scheduled observation under its current assignment, reached through its index entry first and skipping undecodable entries, and exact notification acknowledgement |
+// Blueprint: | `ShelfStore.swift` | Indexed history, approvals, last complete unsteered scheduled observation for the current assignment, exact pending briefs and acknowledgement |
 
 public struct ShelfStore: Sendable {
     public struct DidChange: NotificationCenter.AsyncMessage {
@@ -64,10 +64,17 @@ public struct ShelfStore: Sendable {
         return try reconciling([stored])[0]
     }
 
+    func recorded(_ id: UUID) throws -> ShelfEntry? { try disk.locked { try rawEntryLocked(id) } }
+
     func rawEntryLocked(_ id: UUID) throws -> ShelfEntry? {
-        _ = try loadIndex()
+        try checkedEntry(id, index: loadIndex())
+    }
+
+    private func checkedEntry(_ id: UUID, index: Index) throws -> ShelfEntry? {
         guard let book = try disk.read(Book.self, at: indexedPath(id)) else { return nil }
-        guard book.entry.id == id else { throw StandingBotsError.corruptStore("exact shelf entry identity") }
+        guard book.entry.id == id, book.sequence > 0, book.sequence <= index.sequence else {
+            throw StandingBotsError.corruptStore("exact shelf entry identity or sequence")
+        }
         try validate(book.entry)
         return book.entry
     }
@@ -76,6 +83,12 @@ public struct ShelfStore: Sendable {
         guard botIDs.count <= 24 else { throw StandingBotsError.invalidValue("too many open helpers") }
         let entries = try disk.locked { try latestEntries(botIDs: botIDs, index: loadIndex(), pending: nil) }
         return try reconciling(entries)
+    }
+
+    func latestReply(bot: UUID) throws -> ShelfEntry? {
+        guard let entry = try latestEntries(botIDs: [bot]).first else { return nil }
+        recordExperience(entry)
+        return entry
     }
 
     func latestEntriesSnapshot(botIDs: Set<UUID>) throws -> [ShelfEntry] {
@@ -171,7 +184,8 @@ public struct ShelfStore: Sendable {
             func good(_ book: Book?) -> Bool {
                 guard let entry = book?.entry else { return false }
                 return entry.botId == bot && entry.scheduled == true && entry.briefVersion == assignment && entry.asked != true
-                    && entry.runHealth == .ok && entry.runtimeStatus == .completed && (entry.sources ?? []).isEmpty
+                    && entry.coverageComplete == true && entry.runHealth == .ok && entry.runtimeStatus == .completed
+                    && (entry.sources ?? []).isEmpty
             }
             if let latest = index.latestByBot[bot].flatMap({ try? disk.read(Book.self, at: indexedPath($0)) }), good(latest) {
                 return latest.entry
@@ -211,11 +225,22 @@ public struct ShelfStore: Sendable {
         ExperienceStore.record(dataRoot, result.id, [.begin(result)])
     }
 
+    func pendingBrief(_ id: UUID) throws -> ShelfEntry? {
+        let stored: ShelfEntry? = try disk.locked {
+            guard try !readerState(Self.conditionNotificationReaderID).readEntryIds.contains(id) else { return nil }
+            guard let entry = try rawEntryLocked(id) else { throw StandingBotsError.notFound(id) }
+            guard entry.agentBrief != nil, entry.conditionMet != false else { return nil }
+            return entry
+        }
+        guard let stored else { return nil }
+        return try reconciling([stored]).first
+    }
+
     public func pendingConditionNotifications() throws -> [ShelfEntry] {
         let stored = try disk.locked {
             let seen = try readerState(Self.conditionNotificationReaderID).readEntryIds
             return try books().map(\.entry).filter {
-                $0.conditionNotificationTitle != nil && $0.conditionMet != false && !seen.contains($0.id)
+                ($0.conditionNotificationTitle != nil || $0.agentBrief != nil) && $0.conditionMet != false && !seen.contains($0.id)
             }
         }
         return try reconciling(stored)
@@ -224,11 +249,14 @@ public struct ShelfStore: Sendable {
     public func acknowledge(readerId: String, entryIds: [UUID]) throws {
         try validateReader(readerId)
         try disk.locked {
-            let known = Set(try books().map { $0.entry.id })
-            if let unknown = entryIds.first(where: { !known.contains($0) }) { throw StandingBotsError.notFound(unknown) }
+            let index = try loadIndex()
+            for id in Set(entryIds) {
+                guard try checkedEntry(id, index: index) != nil else { throw StandingBotsError.notFound(id) }
+            }
             var readers = try disk.read([String: ShelfReaderCursor].self, at: cursorsPath) ?? [:]
             try validateReaders(readers)
             var state = readers[readerId] ?? ShelfReaderCursor(readerId: readerId, readEntryIds: [])
+            guard !entryIds.allSatisfy(state.readEntryIds.contains) else { return }
             state.readEntryIds.formUnion(entryIds)
             readers[readerId] = state
             try disk.write(readers, at: cursorsPath)
@@ -270,7 +298,7 @@ public struct ShelfStore: Sendable {
     private var indexPath: URL { disk.root.appendingPathComponent("shelf-index.json") }
     private var pendingPath: URL { disk.root.appendingPathComponent("shelf-pending.json") }
     private var indexedDirectory: URL { disk.root.appendingPathComponent("shelf-entries") }
-    private func indexedPath(_ id: UUID) -> URL { indexedDirectory.appendingPathComponent(id.uuidString + ".json") }
+    func indexedPath(_ id: UUID) -> URL { indexedDirectory.appendingPathComponent(id.uuidString + ".json") }
 
     private func readIndex(allowingFirstAppend pending: Book?) throws -> Index {
         if let saved = try disk.read(Index.self, at: indexPath) { return saved }
@@ -357,7 +385,8 @@ public struct ShelfStore: Sendable {
               entry.briefVersion > 0,
               entry.spend.tokens.map({ $0 >= 0 }) ?? true,
               entry.spend.seconds.isFinite, entry.spend.seconds >= 0,
-              entry.conditionMet != true || entry.conditionNotificationTitle?.isEmpty == false else {
+              entry.agentBrief == nil || entry.conditionNotificationTitle == nil,
+              entry.conditionMet != true || entry.conditionNotificationTitle?.isEmpty == false || entry.agentBrief?.name.isEmpty == false else {
             throw StandingBotsError.invalidValue("shelf entry storage")
         }
     }

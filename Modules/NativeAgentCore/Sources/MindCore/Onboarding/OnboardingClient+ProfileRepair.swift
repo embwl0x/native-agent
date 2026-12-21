@@ -56,11 +56,7 @@ extension OnboardingClient {
         }
     }
     private func profileRepairRefusalLocked() throws -> OnboardingCompleteResult? {
-        if try Self.loadTransactionIfPresent(
-            at: transactionManifestPath,
-            personaRoot: personaRoot,
-            profilePath: profileJSONPath
-        ) != nil {
+        if try Self.loadTransactionIfPresent(at: transactionManifestPath, profilePath: profileJSONPath) != nil {
             return OnboardingCompleteResult(
                 ok: false,
                 error: "onboarding_in_progress",

@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceCanvasView.swift` | A canvas block drawn with SwiftUI Canvas, scaled down only to fit its width, never for its height, on its section's leading edge (one with a stretch line widened to the room it is given instead of sitting short of it), its texts with lines broken into the room they take, gliding to each new packet (the whole scene redrawn each frame of the glide), then drawn in its scene's runs one over another: a still run drawn once for its scene, size and look, a moving run redrawn on a timeline that runs only while something moves and the block is seen (its window shown and uncovered, and the block scrolled into view), outside a glide a moving text's width fit found once for its scene and size and found again when the scene, size, Bold Text or text size changes, read as one element with each paragraph its own element in full, drawn under Increase Contrast with its words whole and nothing fainter than a quarter, settled at once when Reduce Motion comes on mid-glide, its asking items tap targets over it that follow its motion on the same timeline schedule as its moving runs, its images' stills held while it shows and handed to the painter as they load, fail or arrive |
+// Blueprint: | `FaceCanvasView.swift` | A canvas block drawn with SwiftUI Canvas, scaled down only to fit its width, never for its height, on its section's leading edge (one with a stretch line widened to the room it is given instead of sitting short of it), its texts with lines broken into the room they take, gliding to each new packet (the whole scene redrawn each frame of the glide), then drawn in its scene's runs one over another: a still run drawn once for its scene, size and look, a moving run redrawn on a timeline that runs only while something moves and the block is seen (its window shown and uncovered, its page shown, and the block scrolled into view), outside a glide a moving text's width fit found once for its scene and size and found again when the scene, size, Bold Text or text size changes, read as one element with each paragraph its own element in full, drawn under Increase Contrast with its words whole and nothing fainter than a quarter, settled at once when Reduce Motion comes on mid-glide, its asking items tap targets over it that follow its motion on the same timeline schedule as its moving runs, its images' stills held while it shows and handed to the painter as they load, fail or arrive, and the door's inks and quiet ink handed to the painter |
 
 struct FaceCanvasView: View {
     let canvas: PartFace.Canvas
@@ -11,6 +11,8 @@ struct FaceCanvasView: View {
     @Environment(\.faceSecondaryInk) private var quiet
     @Environment(\.legibilityWeight) private var legibilityWeight
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
     @State private var glide: FaceCanvasScene.Glide
     @State private var gliding = false
     @State private var room: Double = 0
@@ -29,12 +31,13 @@ struct FaceCanvasView: View {
         let drawn = laid(canvas)
         let seen = canvas.flat.compactMap(\.seen)
         let stills = FaceSourceStills.shared.states(seen)
-        let stirs = windowShown && inView && !reduceMotion && canvas.moves
+        let watched = windowShown && inView && pageShown
+        let stirs = watched && !reduceMotion && canvas.moves
         Fit(width: CGFloat(drawn.width), height: CGFloat(drawn.height)) {
             ZStack(alignment: .topLeading) {
                 Color.clear
                 if gliding {
-                    moving(nil, drawn, stills, ticks: windowShown && inView)
+                    moving(nil, drawn, stills, ticks: watched)
                 } else {
                     ForEach(Array(FaceCanvasScene.runs(FaceCanvasScene.marks(glide.to)).enumerated()), id: \.offset) { _, run in
                         if run.moves {
@@ -118,7 +121,7 @@ struct FaceCanvasView: View {
     private func painter(_ size: CGSize, _ drawn: PartFace.Canvas, _ time: Double, _ stills: [String: FaceSourceStills.State],
                          fits: FaceCanvasPainter.Fits? = nil) -> FaceCanvasPainter {
         FaceCanvasPainter(scale: Double(size.width) / drawn.width, time: time, still: reduceMotion, contrast: contrast == .increased,
-                          stills: stills, quiet: quiet, fits: fits)
+                          stills: stills, quiet: quiet, fits: fits, inks: style.inks)
     }
 
     private func laid(_ given: PartFace.Canvas) -> PartFace.Canvas {

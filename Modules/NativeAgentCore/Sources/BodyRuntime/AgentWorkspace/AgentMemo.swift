@@ -16,16 +16,22 @@ package final class AgentMemo: @unchecked Sendable {
     private var observations: [String: (id: UUID, revision: Int, used: Date, task: Task<Void, Never>)] = [:]
     private var stopped = false
     private var heldRoots: [String: Int] = [:]
-    private var glances: [String: String?] = [:]
+    private var glances: [String: PreparedWorkspaceGlance] = [:]
     private var glanceOrder: [String] = []
 
     private func prune(_ now: Date) {
+        let limit = 128
+        func isRecent(_ used: Date) -> Bool { now.timeIntervalSince(used) <= 1_800 }
+        if store.count + observations.count <= limit,
+           store.values.allSatisfy({ isRecent($0.used) }),
+           observations.values.allSatisfy({ isRecent($0.used) }) { return }
+
         let keys = Set(store.keys).union(observations.keys)
         let recent = keys.map { key in
             (key: key, used: max(store[key]?.used ?? .distantPast, observations[key]?.used ?? .distantPast))
-        }.filter { now.timeIntervalSince($0.used) <= 1800 }.sorted { $0.used > $1.used }
+        }.filter { isRecent($0.used) }.sorted { $0.used > $1.used }
         let held = observations.keys.filter { key in heldRoots.keys.contains { key.hasPrefix($0) } }
-        let retained = Set(recent.prefix(128).map(\.key)).union(held)
+        let retained = Set(recent.prefix(limit).map(\.key)).union(held)
         for key in keys.subtracting(retained) {
             store.removeValue(forKey: key)
             observations.removeValue(forKey: key)?.task.cancel()
@@ -185,8 +191,8 @@ package final class AgentMemo: @unchecked Sendable {
         }
     }
 
-    func glance(_ key: String) -> String?? { lock.withLock { _ in glances[key] } }
-    func keepGlance(_ key: String, _ text: String?) {
+    func glance(_ key: String) -> PreparedWorkspaceGlance? { lock.withLock { _ in glances[key] } }
+    func keepGlance(_ key: String, _ text: PreparedWorkspaceGlance) {
         lock.withLock { _ in
             if glances.updateValue(text, forKey: key) == nil { glanceOrder.append(key) }
             if glanceOrder.count > 32 { glances.removeValue(forKey: glanceOrder.removeFirst()) }

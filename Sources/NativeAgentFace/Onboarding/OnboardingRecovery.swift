@@ -46,9 +46,7 @@ extension OnboardingWizard {
     func resetPendingOnboarding() async {
         guard let appModel = setupModel() else { return }
         do {
-            let reset = try await appModel.resetOnboarding(confirm: true).requiredObject()
-            guard case .array(let backups)? = reset["backedUp"] else { throw FaceActionFeedback.unexpected("the reset's backups") }
-            state.preservedFiles = backups.compactMap(\.stringValue)
+            _ = try await appModel.resetOnboarding(confirm: true).requiredObject()
             state.pendingRecoveryNeedsReset = false
             state.errorMessage = nil
             state.releaseNames(agent: state.suggestedName, user: "")

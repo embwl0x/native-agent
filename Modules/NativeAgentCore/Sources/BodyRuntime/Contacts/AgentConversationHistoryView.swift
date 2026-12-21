@@ -46,7 +46,7 @@ enum AgentConversationHistoryView {
     }
 
     static func adding(to presentation: JSONValue, agent: String, name: String,
-                       before: String? = nil, exchange: String? = nil, limit: Int = 8, dataRoot: URL,
+                       before: String? = nil, exchange: String? = nil, offset: Int = 0, limit: Int = 8, dataRoot: URL,
                        peers: [AgentPeerContact]? = nil, startingWith unseen: [AgentConversationExchange] = []) -> JSONValue {
         guard case .object(var result) = presentation else { return presentation }
         if before != nil || exchange != nil {
@@ -156,17 +156,45 @@ enum AgentConversationHistoryView {
         var untrusted = metadata["held_answers"] != nil
         let projected = ContactThread.project(selected, person: "the user, from the contact's thread", names: names)
         let trust = PeerTrust.read(projected.flatMap(\.speakers), dataRoot: dataRoot, peers: peers)
+        var page: String?
+        if let exchange {
+            guard projected.count == 1, let line = projected.first, line.id == exchange else {
+                return unavailable("The selected message could not be read from this conversation.")
+            }
+            let bytes = line.text.utf8
+            guard offset >= 0, offset < bytes.count || offset == 0 else {
+                return unavailable("The offset is past this message. Read it again without offset.")
+            }
+            let start = bytes.index(bytes.startIndex, offsetBy: offset)
+            guard start == bytes.endIndex || bytes[start] & 0xc0 != 0x80 else {
+                return unavailable("The offset splits a UTF-8 character. Use the offset from next_call.")
+            }
+            var end = bytes.index(start, offsetBy: 256 * 1024, limitedBy: bytes.endIndex) ?? bytes.endIndex
+            while end != bytes.endIndex, bytes[end] & 0xc0 == 0x80 { bytes.formIndex(before: &end) }
+            page = String(decoding: bytes[start..<end], as: UTF8.self)
+            if offset > 0 || end != bytes.endIndex {
+                metadata["offset"] = .int(Int64(offset))
+                metadata["unit"] = .string("bytes")
+                metadata["total_bytes"] = .int(Int64(bytes.count))
+                metadata["has_more"] = .bool(end != bytes.endIndex)
+            }
+            if end != bytes.endIndex {
+                let next = bytes.distance(from: bytes.startIndex, to: end)
+                result["next_call"] = .object(["tool": .string("app"), "input": .object([
+                    "action": .string("agent.read"), "args": .object(["agent": .string(agent),
+                        "history_exchange": .string(exchange), "offset": .int(Int64(next))])])])
+            }
+        }
         let messages: [JSONValue] = projected.map { line in
-            let full = exchange != nil
             var value: [String: JSONValue] = [
                 "message": .string(line.id), "at": .string(NativeTimestampFormat.fractionalZulu(line.at)),
                 "from": .string(line.speaker),
-                "text": .string(full ? line.text : String(line.text.prefix(800)))
+                "text": .string(page ?? String(line.text.prefix(800)))
             ]
             if line.role == "assistant" {
                 value["based_on"] = ConversationReader.basedOn(line.metadata, dataRoot: dataRoot)
             }
-            if !full, line.text.count > 800 {
+            if page == nil, line.text.count > 800 {
                 value["text_truncated"] = .bool(true)
                 value["whole_text_chars"] = .int(Int64(line.text.count))
                 value["read_whole"] = .object(["tool": .string("app"), "input": .object(["action": .string("agent.read"),

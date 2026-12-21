@@ -218,12 +218,13 @@ public struct MemoryCuration: Sendable {
         let pinned = input["pinned"]?.boolValue
         let restore = input["restore"]?.boolValue == true
         let hasRoots = input["roots"] != nil && input["roots"] != .null
-        guard text != nil || pinned != nil || restore || hasRoots else {
-            throw ToolFailureError("memory.rewrite needs a change.", argumentPath: "text / pinned / restore / roots",
-                accepted: "text: nonempty string; pinned: true or false; restore: true; roots: [{how, by?, since?}]",
+        let topics = input["context_topics"].flatMap { $0 == .null ? nil : $0 }
+        guard text != nil || pinned != nil || restore || hasRoots || topics != nil else {
+            throw ToolFailureError("memory.rewrite needs a change.", argumentPath: "text / pinned / restore / roots / context_topics",
+                accepted: "text: nonempty string; pinned: true or false; restore: true; roots: [{how, by?, since?}]; context_topics: [string]",
                 effects: .none, nextCall: ToolFailureError.call("app", ["find": .string("memory.rewrite")]),
                 code: "memory_rewrite_change_required", status: .refused,
-                instruction: "Supply text, pinned, restore or roots in memory.rewrite.", recovery: .correctArguments)
+                instruction: "Supply text, pinned, restore, roots or context_topics in memory.rewrite.", recovery: .correctArguments)
         }
         let row: MemoryRecord?
         do {
@@ -272,6 +273,7 @@ public struct MemoryCuration: Sendable {
         let tellers = try PeerDataTaintDispatcher.memoryTellers("rewrite_memory", input: input, surface: surface, turn: turn,
             rewriteChangesText: text.map { $0 != row.text } == true)
         let roots = try statedRoots(input, tellers: tellers)
+        if let topics { _ = try MemoryCommitArguments.restatedContextTopics(topics, kind: row.memoryKind) }
         return (row, roots, tellers)
     }
 
@@ -290,8 +292,11 @@ public struct MemoryCuration: Sendable {
         let text = input["text"]?.trimmedString
         let pinned = input["pinned"]?.boolValue
         let restore = input["restore"]?.boolValue == true
+        let topics = input["context_topics"].flatMap { $0 == .null ? nil : $0 }
+        let scopeOnly = topics != nil && text == nil && pinned == nil && !restore && roots == nil
         let telling = tellers?.first.map { MemoryRoot.Telling(how: .told, by: $0) } ?? MemoryRoot.Telling(how: .noticed)
-        let context = MemoryWriteContext(turn: turn, senseReads: invocation.senseRead?.senseReads ?? invocation.senseReads,
+        let senseReads = scopeOnly ? nil : (invocation.senseRead?.senseReads ?? invocation.senseReads)
+        let context = MemoryWriteContext(turn: turn, senseReads: senseReads,
                                          telling: text.map { $0 != row.text } == true ? telling : nil, tellers: tellers)
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, [row.extras], principals: context.through)
         let steer = MemoryDataProvenance.steering(context.through, trust: trust) + MemoryDataProvenance.sources(in: row.extras, trust: trust)
@@ -307,6 +312,7 @@ public struct MemoryCuration: Sendable {
         var update: [String: JSONValue] = [:]
         if let text { update["text"] = .string(text) }
         if let pinned { update["pinned"] = .bool(pinned) }
+        update["context_topics"] = topics
         if restore {
             update["status"] = .string("active")
             if !MemoryLifecycle.isRecallEligible(row.lifecycle) {
@@ -321,6 +327,7 @@ public struct MemoryCuration: Sendable {
             var result: [String: JSONValue] = [
                 "status": .string("ok"),
                 "changed": .bool(changed),
+                "effects": .string(changed ? "occurred" : "none"),
                 "id": .string(updated.id),
                 "text": .string(updated.text),
                 "pinned": .bool(updated.pinned == true),
@@ -329,6 +336,9 @@ public struct MemoryCuration: Sendable {
                 "provenance": .string(MemoryDataProvenance.lead(updated.extras, trust: resultTrust)),
                 "roots": MemoryDataProvenance.rootsJSON(updated.extras, trust: resultTrust),
             ]
+            if topics != nil {
+                result["context_topics"] = updated.extras?.objectValue?["context_topics"] ?? .array([])
+            }
             if !changed { result["note"] = .string(Self.unchangedNote(updated.extras, restated: roots != nil, trust: resultTrust)) }
             result.merge(MemoryDataProvenance.fields(in: updated.extras, trust: resultTrust)) { _, value in value }
             return .object(result)

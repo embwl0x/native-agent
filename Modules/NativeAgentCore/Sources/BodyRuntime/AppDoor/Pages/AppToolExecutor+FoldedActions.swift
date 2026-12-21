@@ -12,10 +12,11 @@ extension AppToolExecutor {
     static let partRunReceipt = ["effects", "calls", "changed", "runs", "handed_back", "ability_run"]
 
     @MainActor
-    func runFolded(_ action: AppAction, input: [String: JSONValue], surface: String, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
+    func runFolded(_ action: AppAction, input: [String: JSONValue], surface: String, turn: Turn, execution: AppActionExecution,
+                   observeOwnerResult: ((JSONValue) -> Void)? = nil) async throws -> JSONValue {
         try Task.checkCancellation()
         if action.isFold || action.id == "agent.verify" {
-            return try await runFoldedChain(action, input: input, turn: turn, execution: execution)
+            return try await runFoldedChain(action, input: input, turn: turn, execution: execution, observeOwnerResult: observeOwnerResult)
         }
         if action.id == "setting.set" { return await runAppSettingSet(input: input, surface: surface, turn: turn, execution: execution) }
         if action.id == "setting.get" { return await runAppSettingGet(input: input, turn: turn) }
@@ -30,7 +31,8 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    private func runFoldedChain(_ action: AppAction, input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
+    private func runFoldedChain(_ action: AppAction, input: [String: JSONValue], turn: Turn, execution: AppActionExecution,
+                                observeOwnerResult: ((JSONValue) -> Void)?) async throws -> JSONValue {
         guard let perform = execution.perform else {
             return Self.doorRefusal("door_unavailable",
                 "This call did not come from inside a chat turn, so it has no gate to pass. Nothing ran.",
@@ -55,6 +57,7 @@ extension AppToolExecutor {
         }
         do {
             let result = try await perform(action.tool, call, turn, execution)
+            observeOwnerResult?(result)
             if turn.doorPreview == nil, action.id.hasPrefix("desk."), turn.personAct == nil, turn.admission != nil, case .object(let done) = result,
                done["status"] == .string("ok")
                 || action.proves == "desk.read" && done["effects"] == .string("occurred") && done["execution"] == .string("executed"),
@@ -97,6 +100,8 @@ extension AppToolExecutor {
             return runTurnPlan(input: input, turn: turn)
         case "turn_record":
             return await runTurnRecord(input: input, turn: turn)
+        case TurnAssembly.tool:
+            return try await TurnAssembly.read(input, turn: turn, callingSurface: surface, invocation: execution.invocation)
         case "mac_apps":
             return try await runMacApps(input: input, execution: execution)
         case "app_anatomy":
@@ -123,6 +128,17 @@ extension AppToolExecutor {
             return try await doorUndo(input: input, turn: turn, execution: execution)
         case "read_file" where action.id == "reply.attach":
             return await runReplyAttach(input: input, turn: turn)
+        case "codex_sessions", "claude_sessions":
+            let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
+            let permission = await securityCenter.drivenAgentLaunchPermission(origin: origin, turn: turn)
+            let commission = AgentJob.Commission(session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
+                                                 surface: surface, origin: origin)
+            if action.tool == "claude_sessions" {
+                return await ClaudeSessions.perform(action.id, input: input, permission: permission, turn: turn,
+                                                    commission: commission, root: agentJobs.dataRoot)
+            }
+            return await CodexSessions.perform(action.id, input: input, permission: permission, turn: turn,
+                                               commission: commission, root: agentJobs.dataRoot)
         case "claude_worklog":
             return await AgentConversationView.claudeWorklog(input: input)
         case "chat_working_memory":
@@ -153,6 +169,8 @@ extension AppToolExecutor {
         case "app_setting_set" where action.id == "layout.write":
             return SurfaceLayoutStore.write(input["layout"] ?? .null, expectedVersion: input["layout_version"]?.scalarText ?? "",
                                             dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(), undoing: execution.undoReceipt)
+        case "agent_job" where action.id == "agent.accept":
+            return agentJobs.store.accept(input["ending"]?.stringValue ?? "", turn: turn)
         case "agent_job" where action.id == "agent.discard":
             return await AgentJobs.discard(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "agent_job" where action.id == "agent.apply":
@@ -371,6 +389,14 @@ extension AppToolExecutor {
                                                    wake: execution.wake, recordShims: false)
             } catch { return ChatToolOutcome.failure(error: error, tool: action.tool) }
         }
+        if action.tool == "chat_post" {
+            do { _ = try namedChatPostDestination(input) }
+            catch { return ChatToolOutcome.failure(error: error, tool: action.tool) }
+        }
+        if let refused = ToolDispatcher.nameLedWait(tool: CanonicalToolNameDispatcher.canonical(action.tool), input: input,
+            dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()) {
+            return ChatToolOutcome.failure(error: refused, tool: action.tool)
+        }
         if action.tool == "request_interaction" {
             let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
             if case .object(var result) = await ToolDispatcher.requestedInteraction(invocation: execution.invocation, input: input, dataRoot: root) {
@@ -380,12 +406,7 @@ extension AppToolExecutor {
                     result["detail"] = result["summary"]
                     return .object(result)
                 }
-                if result["status"] == .string("failed") {
-                    if case .string(let path)? = result["argument_path"] {
-                        result["argument_path"] = .string("args" + path.dropFirst())
-                    }
-                    return .object(result)
-                }
+                if result["status"] == .string("failed") { return .object(result) }
             }
         }
         if let gate = action.schema?.macIntegration {

@@ -24,10 +24,8 @@ struct ShellPageFrame<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             AlivePageHeader(title: title, line: subtitle, lineID: "shell.page.subtitle")
-                .padding(.horizontal, NativeAgentSpacing.pageInset)
                 .padding(.top, TodayMetrics.topPadding)
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .pageColumn()
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

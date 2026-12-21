@@ -90,6 +90,15 @@ public struct ContextStoredGeneration: Codable, Equatable, Sendable {
     public func atoms(id: ContextAtomID) -> [ContextStoredAtom] { atomIndexByID[id] ?? [] }
     public func atoms(sourceID: ContextSourceID) -> [ContextStoredAtom] { atomsBySource[sourceID] ?? [] }
 
+    package func containsAtom(owner: String, in ids: Set<ContextSourceID>? = nil, where matches: (ContextAtomDraft) -> Bool) -> Bool {
+        func matchesSource(_ id: ContextSourceID) -> Bool {
+            guard let source = compiledSources[id], source.descriptor.owner == owner else { return false }
+            return source.atoms.contains(where: matches)
+        }
+        if let ids { return ids.contains(where: matchesSource) }
+        return compiledSources.ids(owner: owner).contains(where: matchesSource)
+    }
+
     public init(generation: ContextGenerationRecord, sources: [ContextStoredSource], atoms: [ContextStoredAtom]) {
         self.generation = generation
         self.ordered = OrderedRows(sources: sources, atoms: atoms)

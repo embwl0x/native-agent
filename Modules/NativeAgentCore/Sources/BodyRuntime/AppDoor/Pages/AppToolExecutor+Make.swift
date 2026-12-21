@@ -102,7 +102,7 @@ extension AppToolExecutor {
                 if !given.isEmpty, !given.hasPrefix("."), URL(fileURLWithPath: given).pathExtension.isEmpty { given += "." + Self.makeFileType(content) }
                 name = given
                 guard !name.isEmpty, name != "/", !name.hasPrefix("."), !URL(fileURLWithPath: name).pathExtension.isEmpty else {
-                    return Self.failure("invalid_input", "Pass name with a file type, such as board.html or notes.md. Omit name to keep an existing ref's file type.")
+                    return Self.failure("invalid_input", "Give a visible file name such as board or board.html. Make infers a missing extension from content. Omit name to keep an existing ref's file type.")
                 }
             }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("make-" + UUID().uuidString, isDirectory: true)
@@ -183,13 +183,16 @@ extension AppToolExecutor {
 
     @MainActor
     func runAgentJob(input: [String: JSONValue], surface: String, turn: Turn) async -> JSONValue {
+        if input["codex_thread"] != nil, turn.untrustedSteering {
+            return AgentJobs.refused("untrusted_steering", "Only a trusted turn can resume a saved Codex chat.", path: "codex_thread")
+        }
         let root = agentJobs.dataRoot
         let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
         let ceiling = await SecurityCenter(dataRoot: root).drivenAgentLaunchPermission(origin: origin, turn: turn)
         let steering = PeerDataTaint.carried(turn: turn, surface: surface)
         let limits = (peers: steering.sources, elevated: steering.elevated, fileAccess: turn.fileAccessCeiling)
         return await AgentJobs.commission(input.filter { !$0.key.hasPrefix("__") }, session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
-            surface: surface, ceiling: ceiling, limits: limits, origin: origin, verified: turn.verifiedSessionID, service: agentJobs,
+            surface: surface, ceiling: ceiling, limits: limits, origin: origin, verified: turn.verifiedSessionID, turn: turn, service: agentJobs,
             register: Self.jobRegistrar(dataRoot: root))
     }
 
@@ -205,6 +208,7 @@ extension AppToolExecutor {
         let head = content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200).lowercased()
         if head.hasPrefix("<svg") || (head.hasPrefix("<?xml") && head.contains("<svg")) { return "svg" }
         if head.hasPrefix("<!doctype html") || head.hasPrefix("<html") { return "html" }
+        if head.hasPrefix("{"), (try? BoardDocument(content)) != nil { return BoardDocument.type }
         if (head.hasPrefix("{") || head.hasPrefix("[")), (try? JSONSerialization.jsonObject(with: Data(content.utf8))) != nil { return "json" }
         return "md"
     }

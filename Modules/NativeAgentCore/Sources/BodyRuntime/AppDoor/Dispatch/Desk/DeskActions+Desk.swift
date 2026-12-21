@@ -16,9 +16,9 @@ extension DeskActions {
                     try await context.client.impl_desk_read(input: input)
                 }, toolClass: .read,
                 description: """
-                    Read the durable Desk as rows with status, summary, notes, refs and dates. Numbers are permanent. limit (default 25, maximum \
-                    100) and offset page every list; total and has_more say what remains. sort changes order only. handle (stable or visible alias) \
-                    also returns one exact live item's full summary, refs, dependencies/blockees, parts and ordered notes. query searches \
+                    Read the durable Desk in items. Numbers are permanent. With handle, the live item is in record, with children, notes and \
+                    linked_evidence alongside. limit (default 25, maximum 100) and offset page items or children. total and has_more describe \
+                    that list. sort changes order only. query searches \
                     title/summary/project/alias/handle, and a queued step's own words, across the full live store. Use query "my queue" to list \
                     MY QUEUE, what I promised or still owe the user. Use waiting_on_user:true to list only live Desk and MY QUEUE items waiting on the user. include_archived appends \
                     closed-out archived items. Read-only.
@@ -30,14 +30,14 @@ extension DeskActions {
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: """
                     Add a Desk item: a short title; optional kind=\(DeskAddItemArgs.kinds.joined(separator: "|")), project bucket and parent nesting. \
-                    For delegation, set assignee and lane_of (coordinating Desk item) as fields, not prose. A live same-title/project/parent item returns \
+                    Unassigned work returns in my free time. For delegation, set assignee and lane_of (coordinating Desk item) as fields, not prose. A live same-title/project/parent item returns \
                     disposition=existing; allow_duplicate=true is only for intentional equivalents. Returns status=ok, created, disposition, stable \
                     handle and view alias (\"2\", \"2.1\").
                     """
             ),
             ActionDescriptor(DeskSetStatusArgs.self, name: "desk_set_status",
                 run: { context, input in
-                    try await context.client.impl_desk_set_status(invocation: context.invocation, input: input, state: context.deskState!)
+                    try await context.client.impl_desk_set_status(invocation: context.invocation, turn: context.turn, input: input, state: context.deskState!)
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: """
                     Set Desk status: \(DeskSetStatusArgs.statuses.joined(separator: "|")) or 'waiting on <person>' (also available through desk.wait). \
@@ -54,9 +54,10 @@ extension DeskActions {
                                                              input: input, state: context.deskState!)
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: """
-                    Put a Desk item in 'waiting on …' with one call: handle, on (a name such as User or owner, or what you are waiting for said \
-                    in a sentence), and optional note. The wait appears in the Desk status; user waits contribute to the page's \
-                    count of items waiting on the user. A wait on a name, a sentence or a conversation is a status only: nothing ends it but a status change. on also accepts an observed Desk handle/number or experience id (card, \
+                    Set the next move on any open Desk item or queue step. on:"agent" hands ordinary work back to me in my free time. \
+                    Bound habits, fixed speech, rhythms, cards and independent dependencies keep their conditions. on:"owner" holds for the user's \
+                    answer (put the question in note). Review their next message and hand back only if answered. A name, sentence or \
+                    conversation holds until handed back. on also accepts an observed Desk handle/number or experience id (card, \
                     message, delivery, repair); a list waits on those dependencies; such a wait is released by itself when what it names settles. \
                     To be told when a contact answers, wait on the wait_on id the send to them returned (thread.wait_on); a send held for a \
                     contact that collects its messages settles when the contact's message naming it answers it, or when you withdraw it. \
@@ -71,14 +72,14 @@ extension DeskActions {
                     try await context.client.impl_desk_update_item(input: input)
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: """
-                    Update a Desk item's title and/or summary. Provide at least one of title/summary. Desk has no priority field; offer a \
+                    Update a Desk item's title and/or summary. Provide at least one of title/summary. A queued step's own words change with queue.update {id, text}. Desk has no priority field; offer a \
                     searchable tag in summary and use desk.read query to find it.
                     """
             ),
             ActionDescriptor(DeskNoteArgs.self, name: "desk_note",
                 run: { context, input in
-                    if case .tap? = context.turn.personAct?.by { return try await context.client.impl_desk_note(input: input, byPerson: true) }
-                    return try await context.client.impl_desk_note(input: input, byPerson: false)
+                    if case .tap? = context.turn.personAct?.by { return try await context.client.impl_desk_note(input: input, byPerson: true, turn: context.turn) }
+                    return try await context.client.impl_desk_note(input: input, byPerson: false, turn: context.turn)
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: "Append a timestamped note to a Desk item — progress, context, a decision."
             ),
@@ -114,7 +115,7 @@ extension DeskActions {
             ),
             ActionDescriptor(DeskCloseArgs.self, name: "desk_close",
                 run: { context, input in
-                    try await context.client.impl_desk_close(input: input)
+                    try await context.client.impl_desk_close(turn: context.turn, input: input)
                 }, toolClass: .write, capabilities: [.ledgerWrite, .toolCall],
                 description: """
                     Close an exact Desk item with reason: the user's explicit instruction to close or mark it done, or a fresh canonical \

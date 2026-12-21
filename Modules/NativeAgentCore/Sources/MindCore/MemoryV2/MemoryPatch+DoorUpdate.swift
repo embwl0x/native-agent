@@ -13,6 +13,7 @@ extension MemoryPatch {
         validTo = object["valid_to"]?.stringValue
         observedAt = object["observed_at"]?.stringValue
         evidence = object["evidence"]
+        contextTopics = object["context_topics"]
         let passthrough = object.filter { MemoryPatchContract.untypedPassthroughKeys.contains($0.key) }
         if !passthrough.isEmpty { metadataMerge = passthrough }
     }

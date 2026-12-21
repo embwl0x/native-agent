@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `BotSettingsFields.swift` | Declared arguments for `BotSettingsFields` |
+// Blueprint: | `BotSettingsFields.swift` | Helper settings with the notebook limits used when saving |
 
 struct BotSettingsFields: DoorObjectSchema {
     static let nameField = DoorFieldDescriptor.string("name", "Name chosen for this bot.", required: true)
@@ -25,10 +25,14 @@ struct BotSettingsFields: DoorObjectSchema {
     static let reasoningEffortField = DoorFieldDescriptor.string("reasoning_effort", "Supported Think level for a pinned model. Followers use Providers for Chat's Think level.")
     static let fastField = DoorFieldDescriptor("fast", ToolSchema.boolSchema("Fast service tier; only for a pinned model — a helper that follows Providers uses Chat's"), required: false)
     static let scheduleField = DoorFieldDescriptor.string("schedule", """
-        Simple timing: manual, every 30 minutes, every 2 hours, daily at 09:00, weekdays at 09:00, or weekly on monday at 09:00. Use \
+        Timing: manual, every 30 minutes, every 4 hours for a week, daily at 09:00, weekdays at 09:00, or weekly on monday at 09:00. Use \
         24-hour HH:mm on this Mac's local clock; times follow the Mac when it changes zone. Intervals must meet Minimum cadence on the Bots \
         page (1–15 minutes; default 15). Supply schedule OR cadence, never both. Other prose is refused rather than guessed. Example: \
         \"every 30 minutes\".
+        """)
+    static let untilField = DoorFieldDescriptor.string("until", """
+        End automatic starts after a duration (1 day, 2 weeks, 1 month) or at a future ISO 8601 instant. Omit for open-ended creation \
+        or to keep the current end on edit. "until stopped" clears the end. Direct messages and Run once stay available.
         """)
     static let dailyTokenCeilingField = DoorFieldDescriptor("daily_token_ceiling",
         ToolSchema.intSchema("Daily allowance for starting runs. Each run reserves its token limit and adds any reported overage.", minimum: 1),
@@ -37,10 +41,15 @@ struct BotSettingsFields: DoorObjectSchema {
         The Bots editor's Tell me if: after each scheduled, event or run-once run, the helper judges its own result against this condition \
         and the user is notified only when it is met. An empty string clears it.
         """)
+    static let briefAgentWhenField = DoorFieldDescriptor.string("brief_agent_when", """
+        When to brief you privately after scheduled or event work. Use "always" or a condition in your own words. A match, \
+        uncertainty or failure comes straight to your thoughts. No review timer needed. An empty string clears it. Choose one audience, \
+        clearing notify_condition in the same edit if switching from user alerts.
+        """)
     static let notebookField = DoorFieldDescriptor.string("notebook", """
-        A note of up to 600 characters for the helper's notebook, kept dated beside the notes it keeps itself with bot.learn and in front \
-        of it every time it works; the oldest whole note drops past 4000 characters. An empty string clears the notebook. Only the agent \
-        writes it this way; a helper at work uses bot.learn.
+        A dated note of up to \(BotDefinition.noteBound) characters shown every run. Oldest whole notes drop past \
+        \(BotDefinition.notebookBound) characters. An empty string clears the notebook. Only the agent writes here. \
+        A helper at work uses bot.learn.
         """).nullable()
     static let budgetField = DoorFieldDescriptor.object("budget", BotBudgetFields.self)
     static let eventTriggerField = DoorFieldDescriptor.object("event_trigger", BotEventFields.self, description: """
@@ -72,11 +81,13 @@ struct BotSettingsFields: DoorObjectSchema {
             reasoningEffortField.nullable(),
             fastField.nullable(),
             scheduleField.nullable(),
+            untilField.nullable(),
             cadenceField(minimumInterval).nullable(),
             budgetField.nullable(),
             dailyTokenCeilingField.nullable(),
             eventTriggerField.nullable(),
-            notifyConditionField.nullable())
+            notifyConditionField.nullable(),
+            briefAgentWhenField.nullable())
     }
 
     static func edits(minimumInterval: TimeInterval?) -> NonEmptyFields {
@@ -96,11 +107,13 @@ struct BotSettingsFields: DoorObjectSchema {
     let reasoningEffort: String?
     let fast: Bool?
     let schedule: String?
+    let until: String?
     let cadence: BotCadenceFields?
     let budget: BotBudgetFields?
     let dailyTokenCeiling: Int?
     let eventTrigger: BotEventFields?
     let notifyCondition: String?
+    let briefAgentWhen: String?
     let notebook: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
@@ -113,11 +126,13 @@ struct BotSettingsFields: DoorObjectSchema {
         reasoningEffort = try door.string(door.declaredField(Self.reasoningEffortField.name)).flatMap { $0.isEmpty ? nil : $0 }
         fast = try door.bool(door.declaredField(Self.fastField.name))
         schedule = try door.string(door.declaredField(Self.scheduleField.name))
+        until = try door.string(door.declaredField(Self.untilField.name))
         cadence = try door.object(door.declaredField("cadence"), as: BotCadenceFields.self)
         budget = try door.object(door.declaredField(Self.budgetField.name), as: BotBudgetFields.self)
         dailyTokenCeiling = try door.int(door.declaredField(Self.dailyTokenCeilingField.name))
         eventTrigger = try door.object(door.declaredField(Self.eventTriggerField.name), as: BotEventFields.self)
         notifyCondition = try door.string(door.declaredField(Self.notifyConditionField.name))
+        briefAgentWhen = try door.string(door.declaredField(Self.briefAgentWhenField.name))
         if let field = try? door.declaredField(Self.notebookField.name) { notebook = try door.string(field) } else { notebook = nil }
     }
 
@@ -125,8 +140,8 @@ struct BotSettingsFields: DoorObjectSchema {
 
     var editsDefinition: Bool {
         name != nil || personality != nil || brief != nil || provider != nil || model != nil || modelPinned != nil ||
-            reasoningEffort != nil || fast != nil || schedule != nil || cadence != nil || budget != nil ||
-            dailyTokenCeiling != nil || eventTrigger != nil || notifyCondition != nil
+            reasoningEffort != nil || fast != nil || schedule != nil || until != nil || cadence != nil || budget != nil ||
+            dailyTokenCeiling != nil || eventTrigger != nil || notifyCondition != nil || briefAgentWhen != nil
     }
 
     var submittedModelSettings: [String: JSONValue] {

@@ -22,13 +22,20 @@ public enum FamiliarLines {
                 var seen: [UInt64: UInt64]
                 if let kept = state.roots[dataRoot.path] { seen = kept }
                 else { seen = try read(dataRoot, tick: &state.tick) }
-                let before = state.tick
                 var fresh: [String] = []
+                guard recording else {
+                    var probed: Set<UInt64> = []
+                    for line in lines {
+                        let id = key(line)
+                        if seen[id] == nil, probed.insert(id).inserted { fresh.append(line) }
+                    }
+                    return fresh
+                }
+                let before = state.tick
                 for line in lines {
                     state.tick += 1
                     if seen.updateValue(state.tick, forKey: key(line)) == nil { fresh.append(line) }
                 }
-                guard recording else { return fresh }
                 let prune = seen.count > keep + keep / 8
                 if prune {
                     for (key, _) in seen.sorted(by: { $0.value < $1.value }).prefix(seen.count - keep) {

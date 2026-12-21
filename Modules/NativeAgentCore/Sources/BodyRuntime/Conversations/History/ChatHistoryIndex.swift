@@ -4,15 +4,16 @@ import Foundation
 import GRDB
 import Synchronization
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import DeskCore
-// Blueprint: | `ChatHistoryIndex.swift` | Content hashes deduplicate reads; SQLite owns cold rows and receipts. |
+// Blueprint: | `ChatHistoryIndex.swift` | Hash shared transcript rows for search and stream SQLite projections and receipts back in manifest order |
 
 public final class ChatHistoryIndex: Sendable {
-    static let projector = "history-projection-4"
+    static let projector = "history-projection-5"
 
-    static let schema = 3
+    static let schema = 4
 
     public static func shared(dataRoot: URL) -> ChatHistoryIndex {
         let root = dataRoot.resolvingSymlinksInPath().standardizedFileURL
@@ -40,7 +41,7 @@ public final class ChatHistoryIndex: Sendable {
             pending.worker = nil
             return nil
         }) {
-            do { try ensureAbsorbed(at: file, current: true) }
+            do { try ensureAbsorbed(at: file) }
             catch is CancellationError { }
             catch { noteStoreError(error) }
         }
@@ -57,38 +58,82 @@ public final class ChatHistoryIndex: Sendable {
         }
     }
 
-    public func absorbAll() async -> (files: Int, parsed: Int, seconds: Double) {
-        let started = Date()
-        let listed: [(String, URL)]
-        do {
-            listed = try ChatSessionRetention.transcriptFiles(
-                dataRoot: dataRoot, archived: ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot))
-        } catch {
-            OrganPulse.record("history_index", .failed, note: "transcripts unlisted: \(error.localizedDescription)")
-            return (0, 0, 0)
-        }
-        let before = parsedCount()
-        do {
-            try pruneMissingFiles()
-            for (_, file) in listed {
-                try Task.checkCancellation()
-                do { try ensureAbsorbed(at: file, current: true) }
-                catch is CancellationError { throw CancellationError() }
-                catch { noteStoreError(error) }
-                await Task.yield()
-            }
-        } catch is CancellationError {
-            return (listed.count, parsedCount() - before, Date().timeIntervalSince(started))
-        } catch { noteStoreError(error) }
-        let parsed = parsedCount() - before
-        let seconds = Date().timeIntervalSince(started)
-        let storeError = self.storeError.withLock { $0 }
-        OrganPulse.record("history_index", found: parsed,
-            note: "\(listed.count) transcripts, \(parsed) new lines, \(String(format: "%.1f", seconds)) s"
-                + (storeError.map { "; not durable: \($0)" } ?? ""))
-        return (listed.count, parsed, seconds)
+    struct LaunchInventory: Sendable {
+        let started: Date
+        let hot: [URL]
+        let archivedIDs: Set<String>
+        var versions: [URL: SnapshotTailOpLog.FileStamp] = [:]
+        let files: Int
+        var repairs: [URL] = []
     }
 
+    func prepareLaunch() throws -> LaunchInventory {
+        let started = Date()
+        return try absorption.withLock { _ in
+            try Task.checkCancellation()
+            let catalog = try ChatSessionRetention.archiveTranscriptCatalog(dataRoot: dataRoot)
+            let hot: [URL]
+            do {
+                hot = try FileManager.default.contentsOfDirectory(
+                    at: dataRoot.appendingPathComponent("chat/messages", isDirectory: true),
+                    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                ).filter { $0.pathExtension == "jsonl" }
+            } catch CocoaError.fileReadNoSuchFile { hot = [] }
+            let files = hot + catalog.files.values.flatMap { $0 }
+            var inventory = LaunchInventory(started: started, hot: hot, archivedIDs: catalog.sessionIDs, files: files.count)
+            var present = Set<String>()
+            var readable: [(path: String, file: URL, stamp: Stamp)] = []
+            for (offset, file) in files.enumerated() {
+                try Task.checkCancellation()
+                let path = key(file)
+                var info = stat()
+                var result = unsafe lstat(file.path, &info)
+                if result == 0, info.st_mode & S_IFMT == S_IFLNK {
+                    result = unsafe stat(file.path, &info)
+                } else if result == 0, offset < hot.count, info.st_mode & S_IFMT == S_IFREG {
+                    inventory.versions[file] = SnapshotTailOpLog.FileStamp(info)
+                }
+                guard result == 0 else {
+                    let code = errno
+                    if code != ENOENT && code != ENOTDIR { present.insert(path) }
+                    noteStoreError(NSError(domain: NSPOSIXErrorDomain, code: Int(code)))
+                    continue
+                }
+                guard present.insert(path).inserted else { continue }
+                guard access(file.path, R_OK) == 0 else {
+                    noteStoreError(CocoaError(.fileReadNoPermission))
+                    continue
+                }
+                readable.append((path, file, Stamp(info)))
+            }
+            do {
+                let (current, missing) = try launchStamps(present: present)
+                try Task.checkCancellation()
+                inventory.repairs = readable.compactMap { current[$0.path] == $0.stamp ? nil : $0.file }
+                if !missing.isEmpty { try prune(missing) }
+            } catch is CancellationError { throw CancellationError() }
+            catch { noteStoreError(error) }
+            return inventory
+        }
+    }
+
+    func repairHistory(_ inventory: LaunchInventory) async {
+        let before = parsedCount()
+        for file in inventory.repairs {
+            if Task.isCancelled { return }
+            do { try ensureAbsorbed(at: file) }
+            catch is CancellationError { return }
+            catch { noteStoreError(error) }
+            await Task.yield()
+        }
+        let parsed = parsedCount() - before
+        let seconds = Date().timeIntervalSince(inventory.started)
+        let storeError = self.storeError.withLock { $0 }
+        OrganPulse.record("history_index", found: parsed,
+            note: "\(inventory.files) transcripts, \(inventory.repairs.count) candidates, \(parsed) new lines, \(String(format: "%.1f", seconds)) s"
+                + (storeError.map { "; not durable: \($0)" } ?? ""))
+    }
 
     public func ownerActivity(since: Date, until: Date, telegramOwnerUserId: Int64?) throws -> [(at: Date, door: String)] {
         let owner = telegramOwnerUserId.map(String.init)
@@ -119,16 +164,11 @@ public final class ChatHistoryIndex: Sendable {
     }
 
     func rows(at file: URL, receipts: Bool) throws -> [ChatHistorySearchRow] {
-        try absorption.withLock { _ in try materialize(absorbLines(at: file, current: true), receipts: receipts) }
+        try absorption.withLock { _ in try materialize(absorbLines(at: file), receipts: receipts) }
     }
 
-    private func ensureAbsorbed(at file: URL, current: Bool = true) throws {
-        try absorption.withLock { _ in
-            let path = key(file)
-            let info = try statReadable(file)
-            if try isCurrent(path, stamp: Stamp(info), current: current) { return }
-            _ = try absorbLines(at: file, path: path, info: info, current: current)
-        }
+    private func ensureAbsorbed(at file: URL) throws {
+        try absorption.withLock { _ in _ = try absorbLines(at: file) }
     }
 
     private func statReadable(_ file: URL) throws -> stat {
@@ -138,63 +178,42 @@ public final class ChatHistoryIndex: Sendable {
         return info
     }
 
-    private func absorbLines(at file: URL, current: Bool) throws -> [Data] {
+    private func absorbLines(at file: URL) throws -> [Data] {
         let path = key(file)
         let info = try statReadable(file)
-        return try absorbLines(at: file, path: path, info: info, current: current)
-    }
-
-    private func absorbLines(at file: URL, path: String, info: stat, current: Bool) throws -> [Data] {
         let stamp = Stamp(info)
-        let checked = try manifestWithCurrent(path, stamp: stamp, current: current)
-        if let previous = checked.manifest, checked.isCurrent { return previous.lines }
-        let previous = checked.manifest
-        let older = try current && previous.map { try known($0.lines, current: true).count != Set($0.lines).count } == true
-        if let previous, previous.stamp == stamp, !older { return previous.lines }
+        let previous = try reusableManifest(path, stamp: stamp)
+        if let previous, previous.stamp == stamp { return previous.lines }
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var openedInfo = info
         guard unsafe fstat(handle.fileDescriptor, &openedInfo) == 0 else { throw CocoaError(.fileReadUnknown) }
-        return try absorb(handle, path: path, stamp: Stamp(openedInfo), previous: older ? nil : previous, current: current)
+        return try absorb(handle, path: path, stamp: Stamp(openedInfo), previous: previous)
     }
 
 
-    private func absorb(_ handle: FileHandle, path: String, stamp: Stamp, previous: Manifest?, current: Bool) throws -> [Data] {
-        let grew = previous.map { $0.stamp.inode == stamp.inode && stamp.size >= $0.stamp.size } ?? false
-        let start = grew ? previous!.absorbed : 0
+    private func absorb(_ handle: FileHandle, path: String, stamp: Stamp, previous: Manifest?) throws -> [Data] {
+        var start = 0
+        var lines: [Data] = []
+        if let previous, previous.stamp.inode == stamp.inode, stamp.size > previous.stamp.size,
+           try self.known(previous.lines).count == Set(previous.lines).count {
+            start = previous.absorbed
+            lines = Array(previous.lines.prefix(previous.terminated))
+        }
         try handle.seek(toOffset: UInt64(start))
         let data = try handle.read(upToCount: max(0, stamp.size - start)) ?? Data()
-        var lines = grew ? Array(previous!.lines.prefix(previous!.terminated)) : []
-        var terminated = lines.count
-        var absorbed = start
         var unseen: [(hash: Data, bytes: Data)] = []
-        var cursor = 0
-        let count = data.count
-        let baseIndex = data.startIndex
         func take(_ bytes: Data) {
             let hash = Data(SHA256.hash(data: bytes).prefix(16))
             lines.append(hash)
             unseen.append((hash, bytes))
         }
-        unsafe data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            guard let base = unsafe raw.baseAddress, count > 0 else { return }
-            var search = 0
-            while search < count,
-                  let found = unsafe memchr(base.advanced(by: search), CInt(ContactThread.transcriptLineFeed), count - search) {
-                let newline = unsafe base.distance(to: UnsafeRawPointer(found))
-                search = newline + 1
-                let row = ContactThread.transcriptRowBytes(data[(baseIndex + cursor)..<(baseIndex + newline)], terminated: true)
-                if !row.isEmpty {
-                    take(row)
-                    terminated += 1
-                }
-                cursor = search
-                absorbed = start + cursor
-            }
-        }
-        if cursor < count { take(data[(baseIndex + cursor)...]) }
+        let cursor = ContactThread.visitCompleteRows(in: data, take)
+        let terminated = lines.count
+        let absorbed = start + (cursor - data.startIndex)
+        if cursor < data.endIndex { take(data[cursor...]) }
 
-        var known = try known(unseen.map(\.hash), current: current)
+        var known = try known(unseen.map(\.hash))
         unseen.removeAll { known.contains($0.hash) }
         for batch in stride(from: 0, to: unseen.count, by: 64) {
             var projected: [Data: ChatHistorySearchRow] = [:]
@@ -222,32 +241,49 @@ public final class ChatHistoryIndex: Sendable {
     }
 
     private func materialize(_ lines: [Data], receipts: Bool) throws -> [ChatHistorySearchRow] {
-        try openDatabase().read { db in
+        guard !lines.isEmpty else { return [] }
+        return try openDatabase().read { db in
             var rows: [Data: ChatHistorySearchRow] = [:]
-            for start in stride(from: 0, to: lines.count, by: 256) {
-                let hashes = Array(lines[start..<min(start + 256, lines.count)])
-                let marks = Array(repeating: "?", count: hashes.count).joined(separator: ",")
-                let receiptColumns = receipts ? """
-                    , r.content AS receipt_content, r.searchable AS receipt_searchable, r.instant AS receipt_instant, r.peer AS receipt_peer
-                    """ : ""
-                let join = receipts ? " LEFT JOIN receipt r ON r.hash = l.hash" : ""
-                for line in try Row.fetchAll(db, sql: "SELECT l.*\(receiptColumns) FROM line l\(join) WHERE l.hash IN (\(marks))",
-                                             arguments: StatementArguments(hashes)) {
-                    let role: String? = line["role"], messageId: String? = line["message_id"], raw: String? = line["raw_content"]
-                    let content: String = line["content"] ?? (role?.lowercased() == "tool" ? "" : raw ?? "")
-                    let searchable: String = line["searchable"] ?? content
-                    var row = ChatHistorySearchRow(valid: line["valid"], identity: line["identity"] ?? messageId ?? "",
-                        role: role, runId: line["run_id"], messageId: messageId, timestamp: line["timestamp"], rawContent: raw,
-                        content: content, searchable: searchable, folded: searchable.lowercased(),
-                        instant: (line["instant"] as Double?).map(Date.init(timeIntervalSince1970:)),
-                        author: line["author"], route: line["route"], peer: line["peer"], tool: line["tool"],
-                        displayPrefix: line["display_prefix"], shape: line["shape"], mechanical: line["mechanical"])
-                    if receipts, row.isToolRow {
-                        guard let content: Data = line["receipt_content"] else { throw CocoaError(.fileReadCorruptFile) }
-                        row = try Receipt(content: content, searchable: line["receipt_searchable"],
-                                          instant: line["receipt_instant"], peer: line["receipt_peer"]).applied(to: row)
+            let decoder = JSONDecoder()
+            let select = receipts ? """
+                SELECT l.*, r.content AS receipt_content, r.searchable AS receipt_searchable,
+                       r.instant AS receipt_instant, r.peer AS receipt_peer
+                FROM line l LEFT JOIN receipt r ON r.hash = l.hash
+                """ : "SELECT l.* FROM line l"
+            func prepare(_ count: Int) throws -> Statement {
+                let marks = String(repeating: "?,", count: count - 1) + "?"
+                return try db.makeStatement(sql: "\(select) WHERE l.hash IN (\(marks))")
+            }
+            let batchSize = min(256, lines.count)
+            let fullBatch = try prepare(batchSize)
+            for start in stride(from: 0, to: lines.count, by: batchSize) {
+                let hashes = lines[start..<min(start + batchSize, lines.count)]
+                let statement = hashes.count == batchSize ? fullBatch : try prepare(hashes.count)
+                let cursor = try Row.fetchCursor(statement, arguments: StatementArguments(hashes))
+                while let line = try cursor.next() {
+                    func column<T: DatabaseValueConvertible>(_ name: String) throws -> T {
+                        try line.decode(T.self, forColumn: name)
                     }
-                    rows[line["hash"]] = row
+                    let role: String? = try column("role"), messageId: String? = try column("message_id")
+                    let raw: String? = try column("raw_content")
+                    let content = try (column("content") as String?) ?? (role?.lowercased() == "tool" ? "" : raw ?? "")
+                    let searchable = try (column("searchable") as String?) ?? content
+                    let recorded: Data? = try column("attribution")
+                    let attribution = try recorded.map { try decoder.decode(MessageAttribution.self, from: $0) }
+                    var row = try ChatHistorySearchRow(valid: column("valid"), identity: (column("identity") as String?) ?? messageId ?? "",
+                        role: role, runId: column("run_id"), messageId: messageId, timestamp: column("timestamp"), rawContent: raw,
+                        content: content, searchable: searchable,
+                        instant: (column("instant") as Double?).map(Date.init(timeIntervalSince1970:)),
+                        author: column("author"), route: column("route"), peer: column("peer"), tool: column("tool"),
+                        displayPrefix: column("display_prefix"), shape: column("shape"), mechanical: column("mechanical"),
+                        attribution: attribution)
+                    if receipts, row.isToolRow {
+                        guard let content = try column("receipt_content") as Data? else { throw CocoaError(.fileReadCorruptFile) }
+                        row = try Receipt(content: content, searchable: column("receipt_searchable"),
+                                          instant: column("receipt_instant"), peer: column("receipt_peer")).applied(to: row)
+                    }
+                    let hash: Data = try column("hash")
+                    rows[hash] = row
                 }
             }
             return try lines.map {
@@ -304,7 +340,6 @@ public final class ChatHistoryIndex: Sendable {
             }
             row.content = text
             row.searchable = searchable ?? row.content
-            row.folded = row.searchable.lowercased()
             row.instant = instant.map(Date.init(timeIntervalSince1970:))
             row.peer = peer
             return row
@@ -330,78 +365,77 @@ public final class ChatHistoryIndex: Sendable {
         return tail
     }
 
-    private func isCurrent(_ path: String, stamp: Stamp, current: Bool) throws -> Bool {
+    private static let projectionCurrent = """
+        (length(f.lines) = 0 OR EXISTS (SELECT 1 FROM held WHERE path = f.path))
+        AND NOT EXISTS (
+            SELECT 1 FROM held h
+            LEFT JOIN line l ON l.hash = h.hash
+            LEFT JOIN receipt r ON r.hash = h.hash
+            WHERE h.path = f.path AND (l.hash IS NULL OR l.projector != ?
+                OR (lower(coalesce(l.role, '')) = 'tool' AND r.hash IS NULL))
+        )
+        """
+
+    private func launchStamps(present: Set<String>) throws -> (current: [String: Stamp], missing: [String]) {
         try openDatabase().read { db in
-            guard let row = try Row.fetchOne(
-                db,
-                sql: """
-                    SELECT inode, size, modified, absorbed, terminated, length(lines) AS lines_len
-                    FROM file WHERE path = ?
-                    """,
-                arguments: [path]
-            ) else { return false }
-            let size: Int = row["size"], absorbed: Int = row["absorbed"], terminated: Int = row["terminated"]
-            let linesLength: Int = row["lines_len"]
-            guard linesLength % 16 == 0, 0 <= absorbed, absorbed <= size,
-                  0 <= terminated, terminated <= linesLength / 16 else { return false }
-            let stored = Stamp(inode: UInt64(bitPattern: row["inode"]), size: size, modified: row["modified"])
-            guard stored == stamp else { return false }
-            return try Self.isHeldCurrent(db, path: path, linesLength: linesLength, current: current)
+            var stamps: [String: Stamp] = [:]
+            var missing: [String] = []
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT p.path, f.inode, f.size, f.modified,
+                       (length(f.lines) % 16 = 0 AND f.absorbed BETWEEN 0 AND f.size
+                        AND f.terminated BETWEEN 0 AND length(f.lines) / 16
+                        AND \(Self.projectionCurrent)) AS is_current
+                FROM (SELECT path FROM file UNION SELECT path FROM held) p
+                LEFT JOIN file f ON f.path = p.path
+                """, arguments: [Self.projector])
+            while let row = try rows.next() {
+                let path: String = row["path"]
+                if !present.contains(path) {
+                    missing.append(path)
+                } else if (row["is_current"] as Bool?) == true {
+                    stamps[path] = Stamp(inode: UInt64(bitPattern: row["inode"]), size: row["size"], modified: row["modified"])
+                }
+            }
+            return (stamps, missing)
         }
     }
 
-    private func manifestWithCurrent(_ path: String, stamp: Stamp, current: Bool) throws -> (manifest: Manifest?, isCurrent: Bool) {
-        try openDatabase().read { db in
-            guard let file = try Row.fetchOne(db, sql: "SELECT * FROM file WHERE path = ?", arguments: [path]),
-                  let manifest = Self.manifest(file) else { return (nil, false) }
-            guard manifest.stamp == stamp else { return (manifest, false) }
-            let currentOK = try Self.isHeldCurrent(db, path: path, linesLength: manifest.lines.count * 16, current: current)
-            return (manifest, currentOK)
-        }
-    }
+    private static let reusableManifestSQL = """
+        SELECT f.* FROM file f WHERE f.path = ? AND f.inode = ?
+            AND (f.size < ? OR (f.size = ? AND f.modified = ? AND \(projectionCurrent)))
+        """
 
-    private static func isHeldCurrent(_ db: Database, path: String, linesLength: Int, current: Bool) throws -> Bool {
-        guard current else { return true }
-        return try Bool.fetchOne(
-            db,
-            sql: """
-                SELECT (
-                    (? = 0 OR EXISTS (SELECT 1 FROM held WHERE path = ?))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM held h
-                        LEFT JOIN line l ON l.hash = h.hash
-                        LEFT JOIN receipt r ON r.hash = h.hash
-                        WHERE h.path = ?
-                          AND (l.hash IS NULL OR l.projector != ?
-                               OR (lower(coalesce(l.role, '')) = 'tool' AND r.hash IS NULL))
-                    )
-                )
-                """,
-            arguments: [linesLength, path, path, Self.projector]
-        ) ?? false
+    private func reusableManifest(_ path: String, stamp: Stamp) throws -> Manifest? {
+        try openDatabase().read { db in
+            let statement = try db.cachedStatement(sql: Self.reusableManifestSQL)
+            guard let row = try Row.fetchOne(statement, arguments: [
+                path, Int64(bitPattern: stamp.inode), stamp.size, stamp.size, stamp.modified, Self.projector])
+            else { return nil }
+            return Self.manifest(row)
+        }
     }
 
     private static func manifest(_ file: Row) -> Manifest? {
         let packed: Data = file["lines"], size: Int = file["size"], absorbed: Int = file["absorbed"], terminated: Int = file["terminated"]
         guard packed.count % 16 == 0, 0 <= absorbed, absorbed <= size else { return nil }
-        let lines = stride(from: 0, to: packed.count, by: 16).map { packed.subdata(in: $0..<$0 + 16) }
+        let lines = stride(from: packed.startIndex, to: packed.endIndex, by: 16).map { packed[$0..<$0 + 16] }
         guard 0 <= terminated, terminated <= lines.count else { return nil }
         return Manifest(stamp: Stamp(inode: UInt64(bitPattern: file["inode"]), size: size, modified: file["modified"]),
                         absorbed: absorbed, terminated: terminated, lines: lines)
     }
 
-    private func known(_ hashes: [Data], current: Bool) throws -> Set<Data> {
+    private func known(_ hashes: [Data]) throws -> Set<Data> {
         try openDatabase().read { db in
             var found: Set<Data> = []
             for start in stride(from: 0, to: hashes.count, by: 256) {
                 let batch = Array(hashes[start..<min(start + 256, hashes.count)])
                 let marks = Array(repeating: "?", count: batch.count).joined(separator: ",")
                 var arguments = StatementArguments(batch)
-                if current { arguments += [Self.projector] }
+                arguments += [Self.projector]
                 found.formUnion(try Data.fetchAll(db, sql: """
                     SELECT l.hash FROM line l LEFT JOIN receipt r ON r.hash = l.hash
                     WHERE l.hash IN (\(marks)) AND (lower(coalesce(l.role, '')) != 'tool' OR r.hash IS NOT NULL)
-                    \(current ? "AND l.projector = ?" : "")
+                    AND l.projector = ?
                     """, arguments: arguments))
             }
             return found
@@ -416,18 +450,20 @@ public final class ChatHistoryIndex: Sendable {
     private func store(path: String, manifest: Manifest?, projected new: [Data: ChatHistorySearchRow],
                        receipts newReceipts: [Data: Receipt]) throws {
         try openDatabase().write { db in
+            let encoder = JSONEncoder()
             for (hash, row) in new {
                 let content: String? = row.content == (row.isToolRow ? "" : row.rawContent ?? "") ? nil : row.content
+                let attribution = try row.attribution.map { try encoder.encode($0) }
                 try db.execute(sql: """
                     INSERT OR REPLACE INTO line (hash, valid, identity, role, run_id, message_id, timestamp,
                         raw_content, content, searchable, instant, author, route, peer, tool, display_prefix, shape,
-                        projector, mechanical)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        projector, mechanical, attribution)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, arguments: [hash, row.valid, row.identity == row.messageId ? nil : row.identity,
                                      row.role, row.runId, row.messageId, row.timestamp, row.rawContent, content,
                                      row.searchable == row.content ? nil : row.searchable,
                                      row.instant?.timeIntervalSince1970, row.author, row.route, row.peer,
-                                     row.tool, row.displayPrefix, row.shape, Self.projector, row.mechanical])
+                                     row.tool, row.displayPrefix, row.shape, Self.projector, row.mechanical, attribution])
             }
             for (hash, receipt) in newReceipts {
                 try db.execute(sql: "INSERT OR REPLACE INTO receipt (hash, content, searchable, instant, peer) VALUES (?, ?, ?, ?, ?)",
@@ -484,21 +520,26 @@ public final class ChatHistoryIndex: Sendable {
         try database.write { db in
             let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             guard version != Self.schema else { return }
-            guard version == 0 else {
+            if version == 3 {
+                try db.execute(sql: """
+                    DROP TABLE held;
+                    DROP TABLE file;
+                    DROP TABLE receipt;
+                    DROP TABLE line;
+                    """)
+            } else if version != 0 {
                 throw ToolFailureError("History index schema \(version) is not current (\(Self.schema)).", effects: .none,
                     owner: url.path, instruction: "Rebuild this derived history index from the canonical transcripts.")
             }
-                try db.execute(sql: """
-                    CREATE TABLE line (hash BLOB PRIMARY KEY, valid INTEGER NOT NULL, shape INTEGER NOT NULL, identity TEXT, role TEXT,
-                        run_id TEXT, message_id TEXT, timestamp TEXT, raw_content TEXT, content TEXT,
-                        searchable TEXT, instant REAL, author TEXT, route TEXT, peer TEXT, tool TEXT,
-                        display_prefix TEXT NOT NULL, projector TEXT NOT NULL, mechanical INTEGER NOT NULL);
-                    CREATE TABLE receipt (hash BLOB PRIMARY KEY, content BLOB NOT NULL, searchable TEXT,
-                        instant REAL, peer TEXT);
-                    CREATE TABLE file (path TEXT PRIMARY KEY, inode INTEGER NOT NULL, size INTEGER NOT NULL,
-                        modified REAL NOT NULL, absorbed INTEGER NOT NULL, terminated INTEGER NOT NULL, lines BLOB NOT NULL);
-                    """)
             try db.execute(sql: """
+                CREATE TABLE line (hash BLOB PRIMARY KEY, valid INTEGER NOT NULL, shape INTEGER NOT NULL, identity TEXT, role TEXT,
+                    run_id TEXT, message_id TEXT, timestamp TEXT, raw_content TEXT, content TEXT,
+                    searchable TEXT, instant REAL, author TEXT, route TEXT, peer TEXT, tool TEXT,
+                    display_prefix TEXT NOT NULL, projector TEXT NOT NULL, mechanical INTEGER NOT NULL, attribution BLOB);
+                CREATE TABLE receipt (hash BLOB PRIMARY KEY, content BLOB NOT NULL, searchable TEXT,
+                    instant REAL, peer TEXT);
+                CREATE TABLE file (path TEXT PRIMARY KEY, inode INTEGER NOT NULL, size INTEGER NOT NULL,
+                    modified REAL NOT NULL, absorbed INTEGER NOT NULL, terminated INTEGER NOT NULL, lines BLOB NOT NULL);
                 CREATE TABLE held (path TEXT NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(path, hash));
                 CREATE INDEX held_hash ON held(hash);
                 """)
@@ -516,17 +557,13 @@ public final class ChatHistoryIndex: Sendable {
                        arguments: [hash, hash])
     }
 
-    private func pruneMissingFiles() throws {
-        try absorption.withLock { _ in
-            try openDatabase().write { db in
-                for path in try String.fetchAll(db, sql: "SELECT path FROM file UNION SELECT path FROM held") {
-                    let file = path.hasPrefix("/") ? path : dataRoot.appendingPathComponent(path).path
-                    guard !FileManager.default.fileExists(atPath: file) else { continue }
-                    let hashes = try Data.fetchAll(db, sql: "SELECT hash FROM held WHERE path = ?", arguments: [path])
-                    try db.execute(sql: "DELETE FROM file WHERE path = ?", arguments: [path])
-                    try db.execute(sql: "DELETE FROM held WHERE path = ?", arguments: [path])
-                    for hash in hashes { try Self.reclaim(hash, db: db) }
-                }
+    private func prune(_ missing: [String]) throws {
+        try openDatabase().write { db in
+            for path in missing {
+                let hashes = try Data.fetchAll(db, sql: "SELECT hash FROM held WHERE path = ?", arguments: [path])
+                try db.execute(sql: "DELETE FROM file WHERE path = ?", arguments: [path])
+                try db.execute(sql: "DELETE FROM held WHERE path = ?", arguments: [path])
+                for hash in hashes { try Self.reclaim(hash, db: db) }
             }
         }
     }

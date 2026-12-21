@@ -47,6 +47,12 @@ public struct DoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
         try Task.checkCancellation()
         checks += await liveDoctorCoverageReadings(probeSearch: true, includeCognition: true, refreshContacts: true)
         try Task.checkCancellation()
+        if suppliedChecks != nil, await DoctorFacade.includePendingFirstTurn(dataRoot: dataRoot) {
+            for reading in await impl.run(onlyTurnEvidence: true) {
+                if let index = checks.firstIndex(where: { $0.id == reading.id }) { checks[index] = reading }
+            }
+            try Task.checkCancellation()
+        }
         if let checkID, checkID != "status.desk_attention", !checks.contains(where: { $0.id == checkID }) {
             throw ToolFailureError("No Doctor check has id \(checkID). Nothing was repaired.",
                 argumentPath: "check_id", accepted: "A check id from doctor.run.", effects: .none)

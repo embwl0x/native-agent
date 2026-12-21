@@ -267,7 +267,8 @@ public struct AgentContactRoutes: Sendable {
 
     func handleContactMessage(conn: NWConnection, json: [String: Any]?,
                               tasks: AgentContactTasks, peer: PeerTurnContext, held: AgentContactHeldResponse,
-                              mcp: (naming: (conversation: String, name: String)?, wait: (seconds: Int, progressToken: NativeAgentMCPWire.ID?),
+                              mcp: (naming: (conversation: String, name: String)?, reportedThread: UUID?,
+                                    wait: (seconds: Int, progressToken: NativeAgentMCPWire.ID?),
                                     project: NativeAgentMCPWire.MessageProjection)? = nil) {
         func reply(_ status: Int, _ object: [String: Any]) {
             let response = mcp?.project(status, object, held.mcp) ?? held.adding(to: object)
@@ -298,7 +299,7 @@ public struct AgentContactRoutes: Sendable {
         Task {
             do {
                 let task = try await tasks.send(send, principal: principal, digest: peer.bodyDigest, protocolName: peer.protocolName,
-                    naming: mcp?.naming)
+                    naming: mcp?.naming, reportedThread: mcp?.reportedThread)
                 if let answered = task.answeredHeldSend {
                     reply(200, ["status": "completed", "ack": "completed", "requestId": request, "sessionId": session,
                         "task_id": task.id, "reply_to": answered, "detail": HeldSends.answeredNote(answered)])

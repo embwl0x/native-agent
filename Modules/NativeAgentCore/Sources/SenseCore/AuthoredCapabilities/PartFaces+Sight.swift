@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFaces+Sight.swift` | Which pages a window reader holds on screen now, told to the one owner that asks when a page comes into or leaves sight, and the feeder an agent's own page's notebook passes through before its face reads it |
+// Blueprint: | `PartFaces+Sight.swift` | Which pages a window reader holds on screen now (a reader reading a page ahead of the pointer's click is fed but never counted as seeing it), told to the one owner that asks when a page comes into or leaves sight, and the feeder an agent's own page's notebook passes through before its face reads it |
 
 extension PartFaces {
     public func seen(_ page: String) -> Bool { viewers.values.contains { $0.pages.contains(page) } }

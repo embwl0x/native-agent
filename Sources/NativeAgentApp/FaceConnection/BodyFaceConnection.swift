@@ -17,12 +17,13 @@ actor BodyFaceConnection {
     private var registration: Task<Void, Error>?
     private var attached = false
     private var attachmentFailure: (any Error)?
+    private var acceptedWindowOpen = false
     private var feedTask: Task<Void, Never>?
     private var acts: [UInt64: Task<Void, Never>] = [:]
     private var observations: Set<UUID> = []
     private var lastAct: UInt64 = 0
     private var requests = FaceLink.Requests()
-    private var waiting: [UInt64: CheckedContinuation<FaceReply, Error>] = [:]
+    private var waiting: [UInt64: (continuation: CheckedContinuation<FaceReply, Error>, opensWindow: Bool)] = [:]
     private var abandoned: Set<UInt64> = []
     private var attachment: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var failure: (any Error)?
@@ -50,8 +51,15 @@ actor BodyFaceConnection {
                     lastAct = id
                     await receive(act, id: id)
                 case .reply(let id, let reply):
-                    if let continuation = waiting.removeValue(forKey: id) { continuation.resume(returning: reply) }
-                    else if abandoned.remove(id) == nil { throw FaceWireError.invalidFeedOrder }
+                    if let request = waiting.removeValue(forKey: id) {
+                        if request.opensWindow {
+                            switch reply {
+                            case .acknowledged, .navigation: acceptedWindowOpen = true
+                            default: break
+                            }
+                        }
+                        request.continuation.resume(returning: reply)
+                    } else if abandoned.remove(id) == nil { throw FaceWireError.invalidFeedOrder }
                 case .feed, .call, .actReply: throw FaceWireError.invalidFeedOrder
                 }
             }
@@ -117,13 +125,9 @@ actor BodyFaceConnection {
                 acts[id] = Task { await dispatch(act, id: id) }
             }
         } catch {
-            if case .attach = act, !attached {
-                attachmentFailure = error
-                let waiting = attachment
-                attachment.removeAll()
-                for continuation in waiting.values { continuation.resume(throwing: error) }
-            }
+            if case .attach = act, !attached { attachmentFailure = error }
             await reply(.failed(Self.actFailure(error)), to: id, act: act)
+            if let attachmentFailure { await close(attachmentFailure) }
         }
     }
 
@@ -135,7 +139,9 @@ actor BodyFaceConnection {
         }
     }
 
-    func waitForAttachment() async throws {
+    var acceptsWindowRequests: Bool { failure == nil && attachmentFailure == nil }
+
+    private func waitForAttachment() async throws {
         let id = UUID()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -152,9 +158,10 @@ actor BodyFaceConnection {
         try Task.checkCancellation()
         if let failure { throw failure }
         let (id, write) = try requests.enqueue(on: link) { .call(id: $0, call) }
+        let opensWindow = if case .showMainWindow = call { true } else { false }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                waiting[id] = continuation
+                waiting[id] = (continuation, opensWindow)
                 Task {
                     do { try await write.value }
                     catch { await close(error) }
@@ -215,9 +222,9 @@ actor BodyFaceConnection {
     }
 
     private func cancelCall(_ id: UInt64) async {
-        guard let continuation = waiting.removeValue(forKey: id) else { return }
+        guard let request = waiting.removeValue(forKey: id) else { return }
         abandoned.insert(id)
-        continuation.resume(throwing: CancellationError())
+        request.continuation.resume(throwing: CancellationError())
         do {
             let (cancellation, write) = try requests.enqueue(on: link) { .call(id: $0, .cancelCall(id)) }
             abandoned.insert(cancellation)
@@ -226,8 +233,9 @@ actor BodyFaceConnection {
         catch { await close(error) }
     }
 
-    func close(_ cause: any Error = FaceWireError.disconnected) async {
+    func close(_ error: any Error = FaceWireError.disconnected) async {
         guard failure == nil else { return }
+        let cause = attachmentFailure ?? error
         failure = cause
         let connection = sink?.epoch
         let registration = registration
@@ -243,7 +251,7 @@ actor BodyFaceConnection {
         acts.removeAll()
         let pending = waiting, attaching = attachment
         waiting.removeAll(); attachment.removeAll(); abandoned.removeAll()
-        for continuation in pending.values { continuation.resume(throwing: cause) }
+        for request in pending.values { request.continuation.resume(throwing: cause) }
         for continuation in attaching.values { continuation.resume(throwing: cause) }
         await link.close()
         _ = await registration?.result
@@ -255,7 +263,7 @@ actor BodyFaceConnection {
             do { _ = try await handler.handle(.unobserve(id: observation)) }
             catch { releases.append("Observation release: \(error.localizedDescription)") }
         }
-        await disconnected(connection, ([cause.localizedDescription] + releases).joined(separator: "\n"), attached)
+        await disconnected(connection, ([cause.localizedDescription] + releases).joined(separator: "\n"), acceptedWindowOpen)
         if !releases.isEmpty { record("release_failed " + releases.joined(separator: "\n")) }
         do { try await log.close() }
         catch { ModuleLog.app("[face] link record close failed: %@", error.localizedDescription, level: .error) }

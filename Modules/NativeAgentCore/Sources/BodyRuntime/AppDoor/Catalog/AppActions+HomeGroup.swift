@@ -12,7 +12,7 @@ import MindCore
 extension AppActions {
     static func homeGroup() -> [AppAction] {
         [
-        AppAction("find", "*", "Discover actions, pages and skills by intent", [.required("what|query")],
+        AppAction("find", "*", "Discover actions and pages by intent", [.required("what|query")],
                   warn: "The same discovery as app {find:\"words\"}. Pass what or query inside args.",
                   tool: "app_find", read: true),
         AppAction("photos.count", "files", "Count how many photos, pictures or recorded videos are in Photos by creation date and media type",

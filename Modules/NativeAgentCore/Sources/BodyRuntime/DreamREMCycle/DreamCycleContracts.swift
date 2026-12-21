@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import MindCore
-// Blueprint: | `DreamCycleContracts.swift` | Dream reports, source ports, effect requests and receipts |
+// Blueprint: | `DreamCycleContracts.swift` | Dream reports (with the dreams written, each told in one line its happening carries), source ports, effect requests and receipts |
 
 public enum DreamTrigger: String, Sendable, Equatable, CaseIterable, Codable {
     case schedule
@@ -24,6 +24,19 @@ public struct DreamReport: Sendable, Equatable {
     public var effectsSettled: Int = 0
     var droppedOptionalItems: Int = 0
     public var lessonsSaved: Int = 0
+    public var dreamt: [Dreamt] = []
+    public var nightTotal: Int?
+    public var nightCovered: Int?
+
+    public struct Dreamt: Sendable, Equatable, Codable {
+        public let title: String
+        public let summary: String
+        public let mood: String
+
+        public var line: String {
+            (title.isEmpty ? "" : "\"" + title + "\": ") + summary + (mood.isEmpty ? "" : " (it felt " + mood.lowercased() + ")")
+        }
+    }
 
     public var committed: Bool { entriesWritten > 0 && !disabled && errors.isEmpty }
     var stopped: Bool { !errors.isEmpty && errors.allSatisfy { $0 == DreamCycleRunner.stopPendingWords } }
@@ -45,15 +58,13 @@ public struct DreamReport: Sendable, Equatable {
     }
 }
 
-public typealias DreamMemoryDeltaProvider = @Sendable (_ since: Date) async throws -> [String]
+public typealias DreamMemoryDeltaProvider = @Sendable (_ since: Date, _ through: Date) async throws -> [String]
 
 public typealias DreamSurpriseProvider = @Sendable (_ since: Date, _ through: Date) async throws -> String
 
-public typealias DreamFeltSummaryProvider = @Sendable () async throws -> String?
+public typealias DreamFeltSummaryProvider = @Sendable () async throws -> (text: String, studioEntryIDs: [String])?
 
-public typealias DreamFeltOriginProvider = @Sendable () async throws -> [CognitiveFeltOrigin]
-
-public typealias DreamCareNightProvider = @Sendable (_ replacingSelfReading: Bool) async throws -> CognitiveCareNight?
+public typealias DreamCareNightProvider = @Sendable (_ replacingSelfReading: Bool, _ presented: Set<String>) async throws -> CognitiveCareNight?
 
 public typealias DreamReceiptSink = @Sendable (_ kind: String, _ payload: JSONValue, _ mindEpoch: UInt64) async throws -> Void
 
@@ -61,6 +72,7 @@ public typealias DreamDatedMoodSink = @Sendable (
     _ affect: Double,
     _ dateKey: String,
     _ dreamId: UUID,
+    _ weight: Double,
     _ mindEpoch: UInt64
 ) async throws -> DreamEffectResult
 
@@ -92,7 +104,21 @@ public struct DreamDelivery: Sendable {
     public let trigger: DreamTrigger
     public let force: Bool
     public let sessionsProcessed: Int
+    public let night: UUID
+    public let weight: Double
     public let effect: DreamEffect
+}
+
+public struct DreamNightShare: Sendable {
+    public let id: UUID
+    public var total: Int?
+    public var covered: Int
+
+    public init(id: UUID, total: Int? = nil, covered: Int = 0) {
+        self.id = id
+        self.total = total
+        self.covered = covered
+    }
 }
 
 public typealias DreamEffectSink = @Sendable (DreamDelivery) async throws -> DreamEffectResult

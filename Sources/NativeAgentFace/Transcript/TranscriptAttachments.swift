@@ -20,6 +20,8 @@ import SwiftUI
         let contrast: ColorSchemeContrast
         let controlActiveState: ControlActiveState
         let isEnabled: Bool
+        let hud: Bool
+        let sheetRoom: CGSize?
 
         init(_ environment: EnvironmentValues) {
             dynamicTypeSize = environment.dynamicTypeSize
@@ -32,6 +34,8 @@ import SwiftUI
             contrast = environment.colorSchemeContrast
             controlActiveState = environment.controlActiveState
             isEnabled = environment.isEnabled
+            hud = environment.hudInk
+            sheetRoom = environment.sheetRoom
         }
     }
 

@@ -19,12 +19,15 @@ extension DeskStore {
         }
     }
     @discardableResult
-    func appendValidated(_ op: DeskOp) async throws -> DeskOp {
+    func appendValidated(_ op: DeskOp, sources: [String] = [], reviewedAtRevision: String? = nil) async throws -> DeskOp {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = Self.compact(base: feed.base, feed.ops)
             guard let item = state.items.first(where: { $0.handle == op.handle }) else {
                 throw DeskError.unknownHandle(op.handle)
+            }
+            if let reviewedAtRevision, item.updatedAt != reviewedAtRevision || item.status.isTerminal {
+                throw ToolFailureError("This work changed during review. Read the current evidence before noting it.", effects: .none)
             }
             try Self.validateHierarchyTransition(op, in: state)
             try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
@@ -53,7 +56,11 @@ extension DeskStore {
                 }
             }
             let index = ops.count
-            ops.append(op)
+            var stamped = op
+            if case .setStatus(let status, _, _, _, _, let lane) = op.body, status.isTerminal, lane != nil || item.laneOf != nil {
+                stamped.endingSources = sources
+            }
+            ops.append(stamped)
             return try await commitUnlocked(ops, feed: feed).ops[index]
         }
     }

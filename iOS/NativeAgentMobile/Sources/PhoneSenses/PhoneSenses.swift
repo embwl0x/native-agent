@@ -420,11 +420,11 @@ struct PhoneSensesSettings: View {
             do {
                 guard let id = submission.expectedCall.args["id"]?.stringValue,
                       let control = senses.settingControls.first(where: { $0.id == id }), let write = control.write else {
-                    throw PhoneLocalSetting.failure("Read the phone sense before changing it.")
+                    throw PhoneLocalSetting.refusal("Read the phone sense before changing it.")
                 }
                 if !submission.checking {
                     guard let value = submission.value, ["on", "off"].contains(value) else {
-                        throw PhoneLocalSetting.failure("This phone sense switch takes on or off.")
+                        throw PhoneLocalSetting.refusal("This phone sense switch takes on or off.")
                     }
                     try await write(value == "on" ? "true" : "false", .person)
                 }

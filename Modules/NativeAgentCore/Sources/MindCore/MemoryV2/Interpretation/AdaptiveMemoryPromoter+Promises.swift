@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AdaptiveMemoryPromoter+Promises.swift` | `AdaptiveMemoryPromoter`: which turns are moments and of what share, turn-owned completed acts, promise matching and evidence-backed closure |
+// Blueprint: | `AdaptiveMemoryPromoter+Promises.swift` | `AdaptiveMemoryPromoter`: which turns are moments and of what share, turn-owned completed acts, promise matching, evidence-backed closure and the way of being the agent undertakes held in its self |
 
 extension AdaptiveMemoryPromoter {
     static func completedActs(_ turn: CognitiveMomentTurn, dataRoot: URL) async throws -> [MemoryManagerAct] {
@@ -13,43 +13,35 @@ extension AdaptiveMemoryPromoter {
         }
         let read = try await TurnTracePersistLane(dataRootOverride: dataRoot).events(
             .init(subjects: [id], kinds: ["tool.dispatch"]))
-        var closed: [(id: String, action: String, payload: [String: JSONValue], receipt: [String: JSONValue])] = []
+        var acts: [MemoryManagerAct] = []
         var seen: Set<String> = []
-        for event in read.events where event.kind == "tool.dispatch" {
+        var unreadable = read.unreadable
+        for event in read.events {
             guard let payload = event.payload.objectValue, payload["phase"] == .string("end"),
                   payload["status"] == .string("ok"), let receipt = payload["receipt"]?.objectValue,
-                  receipt["resultClass"] == .string("succeeded"), receipt["preview"] == .bool(false),
-                  let actID = receipt["id"]?.stringValue, let action = receipt["action"]?.stringValue,
-                  seen.insert(actID).inserted else { continue }
-            closed.append((actID, action, payload, receipt))
+                  receipt["resultClass"] == .string("succeeded"), receipt["preview"] == .bool(false) else { continue }
+            guard let actID = receipt["id"]?.nonblankString, let action = receipt["action"]?.nonblankString,
+                  var account = event.actAccount?.objectValue, account["id"] == .string(actID),
+                  account["action"] == .string(action), account["outcome"] != nil else {
+                unreadable += 1
+                continue
+            }
+            guard seen.insert(actID).inserted else { continue }
+            account["within"] = payload["parentId"]
+            acts.append(MemoryManagerAct(id: actID, record: .object(account)))
         }
-        if closed.isEmpty, read.unreadable > 0 {
+        if acts.isEmpty, unreadable > 0 {
             throw ToolFailureError("""
-                \(read.unreadable) act record(s) of this turn could not be read, so whether it completed an act is unknown; \
+                \(unreadable) act account(s) of this turn could not be read, so whether it completed an act is unknown; \
                 the settlement stays owed until they read.
                 """, effects: .none)
         }
-        let shown = seen
-        let parents = Set(closed.compactMap { act in act.payload["parentId"]?.stringValue.flatMap { shown.contains($0) ? $0 : nil } })
-        var acts: [MemoryManagerAct] = []
-        for act in closed {
-            var record: [String: JSONValue] = ["id": .string(act.id), "action": .string(act.action),
-                "status": .string("ok"), "result_class": .string("succeeded")]
-            if !parents.contains(act.id) { record["arguments"] = act.payload["args"] }
-            if let parent = act.payload["parentId"]?.stringValue, shown.contains(parent) { record["within"] = .string(parent) }
-            record["receipt"] = act.receipt["resultReceipt"]
-            if let result = act.payload["result"]?.stringValue {
-                record["result"] = .string(String(result.prefix(2_048)))
-                record["result_shortened"] = .bool(result.count > 2_048)
-            }
-            acts.append(MemoryManagerAct(id: act.id, record: .object(record)))
-        }
-        if read.unreadable > 0 {
+        if unreadable > 0 {
             TurnTraceBus.fire(TurnTraceEvent(turnId: id, kind: "memory.promise.evidence", sessionId: turn.sessionId,
-                surface: turn.surface, payload: .object(["unreadable": .int(Int64(read.unreadable)),
-                    "reason": .string("Unreadable act details cannot settle promises; readable siblings remain evidence.")]), turn: nil))
+                surface: turn.surface, payload: .object(["unreadable": .int(Int64(unreadable)),
+                    "reason": .string("Unreadable act accounts cannot settle promises; readable siblings remain evidence.")]), turn: nil))
         }
-        return acts
+        return MemoryManagerAct.joined(acts)
     }
 
     enum MomentShare: Sendable { case whole, settlement }
@@ -115,15 +107,64 @@ extension AdaptiveMemoryPromoter {
             plans.append((work, result))
         }
         for (work, prepared) in plans.reversed() where !Task.isCancelled {
-            switch await landPromisePart(prepared, work: work) {
-            case .success:
+            let landed = await landPromisePart(prepared, work: work)
+            var held: Result<Void, PromiseFailure> = .success(())
+            if work.part == .promises { held = await holdManners(interpretation.manners ?? [], work: work) }
+            switch (landed, held) {
+            case (.success, .success):
                 RepairOwed.settle(work.dataRoot, operation: work.repairOperation,
                     evidence: .init(source: "cognition/cognition.sqlite", id: id))
                 await acknowledge(work.part, run)
-            case .failure(let failure):
+            case (.failure(let failure), _), (_, .failure(let failure)):
                 if failure.cause != .judgment { run.applicationFailed = true }
             }
         }
+    }
+
+    private func holdManners(_ clauses: [String], work: PromiseWork) async -> Result<Void, PromiseFailure> {
+        guard !clauses.isEmpty, let turn = work.moment.input?.turn, Self.personSpoke(turn),
+              turn.userSpeakerAttested == true
+                || TurnEnvelope.fromPersistedMetadata(turn.envelope)?.senderIsNotOwner == false else { return .success(()) }
+        let said = clauses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.contains("\n") && MemoryManagerPromise.quoted($0, in: turn.assistant) }
+        guard !said.isEmpty else { return .success(()) }
+        do {
+            if let id = turn.turnId { try await (TurnTraceContext.bus ?? .shared).flush(turnId: id) }
+            let acts = try await Self.completedActs(turn, dataRoot: work.dataRoot)
+            guard !Self.wroteSelf(acts) else { return .success(()) }
+            let mind = try await MemoryStore.selfStorage(dataRoot: work.dataRoot)
+            guard try await !mind.selfArrived(origin: SelfInMind.undertakenPrefix + work.momentID) else { return .success(()) }
+            let present = try await mind.selfInMind(persona: SelfInMind.canonical).filter { $0.document != "USER" }.map(\.text)
+            let arriving = said.filter { clause in !present.contains { $0.contains(clause) } }
+            guard !arriving.isEmpty else { return .success(()) }
+            let change = try await mind.changeSelf(document: "GROWTH", by: .agent, origin: SelfInMind.undertakenPrefix + work.momentID,
+                                                   reason: "manner_undertaken") { current in
+                arriving.reduce(current) { (body: String?, clause: String) -> String? in
+                    guard let body else { return clause + "\n" }
+                    if body.contains(clause) { return body }
+                    return body.hasSuffix("\n") ? body + "\n\(clause)\n" : body + "\n\n\(clause)\n"
+                }
+            }
+            if change.changed {
+                tracePromise("held_in_self", work: work, turn: turn, envelope: TurnEnvelope.fromPersistedMetadata(turn.envelope),
+                    reason: "\(change.arrived.count) way(s) of being the agent undertook arrived in GROWTH")
+            }
+            return .success(())
+        } catch {
+            if Self.isCancellation(error) { return .failure(Self.promiseFilingCancelled) }
+            return .failure(await promiseFailure("The way of being the agent undertook was not held: \(error.localizedDescription)",
+                work: work, owner: "MemoryStorage", cause: .memory, wait: false))
+        }
+    }
+
+    private static func wroteSelf(_ acts: [MemoryManagerAct]) -> Bool {
+        var accounts = acts.map(\.record)
+        while let account = accounts.popLast()?.objectValue {
+            if let action = account["action"]?.stringValue?.lowercased(),
+               ["persona.append", "persona.write", "persona.rest"].contains(ToolNameAliases.appAction(action) ?? action) { return true }
+            accounts.append(contentsOf: account["steps"]?.arrayValue ?? [])
+        }
+        return false
     }
 
     private func landPromisePart(_ prepared: Result<PromiseFilingPlan?, PromiseFailure>, work: PromiseWork) async -> Result<Void, PromiseFailure> {
@@ -146,6 +187,7 @@ extension AdaptiveMemoryPromoter {
         let heldTurn: Turn
         let door: LivedMomentDoor
         let moment: CognitiveLivedMoment
+        var changedTarget = false
         var matchingBasis: OwedBasis?
         var deskBasis: OwedBasis?
         var repairOperation: String { (part == .promises ? "memory.promise:" : "memory.settlement:") + momentID }
@@ -165,7 +207,6 @@ extension AdaptiveMemoryPromoter {
         let envelope: TurnEnvelope?
         let personWords: String
         let reply: String
-        let redactedQuotes: Bool
         let sources: [String]
         let store: DeskStore
         let open: [DeskItem]
@@ -277,13 +318,25 @@ extension AdaptiveMemoryPromoter {
         if let retry = saved.retryPromiseIDs, retry.isEmpty || !retry.isSubset(of: candidateIDs) {
             return .failure(await promiseFailure("The retained promise retry names no valid set of candidates.", work: work, wait: false))
         }
+        let endings = interpretation.settled ?? []
+        let settledIDs = Set(endings.map(\.id))
+        let delivered = Set(endings.compactMap { settlement -> String? in
+            if case .reply(let words) = settlement.evidence { return words }
+            return nil
+        })
         let pending = promises.indices.filter {
             let id = candidateIDs[$0]
             return !landed.contains(id) && saved.retryPromiseIDs?.contains(id) != false
+                && (promises[$0].prove == true || !delivered.contains(promises[$0].source))
         }
         guard saved.captures != nil || !pending.isEmpty || !settlements.isEmpty else {
             tracePromise("already_captured", work: work, turn: turn, envelope: envelope)
             return .success(nil)
+        }
+        func plan(_ identities: [String], _ captures: [MemoryManagerPromiseCapture]) -> PromiseFilingPlan {
+            PromiseFilingPlan(turn: turn, envelope: envelope, personWords: personWords, reply: reply,
+                sources: sources, store: store, open: open,
+                terminal: terminal, archived: archived, landed: landed, identities: identities, captures: captures)
         }
         let identities: [String]
         let captures: [MemoryManagerPromiseCapture]
@@ -291,16 +344,55 @@ extension AdaptiveMemoryPromoter {
             captures = settlements.map { .settled($0) }
             identities = []
         } else if let kept = saved.captures, let ids = saved.identities {
-            captures = kept.filter {
-                if case .settled = $0 { return false }
-                return true
+            captures = kept.compactMap { capture in
+                if case .settled = capture { return nil }
+                guard case .keep(let promise, let target?, let candidates) = capture else { return capture }
+                if settledIDs.contains(target) || terminal.contains(where: { $0.handle == target })
+                    || archived.contains(where: { $0.handle == target }) { return .ignore }
+                if case .existing(_, let revision)? = promise.binding,
+                   !open.contains(where: { $0.handle == target && $0.updatedAt == revision }),
+                   candidates.contains(where: { ids.indices.contains($0) && !landed.contains(ids[$0]) }) {
+                    work.changedTarget = true
+                    return .rejected(target: target, candidates: candidates, reason: "The reviewed Desk revision changed before filing.")
+                }
+                return capture
             }
             identities = ids
         } else {
-            identities = pending.map { candidateIDs[$0] }
-            let matched: [MemoryManagerPromiseCapture]
-            if pending.isEmpty { matched = [] }
-            else {
+            var filedTargets = Set(open.compactMap { item in
+                item.step?.promiseCaptures.contains(where: candidateIDs.contains) == true ? item.handle : nil
+            })
+            var direct: [MemoryManagerPromiseCapture] = []
+            var unresolved: [Int] = []
+            let population = MemoryManagerPromise.population(open)
+            for index in pending {
+                let promise = promises[index]
+                switch promise.binding {
+                case .existing(let id, let revision)?:
+                    if settledIDs.contains(id) || terminal.contains(where: { $0.handle == id }) || archived.contains(where: { $0.handle == id }) {
+                        direct.append(.ignore)
+                    } else if open.contains(where: { $0.handle == id && $0.updatedAt == revision }) {
+                        direct.append(.keep(promise, target: id, candidates: [index]))
+                        filedTargets.insert(id)
+                    } else {
+                        unresolved.append(index)
+                    }
+                case .new(let seen)? where seen == population:
+                    direct.append(.keep(promise, target: nil, candidates: [index]))
+                default:
+                    unresolved.append(index)
+                }
+            }
+            if unresolved.isEmpty {
+                identities = candidateIDs
+                captures = direct
+            } else {
+                if !direct.isEmpty || !filedTargets.isEmpty {
+                    let result = await landPromisePart(.success(plan(candidateIDs, direct)), work: work)
+                    if case .failure(let failure) = result { return .failure(failure) }
+                }
+                identities = unresolved.map { candidateIDs[$0] }
+                let matched: [MemoryManagerPromiseCapture]
                 guard let memoryManager else { return .failure(await promiseFailure("The promise judgment is unavailable.", work: work)) }
                 let admitted: Result<(admission: ModelAdmission, key: String), any Error>
                 do { admitted = .success(try await judgmentRoute()) } catch { admitted = .failure(error) }
@@ -309,16 +401,11 @@ extension AdaptiveMemoryPromoter {
                 do {
                     let route = try admitted.get()
                     tracePromise("matching", work: work, turn: turn, envelope: envelope)
-                    let endings = interpretation.settled ?? []
                     let closed = Self.closedByMoment(endings, turn: turn, moment: momentID, terminal: terminal, archived: archived)
-                    let proposed = try await memoryManager.capturePromises(pending.map { promises[$0] }, reply: reply,
+                    let proposed = try await memoryManager.capturePromises(unresolved.map { promises[$0] },
                         open: open, closed: closed, complaint: saved.matchingRejection, admitted: route.admission,
                         call: LLMCall(turn: heldTurn, surface: turn.surface, purpose: "memory_promise"))
                     answeredRoute = route.key
-                    let settledIDs = Set(endings.map(\.id))
-                    let filedTargets: Set<String> = saved.retryPromiseIDs == nil ? [] : Set(open.compactMap { item in
-                        item.step?.promiseCaptures.contains(where: candidateIDs.contains) == true ? item.handle : nil
-                    })
                     matched = proposed.map { capture in
                         let target: String?
                         switch capture {
@@ -358,8 +445,8 @@ extension AdaptiveMemoryPromoter {
                 }) {
                     await answered(momentID, route: answeredRoute, door: door)
                 }
+                captures = matched
             }
-            captures = matched
             saved.captures = captures
             saved.identities = identities
             saved.wait = nil
@@ -377,9 +464,7 @@ extension AdaptiveMemoryPromoter {
         guard !Task.isCancelled else {
             return .failure(Self.promiseFilingCancelled)
         }
-        return .success(PromiseFilingPlan(turn: turn, envelope: envelope, personWords: personWords, reply: reply,
-            redactedQuotes: interpretation.redactedQuotes == true, sources: sources,
-            store: store, open: open, terminal: terminal, archived: archived, landed: landed, identities: identities, captures: captures))
+        return .success(plan(identities, captures))
     }
 
     private static func closedByMoment(_ endings: [MemoryManagerSettlement], turn: CognitiveMomentTurn, moment: String,
@@ -454,8 +539,7 @@ extension AdaptiveMemoryPromoter {
                                 }
                                 let acts = try reading.get()
                                 guard settlement.outcome == .done,
-                                      let act = acts.first(where: { $0.id == actID }),
-                                      (plan.redactedQuotes ? act.digestEvidence : act).contains(source) else {
+                                      MemoryManagerAct.quoted(source, by: actID, in: acts, reply: plan.reply) else {
                                     throw ToolFailureError("The retained completed act evidence is unavailable; work stays open.", effects: .none)
                                 }
                             } catch {
@@ -474,7 +558,7 @@ extension AdaptiveMemoryPromoter {
                         if let conflict {
                             throw ToolFailureError(try conflict.refusal(entry.name).serialize(pretty: false), effects: .none)
                         }
-                        try await MyQueue.finish(entry, dropped: dropped, why: why, store: store)
+                        try await MyQueue.finish(entry, dropped: dropped, why: why, store: store, sources: sources)
                         tracePromise("settled", work: work, turn: turn, envelope: envelope, id: entry.name, reason: why, basis: settlement.evidence.basis)
                     }
                 } catch let error as MyQueue.Superseded {
@@ -487,20 +571,30 @@ extension AdaptiveMemoryPromoter {
                     _ = await promiseFailure(error.localizedDescription, work: work, owner: "MyQueue", cause: .desk, wait: false)
                 }
             case .keep(let promise, let target, let candidates):
-                guard let when = MyQueue.When(promise.when) else {
-                    return .failure(await promiseFailure("The promise has no valid time: \(promise.when).", work: work, wait: false, direction: .journal))
-                }
                 let captureIDs = candidates.compactMap { identities.indices.contains($0) ? identities[$0] : nil }
                 guard captureIDs.count == candidates.count else {
                     return .failure(await promiseFailure("The promise judgment named an unknown candidate.", work: work, wait: false, direction: .journal))
                 }
                 if captureIDs.allSatisfy(landed.contains) { continue }
+                let item = open.first { $0.handle == target }
+                let revision: String?
+                if case .existing(let id, let checked)? = promise.binding {
+                    guard id == target else {
+                        return .failure(await promiseFailure("The saved promise target changed.", work: work, wait: false, direction: .journal))
+                    }
+                    revision = checked
+                } else { revision = item?.updatedAt }
+                let condition = promise.when == "keep" ? item.flatMap(MemoryManagerPromise.keptCondition) : promise.when
+                guard let condition, let when = MyQueue.When(condition) else {
+                    return .failure(await promiseFailure("The promise has no valid time: \(promise.when).", work: work, wait: false, direction: .journal))
+                }
                 let hers = promise.prove == true && turn.originPrincipal == "person"
-                filings.append(.init(target: target,
+                filings.append(.init(target: target, expectedUpdatedAt: revision,
                     step: DeskStep(words: promise.words, when: when.stored, card: when.card, source: promise.source, peers: sources,
                         elevated: turn.elevatedSources ?? [], session: turn.sessionId,
                         origin: hers ? "self" : turn.originPrincipal,
-                        replyRoute: hers ? nil : turn.envelope, promiseCaptures: captureIDs, fileAccessCeiling: turn.fileAccessCeiling)))
+                        replyRoute: hers ? nil : turn.envelope, promiseCaptures: captureIDs, fileAccessCeiling: turn.fileAccessCeiling,
+                        turn: turn.turnId, sourceSession: turn.sessionId)))
             }
         }
         return .success((filings, failure))
@@ -571,8 +665,15 @@ extension AdaptiveMemoryPromoter {
         }
         if !rejections.isEmpty {
             let words = rejections.joined(separator: " ")
-            let failure = await promiseFailure(words, work: work, owner: "MemoryManagerPromise", cause: .provider, wait: false)
+            let failure = await promiseFailure(words, work: work, owner: "MemoryManagerPromise",
+                cause: work.changedTarget ? .desk : .provider, wait: false)
             let door = work.door
+            if work.changedTarget {
+                let retry = RecoveryCheckpoint(retryPromiseIDs: retryIDs)
+                do { try await settle { try await self.keepCheckpoint(momentID, retry, door: door) } }
+                catch { oweRecoveryRepair(momentID, cause: error.localizedDescription, door: door) }
+                return .failure(failure)
+            }
             let basis: OwedBasis?
             if let matchingBasis = work.matchingBasis { basis = matchingBasis }
             else { basis = await readBasis(work.moment, cause: .provider, door: door) }

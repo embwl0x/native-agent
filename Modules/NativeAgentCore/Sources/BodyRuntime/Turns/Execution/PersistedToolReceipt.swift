@@ -30,6 +30,23 @@ extension TurnEngine {
 }
 
 enum PersistedToolReceipt {
+    nonisolated static func isNerveRefusal(_ value: JSONValue) -> Bool {
+        let fields = value.objectValue
+        let reason = fields?["reason"] ?? fields?["evidence"]?.objectValue?["reason"]
+        return reason == .string("turn_nerve")
+    }
+
+    static func asksJudgment(_ value: JSONValue?) -> Bool {
+        judgmentRequest(value) != nil
+    }
+
+    static func judgmentRequest(_ value: JSONValue?) -> JSONValue? {
+        let fields = value?.objectValue
+        let returned = fields?["returned"]?.objectValue ?? fields?["result"]?.objectValue?["returned"]?.objectValue
+        guard let needs = returned?["needs_me"], needs != .null, needs != .bool(false) else { return nil }
+        return needs
+    }
+
     static func project(tool: String, value: JSONValue, json: String, maximumCharacters: Int) -> String? {
         guard json.count > maximumCharacters else { return nil }
         let reply = ToolResult(value)
@@ -122,6 +139,18 @@ enum PersistedToolReceipt {
             }
             fields["bounded_fields"] = .array(omitted.map(JSONValue.string))
         }
+        func asked(_ value: JSONValue?) -> String? {
+            guard let needs = Self.judgmentRequest(value),
+                  let text = needs.stringValue ?? (try? needs.serialize(pretty: false)) else { return nil }
+            return String(ChatSecretRedactor.redactText(text).prefix(300))
+        }
+        var asks = asked(.object(original)).map { [$0] } ?? []
+        for key in ["receipts", "calls", "steps", "results"] {
+            for (index, step) in (original[key]?.arrayValue ?? []).enumerated() {
+                if let ask = asked(step) { asks.append("step \(index + 1): " + ask) }
+            }
+        }
+        if !asks.isEmpty { fields["asked_for_judgment_then"] = .string(String(asks.joined(separator: " | ").prefix(600))) }
         var previewLimit = max(0, maximumCharacters / 2)
         while true {
             fields["preview"] = .string(String(ChatSecretRedactor.redactText(String(json.prefix(previewLimit + 512))).prefix(previewLimit)))

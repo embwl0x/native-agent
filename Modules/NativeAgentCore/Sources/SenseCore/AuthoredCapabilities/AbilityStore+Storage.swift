@@ -133,10 +133,14 @@ extension AbilityStore {
     }
 
     func readFile(id: String, slot: Slot) throws -> File? {
-        _ = try Self.fileName(id: id, slot: slot, pathExtension: "js")
+        try readFiles(id: id) { try $0(slot) }
+    }
+
+    func readFiles<T>(id: String, _ select: (_ file: (Slot) throws -> File?) throws -> T) throws -> T {
+        _ = try Self.fileName(id: id, slot: .current, pathExtension: "js")
         while true {
             let reading = try fileSnapshot()
-            do { return try reading.value.file(id: id, slot: slot, in: self) }
+            do { return try select { try reading.value.file(id: id, slot: $0, in: self) } }
             catch {
                 if try folderRevision() == reading.revision { throw error }
             }
@@ -169,7 +173,6 @@ extension AbilityStore {
         let current: [File]
         let selected: [File]
         let retained: [Slot: [String: File]]
-        let guidanceExclusions: Set<String>
         let partRows: [String: Projection<RecordProjection>]
         let registries = Dictionary(uniqueKeysWithValues: ([Kind?.none] + Kind.allCases.map(Optional.some)).map {
             ($0, Projection<Registry>())
@@ -217,13 +220,10 @@ extension AbilityStore {
             let proposals = inventory.files.filter { $0.slot == .next && !ids.contains($0.file.id.lowercased()) }.map(\.file)
             let selected = (current + proposals).sorted { $0.id < $1.id }
             return FileSnapshot(inventory: inventory, current: current, selected: selected, retained: retained,
-                guidanceExclusions: Set(selected.filter { $0.kind == .part }.map { $0.id.lowercased() }),
                 partRows: Dictionary(uniqueKeysWithValues: selected.filter { $0.kind == .part && Self.isPublished($0) }
                     .map { ($0.id, Projection<RecordProjection>()) }))
         }
     }
-
-    package func guidanceExclusions() throws -> Set<String> { try fileSnapshot().value.guidanceExclusions }
 
     private func allFiles(_ stamps: [EntryStamp]) throws -> Inventory {
         try Self.checkPath(root)

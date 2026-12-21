@@ -75,31 +75,14 @@ public actor ChatTurnSteering {
     }
 
     private var pending: [String: [Offer]] = [:]
-    enum WaitingArrival: Sendable {
-        case personMessage, cardAnswer, message
-
-        var subject: String {
-            switch self {
-            case .personMessage: "message from the user"
-            case .cardAnswer: "card answer"
-            case .message: "message"
-            }
-        }
-    }
-
-    private struct Pending: Sendable {
-        let boundary: Bool
-        let arrival: WaitingArrival?
-    }
-    nonisolated private static let pendingSessions = Mutex<[String: Pending]>([:])
     nonisolated public static func hasPending(_ sessionId: String) -> Bool {
-        pendingSessions.withLock { $0[sessionId]?.boundary == true }
+        WaitingArrival.hasBoundary(in: sessionId)
     }
     nonisolated public static func hasPersonWaiting(_ sessionId: String) -> Bool {
-        waitingArrival(sessionId) != nil
+        WaitingArrival.blocking(in: sessionId) != nil
     }
     nonisolated static func waitingArrival(_ sessionId: String) -> WaitingArrival? {
-        pendingSessions.withLock { $0[sessionId]?.arrival }
+        WaitingArrival.blocking(in: sessionId)
     }
     func waitingArrival(in sessionId: String) -> WaitingArrival? {
         guard let turn = open[sessionId] else { return nil }
@@ -107,12 +90,7 @@ public actor ChatTurnSteering {
     }
     private func syncPendingFlag(_ sessionId: String) {
         let readable = open[sessionId].map { turn in pending[sessionId]?.filter(turn.takes) ?? [] } ?? []
-        let boundary = !readable.isEmpty
-        let arrival = readable.first(where: \.blocksUnstarted)?.arrivalKind
-        Self.pendingSessions.withLock {
-            if boundary { $0[sessionId] = Pending(boundary: boundary, arrival: arrival) }
-            else { $0.removeValue(forKey: sessionId) }
-        }
+        WaitingArrival.publish(boundary: !readable.isEmpty, blocking: readable.first(where: \.blocksUnstarted)?.arrivalKind, in: sessionId)
     }
     private var reserved: [String: [Offer]] = [:]
     private var replayed: [String: Set<String>] = [:]

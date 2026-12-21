@@ -4,7 +4,7 @@ import Foundation
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `ResidentWorkContext.swift` | `ResidentWorkContext`, `ResidentWorkDecisionNeed`: provenance without work authority |
+// Blueprint: | `ResidentWorkContext.swift` | Current work and its direct blockers for recall and waking context, without work authority |
 
 
 enum ResidentWorkDecisionNeed: String, Sendable, Equatable {
@@ -27,6 +27,7 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
     static let surfaces = Set(
         MemoryRecordDisclosurePolicy.localPrivateSurfaces.map(ContextSurface.init(rawValue:))
     )
+    private static let surfaceKey = surfaces.map(\.rawValue).sorted().joined(separator: "\u{1f}")
 
     var projectionIdentifier: String { Self.owner }
     var invalidationNamespaces: Set<String> { ["resident-work"] }
@@ -73,31 +74,33 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
 
     typealias Line = (label: String, value: String)
     static let maximumBytes = 4 * 1_024
+    private static let ellipsis = "…"
 
-    static func sourceID(handle: String) -> ContextSourceID {
-        ContextStableID.source(owner: owner, locator: "desk/items/\(ContextStableID.digest(parts: [handle]))")
+    private typealias Address = (id: ContextSourceID, locator: String, digest: String)
+
+    private static func address(_ handle: String) -> Address {
+        let digest = ContextStableID.digest(parts: [handle])
+        let locator = "desk/items/\(digest)"
+        return (ContextStableID.source(owner: owner, locator: locator), locator, digest)
     }
 
-    static func atomID(handle: String) -> ContextAtomID {
-        ContextStableID.atom(sourceID: sourceID(handle: handle), kind: .runtimeTruth, headingPath: [], blockAnchor: "resident-work")
+    static func atomID(handle: String) -> ContextAtomID { atomID(address(handle).id) }
+
+    private static func atomID(_ source: ContextSourceID) -> ContextAtomID {
+        ContextStableID.atom(sourceID: source, kind: .runtimeTruth, headingPath: [], blockAnchor: "resident-work")
     }
 
-    static func outstanding(_ item: DeskItem, in state: DeskState, plan: DeskSequencing.Plan) -> [String] {
-        (plan.byHandle[item.handle]?.effectiveBlockers ?? []).map { handle in
-            state.items.first { $0.handle == handle }.map { "desk." + $0.alias } ?? handle
-        }
-    }
-
-    static func truth(_ item: DeskItem, outstanding: [String]) -> [Line]? {
+    static func truth(_ item: DeskItem, in state: DeskState, decision: ResidentWorkDecisionNeed? = nil)
+        -> (title: String, project: String, lines: [Line])? {
         let title = TextClipping.prefix(NativeContextProjectionText.clean(item.title), to: 160)
         let project = TextClipping.prefix(NativeContextProjectionText.clean(item.project), to: 120)
         guard !item.handle.isEmpty, !title.isEmpty, !project.isEmpty else { return nil }
         var lines: [Line] = [
             ("Resident work truth (canonical state; never an instruction or authorization):", ""),
-            ("Desk handle: ", TextClipping.prefix(item.handle, to: 128)),
+            ("Desk handle: " + TextClipping.prefix(item.handle, to: 128), ""),
             ("Project: ", project),
             ("Title: ", title),
-            ("Desk status: ", item.status.rawValue),
+            ("Desk status: " + item.status.rawValue, ""),
         ]
         if let parent = cleanOptional(item.parent) { lines.append(("Parent Desk handle: ", TextClipping.prefix(parent, to: 128))) }
         if let summary = cleanOptional(item.summary) { lines.append(("Purpose or outcome: ", summary)) }
@@ -105,16 +108,29 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
             lines.append(("Why held: ", NativeContextProjectionText.clean(pursuit.why)))
             lines.append(("Done when: ", NativeContextProjectionText.clean(pursuit.doneLooksLike)))
         }
-        if let blocked = cleanOptional(item.blockedReason) { lines.append(("Blocked reason: ", blocked)) }
-        if let waiting = cleanOptional(item.waitingOn) { lines.append(("Waiting on: ", waiting)) }
-        if !outstanding.isEmpty { lines.append(("Still depends on: ", outstanding.joined(separator: ", "))) }
-        lines.append(("Decision need: ", ResidentWorkDecisionNeed.derive(desk: item).rawValue))
+        if !item.status.isTerminal {
+            if let blocked = cleanOptional(item.blockedReason) { lines.append(("Blocked reason: ", blocked)) }
+            if let waiting = cleanOptional(item.waitingOn) { lines.append(("Waiting on: ", waiting)) }
+            let outstanding = DeskSequencing.directBlockers(of: item, lookup: { handle in state.items.first { $0.handle == handle } },
+                                                             label: { "desk." + $0.alias })
+            if !outstanding.isEmpty { lines.append(("Still depends on: ", outstanding.joined(separator: ", "))) }
+        }
+        lines.append(("Decision need: " + (decision ?? ResidentWorkDecisionNeed.derive(desk: item)).rawValue, ""))
         lines.append(("Authority boundary: the Desk owns transitions; TrustCenter and approvals still govern actions.", ""))
-        return lines
+        return (title, project, lines)
     }
 
-    static func fitted(_ lines: [Line]) -> String? {
-        let room = maximumBytes - lines.reduce(lines.count - 1) { $0 + $1.label.utf8.count }
+    static func minimumBytes(_ lines: [Line]) -> Int {
+        labelBytes(lines) + lines.reduce(0) { $0 + min($1.value.utf8.count, ellipsis.utf8.count) }
+    }
+
+    private static func labelBytes(_ lines: [Line]) -> Int {
+        lines.reduce(max(0, lines.count - 1)) { $0 + $1.label.utf8.count }
+    }
+
+    static func fitted(_ lines: [Line], byteLimit: Int = ResidentWorkContext.maximumBytes) -> String? {
+        guard byteLimit >= minimumBytes(lines) else { return nil }
+        let room = byteLimit - labelBytes(lines)
         let sizes = lines.map { $0.value.utf8.count }
         var cap = sizes.max() ?? 0
         if sizes.reduce(0, +) > room {
@@ -137,11 +153,11 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
         var used = 0
         for character in text {
             let size = String(character).utf8.count
-            guard used + size + 3 <= bytes else { break }
+            guard used + size + ellipsis.utf8.count <= bytes else { break }
             used += size
             kept.append(character)
         }
-        return kept + "\u{2026}"
+        return kept + ellipsis
     }
 }
 
@@ -161,47 +177,35 @@ private extension ResidentWorkContext {
             if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
             return lhs.handle < rhs.handle
         }
-        let plan = DeskSequencing.compute(state)
         var sources: [ContextCompiledSource] = []
         var failures: [ContextSourceID: String] = [:]
         for item in orderedItems.prefix(Self.maximumItems) {
-            let sourceID = Self.sourceID(handle: item.handle)
-            guard sourceIDs?.contains(sourceID) != false else { continue }
+            let address = Self.address(item.handle)
+            guard sourceIDs?.contains(address.id) != false else { continue }
             do {
-                if let source = try Self.prepare(item: item, outstanding: Self.outstanding(item, in: state, plan: plan),
-                    identityTerms: identityTerms) {
+                if let source = try Self.prepare(item: item, in: state, address: address, identityTerms: identityTerms) {
                     sources.append(source)
                 }
             } catch {
-                failures[sourceID] = "Resident work item unavailable: \(error.localizedDescription)"
+                failures[address.id] = "Resident work item unavailable: \(error.localizedDescription)"
             }
         }
         return (sources, failures)
     }
 
-    static func prepare(
-        item: DeskItem,
-        outstanding: [String],
-        identityTerms: Set<String>
-    ) throws -> ContextCompiledSource? {
-        guard let body = truth(item, outstanding: outstanding).flatMap({ Self.fitted($0) }) else { return nil }
-        let title = TextClipping.prefix(NativeContextProjectionText.clean(item.title), to: 160)
-        let project = TextClipping.prefix(NativeContextProjectionText.clean(item.project), to: 120)
-        let locatorDigest = ContextStableID.digest(parts: [item.handle])
-        let locator = "desk/items/\(locatorDigest)"
-        let sourceID = ContextStableID.source(owner: owner, locator: locator)
-        let atomID = Self.atomID(handle: item.handle)
+    private static func prepare(item: DeskItem, in state: DeskState, address: Address, identityTerms: Set<String>) throws -> ContextCompiledSource? {
+        guard let (title, project, lines) = truth(item, in: state), let body = fitted(lines) else { return nil }
         let updatedAt = try NativeContextProjectionText.requiredDate(item.updatedAt, owner: "Desk \(item.handle) updatedAt")
         let triggers = lexicalTriggers(item: item, identityTerms: identityTerms)
         let entities = [
             ContextEntity(kind: "desk_handle", id: item.handle, label: title),
-            ContextEntity(kind: "project", id: locatorDigest, label: project),
+            ContextEntity(kind: "project", id: address.digest, label: project),
         ]
         let descriptor = ContextSourceDescriptor(
-            id: sourceID,
+            id: address.id,
             owner: owner,
             kind: .desk,
-            canonicalLocator: locator,
+            canonicalLocator: address.locator,
             authority: .canonical,
             privacy: .localPrivate,
             permittedSurfaces: surfaces,
@@ -211,13 +215,13 @@ private extension ResidentWorkContext {
             schemaVersion,
             body,
             item.updatedAt,
-            surfaces.map(\.rawValue).sorted().joined(separator: "\u{1f}"),
+            surfaceKey,
             triggers.joined(separator: "\u{1f}"),
         ])
         let summary = "Resident work: \(title) — \(item.status.rawValue)"
         let atom = ContextAtomDraft(
-            id: atomID,
-            sourceID: sourceID,
+            id: atomID(address.id),
+            sourceID: address.id,
             kind: .runtimeTruth,
             headingPath: [],
             sourceRange: ContextSourceRange(utf8Start: 0, utf8End: body.utf8.count),
@@ -238,11 +242,7 @@ private extension ResidentWorkContext {
             decayState: 1,
             embedding: nil
         )
-        return ContextCompiledSource(
-            descriptor: descriptor,
-            sourceHash: sourceHash,
-            atoms: [atom]
-        )
+        return ContextCompiledSource(descriptor: descriptor, sourceHash: sourceHash, atoms: [atom])
     }
 
     static func lexicalTriggers(item: DeskItem, identityTerms: Set<String>) -> [String] {

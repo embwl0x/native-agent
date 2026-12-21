@@ -70,7 +70,7 @@ daemon/*.bak.*
 .idea/
 .vscode/
 
-# Personal persona identity stays private; clean templates are committed.
+# Personal persona identity stays private.
 persona/SOUL.md
 persona/USER.md
 persona/VOICE.md
@@ -86,8 +86,8 @@ persona/*.bak.*
 persona/*/*.bak
 persona/*/*.bak.*
 persona/*/workspace/
-# Agent-specific skill bodies are private persona content.
-persona/skills/bodies/agent-*.md
+# The retired guidance bodies folder stays out of the repository.
+persona/skills/bodies/
 # Agent inbox logs, worker reports and proofs stay private.
 docs/agent_inbox/
 # Keep every persona's identity files private.

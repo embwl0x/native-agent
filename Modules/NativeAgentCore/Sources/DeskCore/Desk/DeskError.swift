@@ -11,7 +11,7 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
     case nonTerminalStatusRefusedTerminalAncestor(handle: String, ancestorHandle: String)
     case directArchiveRequiresGuardedPath(handle: String)
     case queueCreationRequiresQueuePath
-    case pursuitCapReached(openCount: Int)
+    case pursuitCapReached(open: [String])
     case pursuitCareCanceled(handle: String)
     case pursuitFieldMissing(reason: String)
     case pursuitDossierInvalid(reason: String)
@@ -40,7 +40,7 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
 
     public static let repairAction = "desk.repair"
     public static let repairInstruction = "Call desk.repair to recover the readable Desk records."
-    public static let backupInstruction = "The user can quit NativeAgent, move the current desk folder aside, and use Finder to copy data/desk from a verified iCloud Drive → NativeAgent-Backups snapshot into the active data root before reopening NativeAgent."
+    public static let backupInstruction = "Use a verified iCloud Drive → NativeAgent-Backups snapshot. If it contains snapshot.aar, extract it to a new local folder first. Quit NativeAgent, move the current desk folder aside, copy data/desk into the active data root and reopen NativeAgent."
 
     public var needsJournalRepair: Bool {
         switch self {
@@ -65,8 +65,9 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
             return "desk: cannot append archive op directly for \(handle)"
         case .queueCreationRequiresQueuePath:
             return "desk: use queue.add to add a step to my queue so its readiness and origin are preserved"
-        case .pursuitCapReached(let openCount):
-            return "desk: cap reached — \(openCount) open self-pursuits already (max 2); close or abandon one before opening or reopening another"
+        case .pursuitCapReached(let open):
+            return "desk: cap reached — \(open.count) open self-pursuits already (max \(DeskStore.maxOpenAgentPursuits)): "
+                + open.joined(separator: ", ") + "; close or abandon one before opening or reopening another"
         case .pursuitCareCanceled(let handle):
             return "desk: \(handle), a pursuit of this care, was canceled (the user's veto or let go); a canceled care is not taken up again"
         case .pursuitFieldMissing(let reason):

@@ -4,7 +4,7 @@ import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
 import SenseCore
-// Blueprint: | `AgentScreen+Names.swift` | Persist durable workspace slugs and stable numbering |
+// Blueprint: | `AgentScreen+Names.swift` | Persist workspace slugs and stable numbers, resolving item aliases once per page and retaining titles with their numbers |
 
 extension AgentScreen {
     struct NameBook: Codable, Equatable {
@@ -47,30 +47,30 @@ extension AgentScreen {
             }
         }
 
-        mutating func number(_ kind: String, id: String, title: String? = nil, existing: () -> Set<String>) throws -> Int {
-            func retainedNumber() -> Int? {
-                if let n = numbers[kind]?[id] { return n }
-                guard kind.hasPrefix("item."), let locator = AgentScreen.recordIdentity(id) else { return nil }
-                return numbers[kind]?.filter { AgentScreen.recordIdentity($0.key) == locator }.map(\.value).min()
-            }
-            if let n = retainedNumber() {
-                if let title {
-                    titles = titles ?? [:]
-                    titles?[kind + ":" + String(n)] = title
-                    if let locator = AgentScreen.recordIdentity(id) {
-                        for (key, alias) in numbers[kind] ?? [:] where AgentScreen.recordIdentity(key) == locator {
-                            titles?[kind + ":" + String(alias)] = title
-                        }
-                    }
-                }
-                return n
-            }
+        private mutating func allocate(_ kind: String, id: String) throws -> Int {
             let n = next[kind] ?? 1
             let (following, overflow) = n.addingReportingOverflow(1)
             guard n > 0, !overflow else { throw NameFailure("The \(kind) name counter is exhausted") }
             numbers[kind, default: [:]][id] = n
             next[kind] = following
-            if let title { titles = titles ?? [:]; titles?[kind + ":" + String(n)] = title }
+            return n
+        }
+
+        private mutating func setTitle(_ title: String, kind: String, number: Int) {
+            let key = kind + ":" + String(number)
+            guard titles?[key] != title else { return }
+            if titles == nil { titles = [:] }
+            titles?[key] = title
+        }
+
+        mutating func number(_ kind: String, id: String, title: String? = nil, existing: () -> Set<String>) throws -> Int {
+            if kind.hasPrefix("item.") { return try itemNumbers([(kind, id, title)], existing: existing)[0] }
+            if let n = numbers[kind]?[id] {
+                if let title { setTitle(title, kind: kind, number: n) }
+                return n
+            }
+            let n = try allocate(kind, id: id)
+            if let title { setTitle(title, kind: kind, number: n) }
             if let row = numbers[kind], row.count > 200 {
                 let keep = existing().union([id])
                 numbers[kind] = row.filter { entry in
@@ -78,6 +78,62 @@ extension AgentScreen {
                 }
             }
             return n
+        }
+
+        mutating func itemNumbers(_ items: [(kind: String, id: String, title: String?)], existing: () -> Set<String> = { [] }) throws -> [Int] {
+            var identities: [String: String] = [:]
+            func identity(_ key: String) -> String {
+                if let found = identities[key] { return found }
+                let locator = AgentScreen.recordIdentity(key) ?? key
+                identities[key] = locator
+                return locator
+            }
+            var aliases: [String: [String: [Int]]] = [:]
+            var pinned: [String: Set<Int>] = [:]
+            var latest: [String: Int] = [:]
+            let result = try items.map { item -> Int in
+                let (kind, id, title) = item
+                if aliases[kind] == nil {
+                    var row: [String: [Int]] = [:]
+                    for (key, n) in numbers[kind] ?? [:] { row[identity(key), default: []].append(n) }
+                    aliases[kind] = row
+                }
+                let locator = identity(id)
+                var matches = aliases[kind]?[locator] ?? []
+                let n: Int
+                if let retained = numbers[kind]?[id] ?? matches.min() { n = retained }
+                else {
+                    n = try allocate(kind, id: id)
+                    matches = [n]
+                    aliases[kind]?[locator] = matches
+                    latest[kind] = n
+                }
+                pinned[kind, default: []].formUnion(matches)
+                if let title {
+                    for alias in matches { setTitle(title, kind: kind, number: alias) }
+                }
+                return n
+            }
+            for (kind, n) in latest {
+                guard let row = numbers[kind], row.count > 200 else { continue }
+                let keep = existing()
+                numbers[kind] = row.filter { key, number in
+                    number > n - 200 || pinned[kind]?.contains(number) == true || keep.contains(key) || keep.contains(identity(key))
+                }
+            }
+            return result
+        }
+
+        mutating func retireItemTitles() {
+            guard let saved = titles else { return }
+            let live = numbers.filter { $0.key.hasPrefix("item.") }.mapValues { Set($0.values) }
+            for key in saved.keys where key.hasPrefix("item.") {
+                guard let split = key.lastIndex(of: ":"), let n = Int(key[key.index(after: split)...]), n > 0 else { continue }
+                let kind = String(key[..<split])
+                guard key == kind + ":" + String(n), let retained = live[kind], let counter = next[kind],
+                      n < counter, !retained.contains(n) else { continue }
+                titles?.removeValue(forKey: key)
+            }
         }
 
         func id(_ kind: String, _ n: Int) -> String? { numbers[kind]?.first { $0.value == n }?.key }
@@ -110,6 +166,7 @@ extension AgentScreen {
             var book = old
             let result = try body(&book)
             if book != old, !workspace.previewing {
+                book.retireItemTitles()
                 do {
                     try DurableFiles.writeDataAtomicDurable(encodeNames(book), to: url)
                     AgentMemo.shared.put(key, book, stamp: [stamp(url)])

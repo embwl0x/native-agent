@@ -33,8 +33,9 @@ extension CognitiveSubstrate {
         var standing: [UUID: [UUID: Double]] = [:]
         for care in ordered {
             let others = ordered.filter { $0.id != care.id }
+            let comparison = VectorMath.CosineQuery(vectors[care.id])
             let scores = Dictionary(uniqueKeysWithValues: others.map {
-                ($0.id, VectorMath.cosine(vectors[care.id], vectors[$0.id]))
+                ($0.id, comparison.score(vectors[$0.id]))
             })
             standing[care.id] = Dictionary(uniqueKeysWithValues: Self.careMeaningStanding(scores, among: others)
                 .filter { Set($0.care.with) == Set(care.with) }.map { ($0.care.id, $0.deviation) })

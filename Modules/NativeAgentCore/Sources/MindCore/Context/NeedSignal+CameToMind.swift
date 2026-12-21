@@ -17,6 +17,7 @@ extension NeedSignal {
             secretBearingAtomIDs: secretBearingAtomIDs,
             queryEmbedding: embedding.values,
             alternateQueryEmbedding: embedding.alternateValues,
+            participantNames: embedding.participants,
             queryEmbeddingModelFingerprint: embedding.modelFingerprint,
             queryEmbeddingModelID: embedding.modelID,
             availableGenerationID: availableGenerationID,

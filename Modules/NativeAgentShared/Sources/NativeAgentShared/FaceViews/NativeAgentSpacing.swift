@@ -11,5 +11,5 @@ public enum NativeAgentSpacing {
     public static let section: CGFloat = 28
     public static let pageTop: CGFloat = 36
     public static let eyebrowGap: CGFloat = 10
-    public static let chatRoomWidth: CGFloat = 740
+    public static let chatRoomWidth: CGFloat = 632
 }

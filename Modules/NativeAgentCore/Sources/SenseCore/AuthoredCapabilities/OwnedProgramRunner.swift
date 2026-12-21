@@ -418,7 +418,8 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             [fields[key], inner[key]].lazy.compactMap { $0?.scalarText }
                 .first { !$0.isEmpty } ?? ""
         }
-        let detail = String([text("detail"), text("message")].first { !$0.isEmpty }?.prefix(400) ?? "")
+        let said = text("text").split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        let detail = String([text("detail"), text("message"), said].first { !$0.isEmpty }?.prefix(400) ?? "")
         let waiting = text("not_run_status")
         let evidence = host.evidence(receipt)
         let innerEvidence = host.evidence(fields["result"] ?? .null)
@@ -441,6 +442,9 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             }
             guard strict, let fault = strictFault(fields, write: write, host: host, outer: evidence) else { return (.ok, "", detail) }
             return (.unclear, fault, detail.isEmpty ? "Its receipt is not a clear success (\(fault))." : detail)
+        }
+        if !strict, evidence.verdict == .unconfirmed {
+            return (.unconfirmed, "outcome_unknown", detail.isEmpty ? "The call ran and its effect is unconfirmed." : detail)
         }
         let reason = [text("reason"), text("failure_code")].first { !$0.isEmpty && !$0.contains(" ") } ?? "failed"
         return (host.floorReasons.contains(reason) ? .stop : .failed, reason, detail)

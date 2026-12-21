@@ -249,6 +249,12 @@ extension MyQueue {
         public var completedCards: Set<String>
         public var occurrence: @Sendable (_ step: DeskStep, _ now: Date) -> Date?
         public var presence: @Sendable () -> (here: Bool, since: Date)?
+        package var pursuitReturns: [String: PursuitReturn] = [:]
+        package var latestOccurrences: [String: String] = [:]
+
+        package func lastMoment(_ subject: String) -> Date? {
+            latestOccurrences[subject].flatMap(MyQueueCarried.occurrenceDate)
+        }
 
         public init(now: Date, completedCards: Set<String>,
                     occurrence: @escaping @Sendable (_ step: DeskStep, _ now: Date) -> Date? = { _, _ in nil },

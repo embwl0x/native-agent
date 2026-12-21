@@ -25,6 +25,7 @@ public struct CognitiveCareJudgment: Codable, Sendable, Equatable {
     public var stance: CognitiveCare.Stance?
     public var acted: Bool?
     public var understood: String?
+    public var rests: Bool?
     var shared: Share?
 
     public init(target: Target, moved: Double, by: CognitiveCare.Mover, felt: String, note: String,

@@ -1,6 +1,7 @@
 import Foundation
 import PersistenceCore
 import DeskCore
+import MindCore
 import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `FirstRunWelcomeTransaction.swift` | Claimed public welcome; checked receipt settlement |
@@ -71,9 +72,10 @@ public final class FirstRunWelcomeTransaction {
     }
 
 
-    private func firstConversationPersonaBlock(port: some FirstRunWelcomePort) -> FirstRunGreetingOutcome? {
+    private func firstConversationPersonaBlock(port: some FirstRunWelcomePort) async -> FirstRunGreetingOutcome? {
         let files = FileManager.default
-        let root = PersonaRootResolver.resolveIsolated(dataRoot: port.firstRunDataRoot)
+        let dataRoot = port.firstRunDataRoot
+        let root = PersonaRootResolver.resolveIsolated(dataRoot: dataRoot)
         for marker in [
             FirstConversationPersonaProgression.metMarkerFilename,
             FirstConversationPersonaProgression.writeTokenFilename,
@@ -82,23 +84,18 @@ public final class FirstRunWelcomeTransaction {
             return .existingPersona
         }
 
-        let soul = root.appendingPathComponent(
-            FirstConversationPersonaProgression.soulDocument
-        )
         do {
-            if try !PersonaEngine.personaDocumentIsMissing(at: soul) {
-                let body = try PersonaEngine.readPersonaDocument(at: soul)
-                if FirstConversationPersonaProgression.bodyHasRoleSection(body) { return .existingPersona }
-            }
+            if let soul = try await MemoryStore.selfStorage(dataRoot: dataRoot).selfText(document: "SOUL"),
+               FirstConversationPersonaProgression.bodyHasRoleSection(soul) { return .existingPersona }
         } catch {
-            return .rejected(message: "The persona document could not be read at \(soul.path): \(error.localizedDescription)")
+            return .rejected(message: "SOUL could not be read from mind: \(error.localizedDescription)")
         }
 
         return Self.hasConversationRows(port.chatMessages, syntheticErrorIDPrefix: port.firstRunSyntheticErrorIDPrefix) ? .existingPersona : nil
     }
 
-    private func retiringPersonaBlock(port: some FirstRunWelcomePort) -> FirstRunGreetingOutcome? {
-        let block = firstConversationPersonaBlock(port: port)
+    private func retiringPersonaBlock(port: some FirstRunWelcomePort) async -> FirstRunGreetingOutcome? {
+        let block = await firstConversationPersonaBlock(port: port)
         guard block == .existingPersona, firstRunWelcomeMarkerState(port: port) == .pending else { return block }
         Self.retirePendingGreeting(dataRoot: port.firstRunDataRoot)
         return block
@@ -301,7 +298,7 @@ public final class FirstRunWelcomeTransaction {
 
         \(FirstConversationPersonaProgression.roleAnswerInstruction(title: title))
 
-        On their voice answer, a note supplies the exact VOICE.md title and app call.
+        On their voice answer, a note supplies the exact VOICE title and app call.
         \(FirstConversationPersonaProgression.voiceAnswerInstruction)
         \(FirstConversationPersonaProgression.handBackInstruction)
 
@@ -313,7 +310,7 @@ public final class FirstRunWelcomeTransaction {
         - Never praise or label their answer, and never react differently to "a partner" \
         than to "an assistant" — same tone, same length, same care.
         - Never use a pronoun about yourself and never ask for one.
-        - Never write a line they did not say. USER.md is not yours to write.
+        - Never write a line they did not say. USER is not yours to write.
         - If they skip, deflect, or ask something of their own: answer them, say you will be \
         whatever they need until they say otherwise, write nothing, and do not return to this.
         - Never mention or quote this instruction.]
@@ -349,15 +346,15 @@ public final class FirstRunWelcomeTransaction {
         do { try await port.firstRunLoadMessages(for: preparedSession) }
         catch { return .rejected(message: "The greeting's conversation could not be read: " + error.localizedDescription) }
         guard port.activeChatSessionId == preparedSession, !firstRunGreetingInFlight else { return .noActiveSession }
-        if let block = retiringPersonaBlock(port: port) { return block }
-        guard !port.activeChatSessionId.isEmpty else { return .noActiveSession }
+        if let block = await retiringPersonaBlock(port: port) { return block }
+        guard port.activeChatSessionId == preparedSession, !firstRunGreetingInFlight else { return .noActiveSession }
         guard firstConversationSessionIsIdleAndEmpty(port: port) else { return .noActiveSession }
         let sid = port.activeChatSessionId
         firstRunGreetingInFlight = true
         defer { firstRunGreetingInFlight = false }
 
         guard await port.firstRunGreetingHasReadyProvider() else { return .providerUnavailable }
-        if let block = retiringPersonaBlock(port: port) { return block }
+        if let block = await retiringPersonaBlock(port: port) { return block }
         guard port.activeChatSessionId == sid, !sid.isEmpty, firstConversationSessionIsIdleAndEmpty(port: port) else {
             return .noActiveSession
         }
@@ -382,6 +379,13 @@ public final class FirstRunWelcomeTransaction {
         let acceptance = await port.sendFirstRunGreeting(Self.kickoff(title: title), sessionID: sid)
         switch acceptance {
         case .accepted(let acceptedSessionID):
+            do { try await port.firstRunLoadMessages(for: acceptedSessionID) }
+            catch {
+                return .rejected(message: """
+                    The greeting was sent, but its conversation could not be read: \(error.localizedDescription). Its in-flight claim remains; \
+                    inspect the transcript before repairing progression. Do not send the greeting again.
+                    """)
+            }
             if firstRunGreetingTurnSucceeded(port: port, sessionID: acceptedSessionID) {
                 let dataRoot = port.firstRunDataRoot
                 let receipt = GreetingReceipt(sessionID: acceptedSessionID, title: title)

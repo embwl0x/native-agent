@@ -18,8 +18,7 @@ extension MaintenanceBackgroundWork {
         return DoctorAutoRunLoop(
             interval: interval,
             configuration: config,
-            runChecks: { try await port.runAutoDoctor(checks: checks, dataRoot: dataRoot) },
-            storage: { dataRoot.appendingPathComponent("doctor", isDirectory: true) }
+            runAndPersist: { try await port.runAutoDoctor(checks: checks, dataRoot: dataRoot) }
         )
     }
 

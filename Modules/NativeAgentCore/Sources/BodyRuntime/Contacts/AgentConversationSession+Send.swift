@@ -14,6 +14,7 @@ extension AgentConversationSession {
         reservation: String?, continuingTurn: Turn?, waitSeconds: Int, late: Bool, perform: @escaping Dispatch) async throws -> JSONValue {
         var args = args
         var previous = previous
+        let resend = reservation == nil ? turn.userInitiatedSend?.replacement(for: args) : nil
         if let row = previous, row.phase == "waiting", !fresh, reservation == nil, !backgroundSend(row),
            !row.automaticRead, row.readInput != nil {
             let refreshed = try await refresh(turn: turn, mac: mac, conversation: conversation, row, store: store, input: args, perform: perform)
@@ -31,6 +32,7 @@ extension AgentConversationSession {
                 dataRoot: dataRoot) {
                 if let queued = try queue(turn: turn, mac: mac, conversation: conversation, workspace: workspace, behind: row, name: name, peer: peer,
                     args: args, expectsReply: expectsValue, scope: scope, surface: surface, dataRoot: dataRoot, continuingTurn: continuingTurn,
+                    resend: resend,
                     perform: perform) {
                     return queued
                 }
@@ -74,7 +76,7 @@ extension AgentConversationSession {
                                   supersedeWaiting: supersedeWaiting,
                                   expectsReply: expectsValue != .bool(false),
                                   reservation: reservation, messageID: messageID, steeredBy: turn.steeringStamp(),
-                                  continuingTurn: continuingTurn, peer: peer)
+                                  continuingTurn: continuingTurn, peer: peer, resend: resend)
         if let messageID { args["message_id"] = .string(messageID) }
         if let conversation = row.conversationID, !conversation.isEmpty,
            peer?.transport != .grokBot, !dot { args["conversation_id"] = .string(conversation) }
@@ -111,6 +113,7 @@ extension AgentConversationSession {
         peer: AgentPeerContact?, args: [String: JSONValue],
                                   surface: String, scope: String, continuingTurn: Turn?, dataRoot: URL, waitSeconds: Int, late: Bool,
                                   perform: @escaping Dispatch) async throws -> JSONValue {
+        guard turn.userInitiatedSend?.replacement(for: args) == nil else { throw AgentConversationStore.Failure.movedOn }
         let store = AgentConversationStore(dataRoot: dataRoot)
         let replyRoute = turn.replyRoute?.stringFields
         let messageID = try protocolMessageID(args, peer: peer)

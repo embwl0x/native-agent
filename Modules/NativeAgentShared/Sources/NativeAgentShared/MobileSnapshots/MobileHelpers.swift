@@ -35,11 +35,12 @@ public struct OtherRoomExchange: Codable, Hashable, Identifiable, Sendable {
 
 public struct OtherRoomExchangePreview: View {
     public let exchange: OtherRoomExchange
+    @Environment(\.faceSecondaryInk) private var quiet
     public init(exchange: OtherRoomExchange) { self.exchange = exchange }
     public var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(titleLine)
-            Text(inlineLine(exchange.reply)).foregroundStyle(.secondary)
+            Text(inlineLine(exchange.reply)).foregroundStyle(quiet.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
         }
         .font(.callout)
         .lineLimit(1)

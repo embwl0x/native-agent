@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `PartFace+Canvas.swift` | A canvas block's logical space and the items drawn on it in order (rect, ellipse, line, path of lines and curves, arc, text, symbol, image, group), its colours, limits, its stretch line (given more room than its width, each top-level item's x at or right of it moves with the trailing edge, so a box that crosses it widens), its flow (a text with lines above 1 broken into the lines it takes at any depth, every top-level item below a top-level one moving down by the lines it added and the canvas growing by them) and its reading: one entry per item, a group's words within its entry, then each paragraph's text in full |
+// Blueprint: | `PartFace+Canvas.swift` | A canvas block's logical space and the items drawn on it in order (rect, ellipse, line, path of lines and curves, arc, text, symbol, image, group), its colours (the surface's levels, the status words, the drawn family's named inks grid, rule, track, calm, attention and series1 to series12, or hex), limits, its stretch line (given more room than its width, each top-level item's x at or right of it moves with the trailing edge, so a box that crosses it widens), its flow (a text with lines above 1 broken into the lines it takes at any depth, every top-level item below a top-level one moving down by the lines it added and the canvas growing by them) and its reading: one entry per item, a group's words within its entry, then each paragraph's text in full |
 
 extension PartFace {
     public struct Canvas: Codable, Sendable, Equatable {
@@ -7,7 +7,8 @@ extension PartFace {
             case token(String)
             case rgba(Double, Double, Double, Double)
 
-            public static let tokens = ["primary", "secondary", "tertiary", "accent", "good", "warn", "bad"]
+            public static let tokens = ["primary", "secondary", "tertiary", "accent", "good", "warn", "bad", "calm", "attention", "grid", "rule",
+                                        "track"] + (1...12).map { "series\($0)" }
 
             public init?(_ words: String) {
                 if Self.tokens.contains(words) { self = .token(words); return }

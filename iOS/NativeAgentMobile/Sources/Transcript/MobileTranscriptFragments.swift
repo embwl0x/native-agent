@@ -8,7 +8,7 @@ final class TranscriptUserFragment: TranscriptFragment {
     private lazy var tag: (text: NSAttributedString, symbol: UIImage?)? = {
         guard let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
         let automated = (paragraphAttributes[TranscriptKey.tagAutomated] as? NSNumber)?.boolValue == true
-        let color = automated ? TranscriptInk.trouble : UIColor.secondaryLabel
+        let color = automated ? TranscriptInk.trouble : TranscriptInk.aside
         let font = UIFont.systemFont(ofSize: UIFont.preferredFont(forTextStyle: .caption2).pointSize, weight: .medium)
         let text = NSAttributedString(string: label, attributes: [.font: font, .foregroundColor: color])
         let symbol = (paragraphAttributes[TranscriptKey.tagSymbol] as? String).flatMap {
@@ -39,13 +39,13 @@ final class TranscriptUserFragment: TranscriptFragment {
         return CGRect(x: bubbleRect.maxX - width, y: bubbleRect.minY - tagSpace, width: width, height: height)
     }
 
-    override var renderingSurfaceBounds: CGRect { super.renderingSurfaceBounds.union(bubbleRect).union(tagRect) }
+    override var renderingSurfaceBounds: CGRect {
+        super.renderingSurfaceBounds.union(bubbleRect.insetBy(dx: -1, dy: -1)).union(tagRect)
+    }
 
     override func draw(at point: CGPoint, in context: CGContext) {
-        let corners = TranscriptMetrics.userCorners
-        fillBackground(bubbleRect, color: TranscriptInk.userBubble, at: point, in: context) {
-            TranscriptShapes.rounded($0, topLeft: corners.topLeading, topRight: corners.topTrailing,
-                                     bottomRight: corners.bottomTrailing, bottomLeft: corners.bottomLeading)
+        fillBackground(bubbleRect, color: TranscriptInk.userBubble, stroke: TranscriptInk.userRim, at: point, in: context) {
+            TranscriptShapes.rounded($0, radius: TranscriptMetrics.userRadius)
         }
         if let tag {
             let rect = tagRect
@@ -107,7 +107,7 @@ final class TranscriptCodeFragment: TranscriptFragment {
         if labelWidth > 0, let language {
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: language.font,
-                NSAttributedString.Key(kCTForegroundColorAttributeName as String): UIColor.secondaryLabel.cgColor,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): TranscriptInk.aside.cgColor,
             ]
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: language.text, attributes: attributes) as CFAttributedString)
             let visibleLine: CTLine?

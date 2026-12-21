@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `LLMCall.swift` | `LLMCall`: explicit call identity and request shape shared by all `LLMClient` methods |
+// Blueprint: | `LLMCall.swift` | `LLMCall` carries call identity, request shape and session usage eligibility through `LLMClient` methods |
 
 public struct LLMCall: Sendable {
     public enum MemoryPolicyScope: String, Sendable {
@@ -17,10 +17,11 @@ public struct LLMCall: Sendable {
     public var surface: String
     public var purpose: String
     public var session: String?
+    public var cacheScope: String?
     public var conversationRequest = false
+    package var recordsSessionUsage = false
     package var replyPresentation: TurnPresentationModelCall.Reply?
     public var allowsSilentCompletion = false
-    public var requestPlan: Data?
     public var systemSegments: SystemPromptSegments?
     public var memoryPolicyScope: MemoryPolicyScope?
     public var currentUserIndex: Int?

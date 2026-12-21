@@ -9,23 +9,38 @@ import MacNerves
 import NativeAgentCore
 import PersistenceCore
 import Dispatch
-// Blueprint: | `ChatToolDispatchTracer.swift` | `ChatToolDispatchTracer`, `isPreview`: Preserve redacted failure evidence. |
+// Blueprint: | `ChatToolDispatchTracer.swift` | Preserve redacted failures and match direct and nested repairs to their own ability runs |
 
 package enum ChatToolDispatchTracer {
     enum CheckedRisk: ToolInvocationPart {
         static let unset: (@Sendable (_ act: String?, _ tool: String, _ envelope: SecurityToolEnvelope) -> Void)? = nil
     }
 
-    struct OwedNo: Sendable { let operation, owner: String; let lever, nextCall, tap: String? }
+    struct OwedNo: Sendable {
+        let operation, owner: String
+        let lever, nextCall, tap: String?
+        let run: RepairDebt.AbilityRun?
+        var comparison: Experience.Claim?
+    }
     final class SurfacedNos: Sendable {
         private let items = Mutex<[OwedNo]>([])
         let parent: SurfacedNos?
         init(parent: SurfacedNos?) { self.parent = parent }
         func add(_ more: [OwedNo]) { items.withLock { $0 += more } }
         var all: [OwedNo] { items.withLock { $0 } }
-        func worked(_ operation: String) {
-            items.withLock { $0.removeAll { $0.operation == operation || $0.lever == operation } }
-            parent?.worked(operation)
+        func worked(_ operation: String, run: RepairDebt.AbilityRun?, evidence: Experience.Ref) {
+            items.withLock { items in
+                items = items.compactMap { no in
+                    guard no.operation == operation || no.lever == operation else { return no }
+                    let debt = RepairDebt(owner: no.owner, operation: no.operation, lever: no.lever, run: no.run)
+                    let recovery = debt.recovery(by: operation, run: run)
+                    if recovery.accepted { return nil }
+                    var kept = no
+                    if let words = recovery.words { kept.comparison = .init(claim: RepairDebt.comparison + words, evidence: [evidence]) }
+                    return kept
+                }
+            }
+            parent?.worked(operation, run: run, evidence: evidence)
         }
     }
 
@@ -64,6 +79,7 @@ package enum ChatToolDispatchTracer {
             return result
         }
         let actionID = invocation[BoundDoorAction.self]?.actionID
+        let answering = tool == "app" ? invocation[BoundDoorAction.self].flatMap { $0.plural == nil ? $0.actionID : nil } : nil
         let launchTool = AppRelaunch.receiptTool(tool, action: actionID)
         if let launch = turn[LaunchAct.self], tool == launch.tool, launch.receipt == turn.act {
             return try await pipeline.checkProvenance(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
@@ -89,6 +105,10 @@ package enum ChatToolDispatchTracer {
             parent: parent
         )
         var inner = turn.with(\.act, receiptID)
+        let capture = (try? target.get()).map { RepairDebt.RunCapture(act: receiptID, id: $0.id) }
+        inner[RepairDebt.RunCapture.self] = capture
+        let steps = ActSteps(turnID: turn.id, id: receiptID, script: tool == "app" && input["script"] != nil)
+        inner[ActSteps.self] = steps
         if let ability { inner[TracedAct.self] = TracedAct(receipt: receiptID, ability: ability) }
         if let launchTool { inner[LaunchAct.self] = .init(tool: launchTool, receipt: receiptID, cause: parent ?? turn.id) }
         let held = inner
@@ -116,7 +136,7 @@ package enum ChatToolDispatchTracer {
                     tool: tool, input: input, surface: surface,
                     status: status, startNs: startNs,
                     receiptID: receiptID, evidence: evidence,
-                    result: failure, verdict: verdict, parent: parent, nos: (inside, enclosing),
+                    result: failure, verdict: verdict, parent: parent, nos: (inside, enclosing), run: capture?.run(for: failure, enclosing: turn),
                     checkedRisk: checkedRisk.withLock { $0 },
                     errorClass: "dispatch_threw",
                     errorDetail: ChatToolOutcome.failureDetail(error: error)
@@ -143,11 +163,12 @@ package enum ChatToolDispatchTracer {
                 tool: tool, input: input, surface: surface,
                 status: status, startNs: startNs,
                 receiptID: receiptID, evidence: evidence,
-                result: result, verdict: verdict, parent: parent, nos: (inside, enclosing),
+                result: result, verdict: verdict, parent: parent, nos: (inside, enclosing), run: capture?.run(for: result, enclosing: turn), steps: steps,
                 checkedRisk: checkedRisk.withLock { $0 },
                 errorClass: failureShaped ? ChatToolOutcome.receiptFailureClass(result, verdict: verdict) : nil,
                 errorDetail: failureShaped ? ChatToolOutcome.failureDetail(result) : nil
             )
+            if let answering { ActionAnswers.saw(answering, receipt: result, root: dataRoot) }
             guard case .object(var output) = reply.payload else { return reply.payload }
             output["dispatch_receipt_id"] = .string(receiptID)
             output["dispatch_receipt_source"] = .string("detail")
@@ -253,7 +274,8 @@ package enum ChatToolDispatchTracer {
         let evidence = dispatchEvidence(turn: turn, tool: tool, input: input, status: status, result: result, receiptID: receiptID, verdict: verdict)
         await recordCompletion(dataRoot: dataRoot, turn: turn, tool: tool, input: input, surface: surface, status: status, startNs: startNs,
             receiptID: receiptID, evidence: evidence, result: result, verdict: verdict, parent: turn.act,
-            nos: (SurfacedNos(parent: nil), nil), errorClass: ChatToolOutcome.receiptFailureClass(result, verdict: verdict),
+            nos: (SurfacedNos(parent: nil), nil), run: (try? target.get()).map { RepairDebt.AbilityRun(id: $0.id) },
+            errorClass: ChatToolOutcome.receiptFailureClass(result, verdict: verdict),
             errorDetail: ChatToolOutcome.failureDetail(result))
         var fields = result.objectValue ?? [:]
         fields["dispatch_receipt_id"] = .string(receiptID)
@@ -263,6 +285,11 @@ package enum ChatToolDispatchTracer {
 
     @concurrent static func resultView(turn: Turn, tool: String, input: [String: JSONValue], result: JSONValue,
         receiptID: String?, dataRoot: URL) async -> ProviderToolResultPage.View {
+        await retainedResult(turn: turn, tool: tool, input: input, result: result, receiptID: receiptID, dataRoot: dataRoot).view
+    }
+
+    @concurrent private static func retainedResult(turn: Turn, tool: String, input: [String: JSONValue], result: JSONValue,
+        receiptID: String?, dataRoot: URL) async -> (view: ProviderToolResultPage.View, retained: JSONValue?) {
         do {
             let ran = ToolNameAliases.ranTool(tool, input: input)
             func redact(_ result: JSONValue) -> JSONValue {
@@ -280,15 +307,16 @@ package enum ChatToolDispatchTracer {
                 }
                 redacted = .object(fields)
             }
-            let content = ChatSecretRedactor.redactText(try redacted.serialize(pretty: false))
-            return await ProviderToolResultPage.project(toolName: tool, content: content,
+            let source = ProviderToolResultPage.Source(ChatSecretRedactor.redactText(try redacted.serialize(pretty: false)))
+            let view = await ProviderToolResultPage.project(toolName: tool, source: source,
                 dataRoot: dataRoot, turn: turn,
-                originalResultClass: ToolResult(result).outcome, appDoor: true,
+                originalResultClass: ChatToolOutcome.exactResultClass(result), appDoor: true,
                 inlineLimit: TurnTraceEvent.toolResultInlineUTF8Bytes, includeSections: false)
+            return (view, source.parsed)
         } catch {
             let cause = String(error.localizedDescription.prefix(300))
-            return .init(content: "The result could not be encoded for retention: \(cause). Inspect its effect before repeating it.",
-                recovery: nil, failed: true)
+            return (.init(content: "The result could not be encoded for retention: \(cause). Inspect its effect before repeating it.",
+                recovery: nil, failed: true), nil)
         }
     }
 
@@ -303,6 +331,7 @@ package enum ChatToolDispatchTracer {
         resultView: ProviderToolResultPage.View?,
         evidence: [String: JSONValue],
         parent: String?,
+        account: JSONValue? = nil,
         recordedAt: Date = Date()
     ) async {
         var payload: [String: JSONValue] = [
@@ -337,10 +366,14 @@ package enum ChatToolDispatchTracer {
             payload["result"] = resultView.map { JSONValue.string($0.content) }
             payload["result_recovery"] = resultView?.recovery
         }
-        let event = TurnTraceEvent(
+        if phase == "end" {
+            payload[TurnTraceEvent.calledKey] = Self.called(turn: turn, tool: tool, input: input, payload: payload, dataRoot: dataRoot)
+        }
+        var event = TurnTraceEvent(
             turnId: turn.id, ts: recordedAt, kind: "tool.dispatch",
             sessionId: traceSessionID(turn: turn, input), surface: surface, payload: .object(payload), turn: turn
         )
+        event.actAccount = account
         if TurnTraceContext.turnId != nil { TurnTraceBus.fire(event, on: TurnTraceContext.bus ?? .shared, turn: turn) }
         else if phase == "end" { await TurnTracePersistLane(dataRootOverride: dataRoot).append(event) }
         if phase == "end", status == "ok" {
@@ -398,6 +431,7 @@ package enum ChatToolDispatchTracer {
     }
 
     private static func traceSessionID(turn: Turn, _ input: [String: JSONValue]) -> String? {
+        if turn.origin?.surface == AgentBridgeSurface.id { return ChatToolSessionInjection.currentSession(turn: turn) }
         let sessionID = ChatToolSessionInjection.explicitSessionId(in: input)
         return sessionID.isEmpty ? turn.session : sessionID
     }
@@ -480,7 +514,7 @@ package enum ChatToolDispatchTracer {
         return fields
     }
 
-    private static func receiptFields(_ value: JSONValue) -> JSONValue {
+    static func receiptFields(_ value: JSONValue, forAccount: Bool = false) -> JSONValue {
         switch value {
         case .object(let object):
             var fields: [String: JSONValue] = [:]
@@ -491,7 +525,8 @@ package enum ChatToolDispatchTracer {
                         "exit_code", "timed_out",
                         "result_handle", "result_ref", "read_ref", "digest", "sha256", "has_more", "next_offset", "next", "runsPath", "report_id",
                         "index", "model", "model_id", "reasoning_effort", "reasoningEffort", "provider"] {
-                fields[key] = object[key].flatMap(receiptScalar)
+                if forAccount, case .string(let text)? = object[key] { fields[key] = .string(text) }
+                else { fields[key] = object[key].flatMap(receiptScalar) }
             }
             if case .object(let facts)? = object["message_facts"] {
                 var kept: [String: JSONValue] = [:]
@@ -508,24 +543,37 @@ package enum ChatToolDispatchTracer {
                 }
                 fields["message_facts"] = .object(kept)
             }
-            if case .array(let checks)? = object["checks_not_run"] {
+            if forAccount {
+                for key in ["changed", "verification", "verified", "world_evidence", "left_behind", "checks_not_run",
+                            "error", "failure_code", "readback_failure", "returned"] {
+                    fields[key] = object[key]
+                }
+                if let side = object["side_effects"]?.objectValue {
+                    let observed = side.filter { $0.key != "not_observed" && $0.value != .array([]) }
+                    if !observed.isEmpty { fields["side_effects"] = .object(observed) }
+                } else {
+                    fields["side_effects"] = object["side_effects"]
+                }
+            } else if case .array(let checks)? = object["checks_not_run"] {
                 fields["checks_not_run"] = .array(checks.prefix(8).compactMap { check in
                     guard case .string(let text) = check else { return nil }
                     return .string(ChatSecretRedactor.redactText(String(text.prefix(160))))
                 })
                 if checks.count > 8 { fields["checks_not_run_omitted"] = .int(Int64(checks.count - 8)) }
             }
-            if let ran = object["ran"]?.arrayValue?.compactMap(\.stringValue) ?? MacChatTurnActivityBoundary.called(object["calls"]) {
+            if !forAccount, let ran = object["ran"]?.arrayValue?.compactMap(\.stringValue) ?? MacChatTurnActivityBoundary.called(object["calls"]) {
                 fields["ran"] = .array(ran.prefix(24).map { .string(ChatSecretRedactor.redactText(String($0.prefix(120)))) })
             }
             if let remedy = object["remedy"] { fields["remedy"] = TurnTraceRedactor.redactValue(remedy) }
             for key in ["execution", "receipt", "result", "error", "stopped", "detail", "workers", "results", "outputs", "agents", "routing",
                         "synthesis", "next", "ability_run"] {
-                if let field = object[key], case .object = field { fields[key] = receiptFields(field) }
-                else if let field = object[key], case .array = field { fields[key] = receiptFields(field) }
+                if forAccount && key == "error" { continue }
+                guard let field = object[key], field.objectValue != nil || field.arrayValue != nil else { continue }
+                let kept = receiptFields(field, forAccount: forAccount)
+                if !forAccount || kept != .object([:]) { fields[key] = kept }
             }
             return .object(fields)
-        case .array(let values): return .array(values.map(receiptFields))
+        case .array(let values): return .array(values.map { receiptFields($0, forAccount: forAccount) })
         default: return .null
         }
     }
@@ -605,11 +653,13 @@ package enum ChatToolDispatchTracer {
         verdict: ChatToolOutcome.ExactResultClass,
         parent: String?,
         nos: (inside: SurfacedNos, enclosing: SurfacedNos?),
+        run: RepairDebt.AbilityRun?,
+        steps: ActSteps? = nil,
         checkedRisk: (id: String, risk: String)? = nil,
         errorClass: String? = nil,
         errorDetail: String? = nil
     ) async {
-        let resultView = await Self.resultView(turn: turn, tool: tool, input: input, result: result, receiptID: receiptID, dataRoot: dataRoot)
+        let (resultView, retained) = await Self.retainedResult(turn: turn, tool: tool, input: input, result: result, receiptID: receiptID, dataRoot: dataRoot)
         let durationMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
         let recordedAt = Date()
         let argKeys = input.keys.sorted()
@@ -647,11 +697,16 @@ package enum ChatToolDispatchTracer {
         receiptEvidence["source"] = .string("detail")
         receiptEvidence["result_recovery"] = resultView.recovery
         if resultView.failed { receiptEvidence["result_retention_failed"] = .bool(true) }
+        let account = ok && status == "ok" && evidence["preview"] == .bool(false)
+            ? actAccount(tool: tool, input: input, turn: turn, evidence: evidence, retained: retained, steps: steps) : nil
         await Self.fireBusEvent(dataRoot: dataRoot, turn: turn,
             tool: tool, input: input, surface: surface, phase: "end",
             status: status, durationMs: durationMs, result: result, resultView: resultView,
-            evidence: receiptEvidence, parent: parent, recordedAt: recordedAt
+            evidence: receiptEvidence, parent: parent, account: account, recordedAt: recordedAt
         )
+        if let account, let enclosing = turn[ActSteps.self], enclosing.id == parent, enclosing.turnID == turn.id {
+            enclosing.include(account, result: result, receiptID: receiptID)
+        }
         guard !Self.isPreview(tool: tool, input: input) else { return }
         guard case .string(let action)? = evidence["action"] else { return }
         if AppRelaunch.receiptTool(tool, action: action) != nil {
@@ -691,19 +746,22 @@ package enum ChatToolDispatchTracer {
                     "detail": .string("The original repair remains owed. Repair the action catalog before binding its settling operation.")]), turn: turn)
             }
             own = OwedNo(operation: operation, owner: owner, lever: lever,
-                         nextCall: call.map(ChatSecretRedactor.redactText), tap: tap)
+                         nextCall: call.map(ChatSecretRedactor.redactText), tap: tap, run: run)
         }
         let surfaced = canOwe ? own.map { [$0] } ?? (status == "failed" ? nos.inside.all : []) : []
         let worked = status == "ok" && input["preview"] != .bool(true)
+        let proof = Experience.Ref(source: "act", id: receiptID)
         if parent != nil {
-            if status == "failed" { nos.enclosing?.add(surfaced) } else if worked { nos.enclosing?.worked(operation) }
+            if status == "failed" { nos.enclosing?.add(surfaced) } else if worked { nos.enclosing?.worked(operation, run: run, evidence: proof) }
         } else if own != nil {
             if let errorDetail, !errorDetail.isEmpty { act.face = .init(words: errorDetail, artifacts: []) }
         } else {
             for (index, no) in surfaced.enumerated() {
-                RepairOwed.owe(dataRoot, id: receiptID + ":" + String(index), kind: .act, cause: [receiptID],
-                               evidence: [.init(source: "detail", id: receiptID)], operation: no.operation,
-                               owner: no.owner, words: errorDetail ?? "", lever: no.lever, nextCall: no.nextCall, tap: no.tap)
+                var owing = RepairOwed.owing(id: receiptID + ":" + String(index), kind: .act, cause: [receiptID],
+                    evidence: [.init(source: "detail", id: receiptID)], operation: no.operation,
+                    owner: no.owner, words: errorDetail ?? "", lever: no.lever, nextCall: no.nextCall, tap: no.tap, run: no.run)
+                if let comparison = no.comparison { owing.also.append(.claim(comparison)) }
+                ExperienceStore.record(dataRoot, "repair:" + no.operation, [.repair(.owe(owing))])
             }
         }
         let debt = parent == nil ? own : nil
@@ -711,9 +769,9 @@ package enum ChatToolDispatchTracer {
         var writes: [ExperienceStore.Write] = [.begin(act)]
         if let debt {
             writes = [.repair(.owe(RepairOwed.owing(id: receiptID, kind: .act, operation: debt.operation, owner: debt.owner, words: act.face?.words,
-                                                    lever: debt.lever, nextCall: debt.nextCall, tap: debt.tap, receipt: act)))]
+                                                    lever: debt.lever, nextCall: debt.nextCall, tap: debt.tap, receipt: act, run: debt.run)))]
         }
-        if worked { writes.append(.repair(.settle(operation: operation, evidence: .init(source: "act", id: receiptID)))) }
+        if worked { writes.append(.repair(.settle(operation: operation, evidence: proof, run: run))) }
         ExperienceStore.record(dataRoot, queue, writes)
     }
 }

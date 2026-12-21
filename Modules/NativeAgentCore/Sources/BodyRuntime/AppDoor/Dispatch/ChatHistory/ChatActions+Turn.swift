@@ -15,8 +15,9 @@ extension ChatActions {
                     await context.client.impl_tool_result_page(turn: context.turn, input: input)
                 }, toolClass: .read, capabilities: [.catalogRead, .toolCall],
                 description: """
-                    Read a retained result without repeating its action, across turns and relaunches. An untrusted-steered turn reads only its \
-                    conversation's results; other turns read any handle. Bodies over 4 MiB keep their head and say how many bytes were cut. Follow \
+                    A script observation lasts only this turn under the same authority. A retained result survives relaunches. \
+                    An untrusted-steered turn reads only its conversation's results. Other turns read any retained handle. \
+                    Bodies over 4 MiB keep their head and say how many bytes were cut. Follow \
                     next_call: each answer carries the exact call that reads on. Exact result_handle/page also works. Query returns the \
                     lines that match in source order, each with its path, line or offset, the adjacent lines and section_page, the page a \
                     read without query shows its whole section on; it cannot search unread source content. \

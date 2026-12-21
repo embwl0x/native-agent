@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceSectionView.swift` | Shared face sections in native lists or door-supplied cards, a heading and footer stepped in by the door's heading inset and set apart from their content by its heading gap and, where the door sets one section gap, padded by its row insets when a section opens or closes on them; a canvas's asks tap through only at the Mac; a view, like a leaf, is drawn by the door that can draw it |
+// Blueprint: | `FaceSectionView.swift` | Shared face sections in native lists or door-supplied cards (a protected form whose host draws its actions draws bare, on the host's own ground), a folded section's header the shared `FaceFoldRow`, a heading and footer stepped in by the door's heading inset and set apart from their content by its heading gap and, where the door sets one section gap, padded by its row insets when a section opens or closes on them; its rows in a lazy stack where the scroll that holds the page reveals a row by its item (`faceScroll`), so a row off screen is neither built nor measured; a canvas's asks tap through only at the Mac, an ask's failure in the door's outcome ink (`Inks.outcome`) in the house look and its bad ink elsewhere; a view, like a leaf, is drawn by the door that can draw it; on a page drawn in the house look a section `FaceFence.keepsMain` keeps is drawn as before, and otherwise a glyph every row of a named group shares, none of them carrying state, is left out (the heading already says it) and a list's headings and a flow sit on the heading inset (`look`), and only a section `FaceFence.staysPut` does not hold hands a flow of single-action rows to `FaceToolStrip` (`moves`) |
 
 struct FaceSectionView: View {
     let section: PartFace.Section
@@ -10,11 +10,17 @@ struct FaceSectionView: View {
     let leaf: ((PartFace.Block) -> AnyView)?
     var collection: PartFace.Section? = nil
     private var inList: Bool { listWidth != nil }
+    @Environment(\.faceSecondaryInk) private var quiet
     @Environment(\.faceStyle) private var style
+    @Environment(\.faceSecretForm) private var secretForm
     @Environment(\.faceListWidth) private var listWidth
     @Environment(\.faceListColumnWidth) private var listColumnWidth
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var foldHovering = false
+    @Environment(\.facePageKit) private var pageKit
+    @Environment(\.facePageName) private var pageName
+    @Environment(\.faceScroll) private var scroll
+    private var look: Bool { pageKit && !FaceFence.keepsMain(section, page: pageName) }
+    private var moves: Bool { look && !FaceFence.staysPut(section) }
 
     private var unfolded: Bool { section.folded != true || session[open: .section(section.id)] }
     private var filledInList: Bool { section.filled == true }
@@ -69,17 +75,19 @@ struct FaceSectionView: View {
 
     @ViewBuilder private var heading: some View {
         if let title = section.title, !title.isEmpty {
-            let label = Text(title.uppercased()).font(.caption.weight(.semibold)).tracking(0.6).foregroundStyle(.secondary)
+            let label = Text(title.uppercased()).font(.caption.weight(.semibold)).tracking(0.6).foregroundStyle(quiet.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if inList { label.modifier(FaceListEdge()) } else { label.padding(.leading, style.headingInset) }
+            if inList { label.padding(.leading, look ? style.headingInset : 0).modifier(FaceListEdge()) }
+            else { label.padding(.leading, style.headingInset) }
         }
     }
 
     @ViewBuilder private var footer: some View {
         if let footer = section.footer, !footer.isEmpty {
-            let label = Text(footer).font(.footnote).foregroundStyle(.secondary)
+            let label = Text(footer).font(.footnote).foregroundStyle(quiet.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if inList { label.modifier(FaceListEdge()) } else { label.padding(.leading, style.headingInset) }
+            if inList { label.padding(.leading, look ? style.headingInset : 0).modifier(FaceListEdge()) }
+            else { label.padding(.leading, style.headingInset) }
         }
     }
 
@@ -107,49 +115,38 @@ struct FaceSectionView: View {
     }
 
     private var foldHeader: some View {
-        Button {
-            withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) {
-                session[open: .section(section.id)].toggle()
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Text(section.title ?? "").font(style.title).foregroundStyle(.primary)
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(unfolded ? 90 : 0))
-            }
-            .frame(minHeight: max(0, style.minimumHeight - style.insets.top - style.insets.bottom))
-            .padding(inList ? EdgeInsets() : style.insets)
-            .background {
-                (!inList && foldHovering ? style.elevation : Color.clear)
-                    .animation(Animation.respecting(.easeOut(duration: 0.12), reduceMotion: reduceMotion), value: foldHovering)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { foldHovering = $0 }
-        .onDisappear { foldHovering = false }
-        .accessibilityValue(unfolded ? "Open" : "Folded")
+        FaceFoldRow(title: section.title ?? "", open: unfolded) { session[open: .section(section.id)].toggle() }
     }
 
     @ViewBuilder private var content: some View {
-        if let block = section.block {
+        if let block = section.block, block.protected == true, secretForm?.hostsActions == true {
+            blockView(block)
+        } else if let block = section.block {
             blockView(block).modifier(FaceCard())
         } else {
         switch section.style ?? .list {
         case .flow:
-            FaceFlow(spacing: NativeAgentSpacing.sm) { rows }.scrollTargetLayout()
-        case .note, .timeline:
-            VStack(alignment: .leading, spacing: 0) { rows }.scrollTargetLayout()
-        case .waiting:
-            VStack(alignment: .leading, spacing: 0) { rows }.scrollTargetLayout().modifier(FaceCard())
-        case .list, .values:
-            VStack(alignment: .leading, spacing: 0) {
-                rows
+            if moves, let tools = self.tools {
+                FaceToolStrip(tools: tools, lead: tools.first { tool in (tool.row.actions ?? []).contains { $0.role == .primary } }?.id,
+                              cancel: door.cancellationLabel, focus: focus, move: move, cell: { row, leads in pillView(row, leads: leads) })
+                    .padding(.leading, style.headingInset)
+                    .scrollTargetLayout()
+            } else {
+                FaceFlow(spacing: NativeAgentSpacing.sm) { rows }.padding(.leading, look ? style.headingInset : 0).scrollTargetLayout()
             }
-            .scrollTargetLayout()
-            .modifier(FaceCard())
+        case .note, .timeline:
+            rowStack
+        case .waiting, .list, .values:
+            rowStack.modifier(FaceCard())
         }
+        }
+    }
+
+    @ViewBuilder private var rowStack: some View {
+        if scroll != nil {
+            LazyVStack(alignment: .leading, spacing: 0) { rows }.scrollTargetLayout()
+        } else {
+            VStack(alignment: .leading, spacing: 0) { rows }.scrollTargetLayout()
         }
     }
 
@@ -162,13 +159,15 @@ struct FaceSectionView: View {
         let expanded = session[open: .more(section.id)]
         let entries = flatRows
         let columns = groupColumns
+        let shared = sharedGlyphs
         ForEach(entries, id: \.id) { entry in
             let id = entry.id
             let discloses = entry.row.holdsBeneath || entry.row.expands == true
             let open = discloses && session[open: .row(id)]
             let leading = CGFloat(entry.depth) * 16
             let connectsTimeline = section.style == .timeline && entries.last?.id != id
-            let line = rowView(entry.row, leading: leading, connectsTimeline: connectsTimeline, columns: columns).padding(.leading, leading)
+            let line = rowView(entry.row, leading: leading, connectsTimeline: connectsTimeline, columns: columns,
+                               showsSymbol: !shared.contains(entry.row.id)).padding(.leading, leading)
             let probed = Group {
                 if let listWidth { line.modifier(FaceListWidthProbe(list: listWidth)) }
                 else { line }
@@ -196,7 +195,7 @@ struct FaceSectionView: View {
     private func foldLine(_ words: String, symbol: String, act: @escaping () -> Void) -> some View {
         let scope = (section.foldContext ?? section.title).flatMap { $0.isEmpty ? nil : $0 }
         return Button { withAnimation(Animation.respecting(.snappy, reduceMotion: reduceMotion)) { act() } } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: NativeAgentSpacing.xs) {
                 Image(systemName: symbol).font(.caption2.weight(.semibold))
                 Text(words)
             }
@@ -250,7 +249,7 @@ struct FaceSectionView: View {
                     session.submit(item, row: block.key, action: PartFace.Ask.action, value: nil, call: call, door: door,
                                    expectedPageRevision: block.pageRevision)
                 }, asking: session.held(item))
-                if let failure { Text(failure.localizedDescription).font(style.detail).foregroundStyle(.red).padding(style.insets) }
+                if let failure { Text(failure.localizedDescription).font(style.detail).foregroundStyle(look ? style.inks.outcome(failure.effects) : style.inks.bad).padding(style.insets) }
             }
         } else {
             FaceCanvasView(canvas: canvas)
@@ -264,14 +263,14 @@ struct FaceSectionView: View {
                                  session: session.children.page(section.id + "/" + row.id), leaf: leaf))
             } else {
                 let status = Group {
-                    if let failure = reading.failure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
+                    if let failure = reading.failure { Text(failure).foregroundStyle(style.inks.bad).textSelection(.enabled) }
                     else if reading.cancelled { Text("Stopped waiting for " + row.title + ".").foregroundStyle(.secondary) }
-                    else { HStack { Text("Waiting on " + row.title + "…"); Button("Cancel") { session.collections.cancel(row.id) } } }
+                    else { FaceWaitingLine(words: "Waiting on " + row.title + "…", cancel: { session.collections.cancel(row.id) }) }
                 }
                 if inList { listRow(status, filled: filledInList) } else { status }
             }
         } else {
-            let status = Text("Waiting on " + row.title + "…").foregroundStyle(.secondary)
+            let status = FaceWaitingLine(words: "Waiting on " + row.title + "…")
             if inList { listRow(status, filled: filledInList) } else { status }
         }
     }
@@ -281,23 +280,78 @@ struct FaceSectionView: View {
             let held = session.collections.collections[collection.id]
             let content = VStack(alignment: .leading, spacing: 6) {
                 if let total = section.more?.total { Text("Showing \(section.rows.count) of \(total)").font(style.detail).foregroundStyle(.secondary) }
-                if let failure = held?.failure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
+                if let failure = held?.failure { Text(failure).foregroundStyle(style.inks.bad).textSelection(.enabled) }
                 if held?.cancelled == true { Text("Stopped waiting for this collection.").foregroundStyle(.secondary) }
                 if held?.task != nil {
-                    HStack { Text("Waiting on more rows…"); Button("Cancel") { session.collections.cancel(collection.id) } }
+                    FaceWaitingLine(words: "Waiting on more rows…", cancel: { session.collections.cancel(collection.id) })
                 } else if section.more != nil {
                     Button("Read more") { session.collections.more(collection, anchor: session.scrollAnchor?.row, door: door) }
+                        .faceQuietButton()
                 }
             }
             if inList { listRow(content, filled: filledInList) } else { content }
         }
     }
 
-    private func rowView(_ row: PartFace.Row, leading: CGFloat, connectsTimeline: Bool, columns: [PartFace.Row]) -> some View {
+    private func rowView(_ row: PartFace.Row, leading: CGFloat, connectsTimeline: Bool, columns: [PartFace.Row], showsSymbol: Bool) -> some View {
         FaceRowView(row: row, item: FaceItemID(section: section.id, row: row.id), door: rowDoor(row),
                     session: session, focus: focus, move: move, sectionStyle: section.style ?? .list,
                     waiting: (section.style == .waiting && section.rows.first?.id == row.id) || row.running == true,
-                    connectsTimeline: connectsTimeline, columns: columns, leading: leading)
+                    connectsTimeline: connectsTimeline, columns: columns, leading: leading, showsSymbol: showsSymbol)
+            .environment(\.facePageKit, look)
+    }
+
+    private var sharedGlyphs: Set<String> {
+        guard look else { return [] }
+        var shared: Set<String> = []
+        func walk(_ siblings: [PartFace.Row], named: Bool) {
+            let glyphs = Set(siblings.map { $0.symbol ?? "" })
+            let plain = siblings.allSatisfy { $0.tone == nil || $0.tone == .plain || $0.tone == .quiet }
+            if named, siblings.count > 1, glyphs.count == 1, glyphs.first?.isEmpty == false, plain {
+                shared.formUnion(siblings.map(\.id))
+            }
+            for row in siblings { if let rows = row.rows { walk(rows, named: !row.title.isEmpty) } }
+        }
+        walk(section.rows, named: section.title?.isEmpty == false)
+        return shared
+    }
+
+    private var tools: [FaceToolStrip.Tool]? {
+        guard !inList, section.rows.count > 1, session.hiddenRows(section) == 0 else { return nil }
+        let fits = section.rows.allSatisfy { row in
+            row.control == nil && row.group.isEmpty && !row.holdsBeneath && row.expands != true && row.ask == nil
+                && (row.actions ?? []).count <= 1 && (row.open != nil || (row.actions ?? []).count == 1)
+                && (row.actions ?? []).allSatisfy { $0.role != .destructive }
+        }
+        return fits ? section.rows.map(tool) : nil
+    }
+
+    private func tool(_ row: PartFace.Row) -> FaceToolStrip.Tool {
+        let item = self.item(row)
+        let door = rowDoor(row)
+        let operation = session.operation(for: item.stateKey)
+        let outcome = operation?.checking == true ? nil : operation?.outcome
+        var entries: [FaceToolStrip.Entry] = []
+        if let link = row.open { entries.append(.init(id: "link:" + row.id, title: row.title, enabled: true) { door.open(link) }) }
+        if let action = row.actions?.first {
+            entries.append(.init(id: "act:" + row.id, title: row.open == nil ? row.title : row.title + " — " + action.label,
+                                 enabled: action.unavailable == nil && !session.held(item)) {
+                if let link = action.open { door.open(link) }
+                else {
+                    session.submit(item, row: row.id, action: action.id, value: nil, call: action.call, door: door,
+                                   expectedPageRevision: row.pageRevision)
+                }
+            })
+        }
+        return .init(row: row, item: item, running: operation != nil && (operation?.outcome == nil || operation?.checking == true),
+                     settled: session[row: item.stateKey]?.refusal != nil || outcome?.failure != nil || outcome?.unresolved == true
+                         || outcome?.undo != nil || row.actions?.first?.unavailable != nil,
+                     entries: entries)
+    }
+
+    private func pillView(_ row: PartFace.Row, leads: Bool) -> FaceRowView {
+        FaceRowView(row: row, item: item(row), door: rowDoor(row), session: session, focus: focus, move: move, sectionStyle: .flow,
+                    waiting: false, connectsTimeline: false, leadsStrip: leads)
     }
 
     private var groupColumns: [PartFace.Row] {

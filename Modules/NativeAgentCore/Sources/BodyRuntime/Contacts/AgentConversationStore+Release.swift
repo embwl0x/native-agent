@@ -8,7 +8,7 @@ import MindCore
 import SenseCore
 import os
 import CryptoKit
-// Blueprint: | `AgentConversationStore+Release.swift` | Stamped message births and positive owner evidence settle retained sends |
+// Blueprint: | `AgentConversationStore+Release.swift` | Project changed conversations and open sends, reconcile gaps and release retained exchanges |
 
 extension AgentConversationStore {
     private static let pendingByRoot = Mutex([String: Bool]())
@@ -19,13 +19,14 @@ extension AgentConversationStore {
         let store = Self(dataRoot: dataRoot)
         do {
             try store.locked { rows, _ in
-                store.recordExperiences(rows)
+                store.recordExperiences(rows, revision: SnapshotTailOpLog.fileStamp(store.fileURL))
                 try? AgentConversationLiveStore(dataRoot: dataRoot).merge([], records: rows)
                 let archive = store.fileURL.deletingLastPathComponent().appendingPathComponent("conversations-dropped.jsonl")
                 if FileManager.default.fileExists(atPath: archive.path) {
                     let dropped = try Data(contentsOf: archive).split(separator: 10).map { try JSONDecoder().decode(AgentConversationRecord.self,
                         from: Data($0)) }
-                    store.recordExperiences(dropped.filter { old in !rows.contains { $0.id == old.id } }, dropped: true)
+                    let retained = Set(rows.map(\.id))
+                    store.recordExperiences(dropped.filter { !retained.contains($0.id) }, dropped: true)
                 }
             }
         } catch { ExperienceStore.record(dataRoot, "agent-conversations") { _ in throw error } }
@@ -111,38 +112,75 @@ extension AgentConversationStore {
         } catch { nativeLog("AgentConversationStore: released sends stay on their records until the next save: %@", error.localizedDescription) }
     }
 
-    func recordExperiences(_ rows: [AgentConversationRecord], dropped: Bool = false, birth: (id: String, sources: [String])? = nil) {
+    struct ConversationChanges: Sendable {
+        let previous: SnapshotTailOpLog.FileStamp?
+        var rows = Set<String>()
+        var deliveries = Set<String>()
+    }
+
+    private static let projected = Mutex([URL: (revision: SnapshotTailOpLog.FileStamp, contacts: Set<String>)]())
+
+    func recordExperiences(_ rows: [AgentConversationRecord], dropped: Bool = false, changes: ConversationChanges? = nil,
+                           revision: SnapshotTailOpLog.FileStamp? = nil, birth: (id: String, sources: [String])? = nil) {
         let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
-        for row in rows where row.agent.hasPrefix("peer:") && row.phase != "sending" && !dropped {
-            let operation = "agent.accept:" + row.operationID
-            if AgentConversationDelivery.accepted(row) {
-                RepairOwed.settle(root, operation: operation, evidence: .init(source: "agents/conversations", id: row.id))
-            }
-        }
         ExperienceStore.record(root, "agent-conversations") { store in
-            await Self.noteHeldDeliveries(rows, dataRoot: root)
+            let prior = dropped ? nil : Self.projected.withLock { $0.removeValue(forKey: root) }
+            let delta = prior != nil && prior?.revision == changes?.previous ? changes : nil
             let open = try await store.open()
+            var messages: [String: [Experience]] = [:]
+            var deliveries = delta?.deliveries
+            var repairs = Set<String>()
+            let prefix = ContactReturns.operation(once: Self.deliveredOnce)
+            for experience in open {
+                if RepairOwed.isOwed(experience), let operation = RepairDebt(experience).operation {
+                    if operation.hasPrefix(prefix) { deliveries?.insert(String(operation.dropFirst(prefix.count))) }
+                    else { repairs.insert(operation) }
+                }
+                guard experience.kind == .message, experience.owes["repair"] == nil else { continue }
+                for ref in experience.evidence where ref.source == "agents/conversations" {
+                    messages[ref.id, default: []].append(experience)
+                }
+            }
+            await Self.noteHeldDeliveries(rows, sends: deliveries, dataRoot: root)
             let contacts = Set(try AgentPeerStore(dataRoot: root).list().map { "peer:" + $0.id })
+            let contactsChanged = prior?.contacts != contacts
             for row in rows {
+                let changed = contactsChanged || delta?.rows.contains(row.id) != false
+                let operation = "agent.accept:" + row.operationID
+                let checkAcceptance = changed || repairs.contains(operation)
+                let pending = messages[row.id] ?? []
+                guard checkAcceptance || !pending.isEmpty else { continue }
                 let evidence = Experience.Ref(source: "agents/conversations", id: row.id)
+                if !dropped, row.agent.hasPrefix("peer:"), row.phase != "sending",
+                   checkAcceptance, AgentConversationDelivery.accepted(row) {
+                    RepairOwed.settle(root, operation: operation, evidence: evidence)
+                }
                 let abandoned = dropped || row.stop?.detail == DataRootLife.stoppedReason
                     || (!row.agent.hasPrefix("peer:") && !row.agent.hasPrefix("bot:"))
                     || (row.agent.hasPrefix("peer:") && !contacts.isEmpty && !contacts.contains(row.agent))
                 let queued = Set((row.queued ?? []).map(\.id))
-                for experience in open where experience.evidence.contains(evidence) {
+                for experience in pending {
                     if experience.evidence.contains(HeldSends.evidence(experience.id)) {
+                        if abandoned {
+                            let held = HeldSends(dataRoot: root)
+                            do { try await held.offerSilence(held.read(experience.id), row: row, sourceEnded: true) }
+                            catch { nativeLog("Unanswered send %@ could not be offered: %@", experience.id, error.localizedDescription) }
+                        }
                         try await HeldSends.settle(experience, in: store, dataRoot: root)
                         continue
                     }
                     guard abandoned || (experience.id != row.operationID && !queued.contains(experience.id)) else { continue }
-                    let exchange = row.exchanges?.last { $0.id == experience.id }
-                    let accepted = !abandoned && (exchange?.reply != nil
-                        || (!row.awaitsReply && ["delivered", "read"].contains(exchange?.status ?? "")))
+                    let exchange = row.exchanges?.last { $0.id == experience.id } ?? row.releasing?.last { $0.id == experience.id }
+                    let accepted = row.acceptedHeldSend(experience.id) || exchange?.reply != nil
+                        || (exchange?.expectsReply == false && ["delivered", "read"].contains(exchange?.status ?? ""))
+                    if !abandoned, !accepted, let exchange, Self.retainsHeldDelivery(exchange.status),
+                       exchange.phase != "stopped", HeldSends(dataRoot: root).read(experience.id).withdrawn == nil { continue }
                     try await Self.settleExperience(experience, in: store, accepted: accepted, evidence: evidence)
                 }
                 if abandoned { continue }
-                for (id, obligations) in row.settledObligations ?? [:] {
-                    guard let experience = try await store.experience(id) else { continue }
+                for send in pending {
+                    let id = send.id
+                    guard let obligations = row.settledObligations?[id], let experience = try await store.experience(id) else { continue }
                     for (key, obligation) in obligations where experience.owes[key]?.phase.isSettled == false {
                         let change: ExperienceStore.Change = if let reason = obligation.reason {
                             .letGo(key: key, reason: reason)
@@ -152,6 +190,7 @@ extension AgentConversationStore {
                 }
                 let destination = "agent:" + row.agent
                 for item in row.queued ?? [] {
+                    guard changed || pending.contains(where: { $0.id == item.id }) else { continue }
                     let experience = Experience(id: item.id, kind: .message,
                         evidence: [.init(source: "agents/conversations", id: row.id), .init(source: "door", id: row.sourceSurface)],
                         addressedTo: [destination], owes: ["deliver": .init(to: "conversation:" + row.id), "accept": .init(to: destination),
@@ -164,6 +203,7 @@ extension AgentConversationStore {
                         try await Self.settleExperience(current, in: store, accepted: false, evidence: evidence, reason: .failed)
                     }
                 }
+                guard changed || pending.contains(where: { $0.id == row.operationID }) else { continue }
                 let exchange = row.exchanges?.last { $0.id == row.operationID }
                 let current = try await store.experience(row.operationID)
                 guard current != nil || exchange != nil || ["sending", "waiting"].contains(row.phase) else { continue }
@@ -202,6 +242,7 @@ extension AgentConversationStore {
                         evidence: .init(source: "agents/conversations", id: row.id))], to: experience.id)
                 }
             }
+            if let revision { Self.projected.withLock { $0[root] = (revision, contacts) } }
         }
     }
 

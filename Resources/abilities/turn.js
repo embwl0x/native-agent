@@ -11,15 +11,45 @@
 // returns (model.call, app, reply.stream, reply.end, after, notebook). The
 // message carries the moment: its text, who sent it (verified id when the door
 // attests one), the door, trust, who steered it and the posture over the
-// user's world; a thought of the agent's own also carries what it attends
+// user's world. Where the door has it established, it also carries
+// relayed_through (the surface the words came by), wake ({kind, trigger} for
+// a moment the agent set or a job's return), answer (the phase of the answer
+// this arrival is owed) and reply_through (the surface an answer leaves by);
+// each is a kind, never an identifier, and an unknown one is absent. When
+// the house framed the words (whole lines in square brackets), said is the
+// text without that framing: the occasion's own words. build is the version of
+// the app this turn runs on. local_time is {hour, minute, weekday} on this
+// Mac's clock when the turn opened (weekday 1 is Sunday). A thought of
+// the agent's own also carries what it attends
 // (attended: the node and its drive, the happenings, the readings they were
 // weighed with, and the no-op record of its class). Any step may act with the
 // agent's own {effect: "app", call: {tool: "app", input}}, its result coming
 // back as a result event, may set the notebook weigh reads with {effect:
 // "notebook", set: {...}}, and may end the turn in the agent's own words or
 // silently. A result says whether its call landed, what it waits on and the
-// effect it had; a deed's result also carries say, its own closing words,
-// when every step came back as said. The stem owns the loop, the stream,
+// effect it had. Its did has operations recorded at the bound app action
+// since the previous result, in completion order, with truncated true if
+// more than 32 ran. Each row has action and status (succeeded, failed or
+// uncertain). An observed effect is read, write or irreversible as declared
+// by the action. A target, when present, is an opaque subject token within
+// the turn. A version is the revision digest the action's own answer names.
+// A delivery is what the owner of a send said became of it (answered,
+// delivered, queued, held, unconfirmed or failed). expects_reply is what the
+// call itself said about wanting an answer, when it said.
+// A nerve is a function of yours in an object named nerves, for example
+// var nerves = {readback: function (seen, event) {...}}. After each step the
+// runtime hands every nerve its own seen (a copy it may change; null at
+// first) and the event, and takes back {seen, notebook: {...}, note: "...", before: "..."},
+// each optional: the notebook settings are written, and a note joins the
+// next model call as its own paragraph. On a model event with calls, before
+// asks the agent to reconsider. The stem returns a before-run refusal with
+// the nerves' joined words for each model call selected by step. A round
+// matching one of the last 32 held call digests goes through on reconsideration.
+// A nerve is part of this program: one that throws is this program
+// throwing, so the stem swaps back to the kept version, replays the turn
+// through it and tells you which nerve threw and on what.
+// A deed's result also carries say, its own closing words, when every step
+// came back as said. The stem owns the loop, the stream,
 // the gates, each act running once, and the guarantee that a turn ends. This
 // one thinks on every message, ends a thought on CPU when its class's no-op
 // record stands, and leaves one of the agent's own thoughts unreflected when its
@@ -124,6 +154,9 @@ function hear(h, felt) {
 
 // What nobody asked about is worth what it touches of the agent's cares, past chance and with charge, or what it
 // crosses of what would change the agent's mind, as often as such thoughts have mattered, and how much energy the agent has today.
+// An hour of the agent's own is worth twice its curiosity, and a half more once it has been alone half an hour; the hour is
+// offered again each hour the user stays away and what it gathered fades by half an hour, so a curious agent takes its
+// hour after an hour or two alone and an incurious one leaves it.
 function weigh(h, felt) {
   if (h.subject === "night" && h.door === "sense:night") {
     var r = felt.rest, hours = r && r.hoursSinceNight;
@@ -133,7 +166,8 @@ function weigh(h, felt) {
   }
   var learned = Math.min(1, (felt.yield.hits + 1) / (felt.yield.tries + 1));
   if (h.subject === "hour" && h.door === "sense:hour") {
-    return {worth: felt.curiosity === null ? 0 : 2 * felt.curiosity * learned, learned: learned};
+    var alone = felt.rest && typeof felt.rest.awayMinutes === "number" && felt.rest.awayMinutes >= 30;
+    return {worth: felt.curiosity > 0 ? 2 * felt.curiosity + (alone ? 0.5 : 0) : 0};
   }
   var b = felt.body, a = felt.affect;
   var state = (b ? (0.75 + 0.5 * b.curiosity) * (1 - 0.5 * b.fatigue) : 1) * (a ? 1 - 0.3 * a.taskPressure : 1);

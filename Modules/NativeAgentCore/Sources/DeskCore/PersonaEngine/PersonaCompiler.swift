@@ -3,18 +3,47 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `PersonaCompiler.swift` | Read and compile canonical persona documents and profile |
+// Blueprint: | `PersonaCompiler.swift` | Compile the held persona documents and profile, and render them in one layout per occasion |
 
 public actor PersonaCompiler {
+    public typealias Held = [String: [String: String]]
+
+    public struct Layout: Sendable, Equatable {
+        public enum Headings: Sendable, Equatable {
+            case titles
+            case files
+        }
+
+        public let documents: [String]
+        public let headings: Headings
+        public let userMemoryCore: [String]
+        public let trimmed: Bool
+
+        public init(documents: [String], headings: Headings = .titles, userMemoryCore: [String] = [], trimmed: Bool = false) {
+            self.documents = documents
+            self.headings = headings
+            self.userMemoryCore = userMemoryCore
+            self.trimmed = trimmed
+        }
+
+        public static func prompt(surface: String, userMemoryCore: [String] = []) -> Layout {
+            Layout(documents: ["IDENTITY"] + PersonaCompiler.canonicalDocOrder + ["surface:\(surface)"],
+                userMemoryCore: userMemoryCore, trimmed: true)
+        }
+
+        public static func dream(userMemoryCore: [String]) -> Layout {
+            Layout(documents: ["SOUL", "VOICE", "GROWTH", "USER", "AGENTS"], headings: .files, userMemoryCore: userMemoryCore)
+        }
+    }
+
     private struct ResolvedCompilation {
         let packet: PersonalityPacket
-        let personaRoot: URL
-        let activePersonaDirectory: URL?
         let documents: [PersonaContextDocumentSource]
     }
 
     internal let engine: PersonaEngine
 
+    private static let canonical = "canonical"
     private static let canonicalDocOrder: [String] = [
         "SOUL", "VOICE", "USER", "GROWTH", "MEMORY", "AGENTS",
     ]
@@ -27,108 +56,86 @@ public actor PersonaCompiler {
     public func compile(
         surface: String,
         personaOverride: String? = nil,
-        userMemoryCore: [String] = []
+        userMemoryCore: [String] = [],
+        held: Held
     ) async throws -> PersonalityPacket {
-        try await resolvedCompilation(
-            surface: surface,
-            personaOverride: personaOverride,
-            userMemoryCore: userMemoryCore
+        let persona = try Self.resolveActivePersona(held: held, personaOverride: personaOverride)
+        let documents = try Self.canonicalDocuments(persona: persona, held: held)
+        let identity = try Self.identityPrompt(dataRoot: await engine.dataRootURL)
+        return Self.resolvedCompilation(
+            surface: surface, persona: persona,
+            documents: documents, identity: identity, held: held, userMemoryCore: userMemoryCore
         ).packet
     }
 
-    public static func selectedPersonaID(root: URL, personaOverride: String?) throws -> String {
-        try resolveActivePersona(root: root, personaOverride: personaOverride).id
+    public static func selectedPersonaID(held: Held, personaOverride: String?) throws -> String {
+        try resolveActivePersona(held: held, personaOverride: personaOverride).id
     }
 
-    private func resolvedCompilation(
-        surface: String,
-        personaOverride: String?,
-        userMemoryCore: [String] = []
-    ) async throws -> ResolvedCompilation {
-        let root = await engine.personaRoot
-
-        let persona = try Self.resolveActivePersona(
-            root: root, personaOverride: personaOverride
-        )
-        let documents = try await canonicalDocuments(root: root, personaSubdir: persona.subdir)
-        let identity = try Self.identityPrompt(dataRoot: await engine.dataRootURL)
-        return try resolvedCompilation(
-            surface: surface, root: root, persona: persona,
-            documents: documents, identity: identity, userMemoryCore: userMemoryCore
-        )
-    }
-
-    private func canonicalDocuments(root: URL, personaSubdir: URL?) async throws -> [PersonaContextDocumentSource] {
+    private static func canonicalDocuments(
+        persona: (kind: String, id: String), held: Held
+    ) throws -> [PersonaContextDocumentSource] {
         var documents: [PersonaContextDocumentSource] = []
-        for (order, id) in Self.canonicalDocOrder.enumerated() {
-            if let personaSubdir, let override = try readDoc(root: personaSubdir, id: id, order: order) {
-                documents.append(override)
-            } else {
-                if id != "MEMORY" {
-                    _ = try await engine.createMissingRequiredDocument(id: id)
-                }
-                if let canonical = try readDoc(root: root, id: id, order: order, required: id != "MEMORY") {
-                    documents.append(canonical)
-                }
+        for (order, id) in canonicalDocOrder.enumerated() {
+            if let text = held[persona.id]?[id] {
+                documents.append(PersonaContextDocumentSource(
+                    id: id, persona: persona.id, content: text, canonicalOrder: order, surfaceOverride: false))
+            } else if let text = held[canonical]?[id] {
+                documents.append(PersonaContextDocumentSource(
+                    id: id, persona: canonical, content: text, canonicalOrder: order, surfaceOverride: false))
+            } else if id != "MEMORY" {
+                throw PersonaEngineError.missingRequiredDocument(document: id)
             }
         }
         return documents
     }
 
-    private func resolvedCompilation(
+    private static func resolvedCompilation(
         surface: String,
-        root: URL,
-        persona: (kind: String, id: String, subdir: URL?),
+        persona: (kind: String, id: String),
         documents: [PersonaContextDocumentSource],
         identity: String,
+        held: Held,
         userMemoryCore: [String] = []
-    ) throws -> ResolvedCompilation {
+    ) -> ResolvedCompilation {
         var documents = documents
-        if let guidance = try readDoc(root: root.appendingPathComponent("surfaces", isDirectory: true),
-            id: surface, order: Self.canonicalDocOrder.count, surfaceOverride: true) {
-            documents.append(guidance)
+        if let guidance = held[canonical]?["surface:\(surface)"] {
+            documents.append(PersonaContextDocumentSource(
+                id: "surface:\(surface)", persona: canonical, content: guidance,
+                canonicalOrder: canonicalDocOrder.count, surfaceOverride: true))
         }
         var activeDocs = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0.content) })
         activeDocs["IDENTITY"] = identity
-        let compiledSystemPrompt = Self.renderPrompt(
-            documents: activeDocs, surface: surface, userMemoryCore: userMemoryCore
-        )
-
-        let fingerprint = Self.fingerprint(documents: activeDocs, surface: surface)
-
         let packet = PersonalityPacket(
             surface: surface,
             personaKind: persona.kind,
             personaId: persona.id,
-            fingerprint: fingerprint,
-            compiledSystemPrompt: compiledSystemPrompt,
+            fingerprint: fingerprint(documents: activeDocs, surface: surface),
+            compiledSystemPrompt: render(activeDocs, .prompt(surface: surface, userMemoryCore: userMemoryCore)),
             activeDocs: activeDocs,
             extras: nil
         )
-        return ResolvedCompilation(
-            packet: packet,
-            personaRoot: root,
-            activePersonaDirectory: persona.subdir,
-            documents: documents
-        )
+        return ResolvedCompilation(packet: packet, documents: documents)
     }
 
-    public static func renderPrompt(
-        documents: [String: String],
-        surface: String? = nil,
-        userMemoryCore: [String] = []
-    ) -> String {
-        let surfaceID = surface.map { "surface:\($0)" }
-        let order = ["IDENTITY"] + canonicalDocOrder + (surfaceID.map { [$0] } ?? [])
-        return order.compactMap { id -> String? in
-            guard let document = documents[id] else { return nil }
-            let body = id == "USER"
-                ? UserMDAutogenMarkers.promptText(document, userMemoryCore: userMemoryCore) : document
-            if let surface, id == surfaceID {
-                return "Surface guidance for \(surface):\n\(body)"
+    public static func render(_ documents: [String: String], _ layout: Layout) -> String {
+        let sections = layout.documents.compactMap { id -> String? in
+            switch layout.headings {
+            case .titles:
+                guard let document = documents[id] else { return nil }
+                let body = id == "USER"
+                    ? UserMDAutogenMarkers.promptText(document, userMemoryCore: layout.userMemoryCore) : document
+                if id.hasPrefix("surface:") {
+                    return "Surface guidance for \(id.dropFirst("surface:".count)):\n\(body)"
+                }
+                return body.isEmpty ? nil : "# \(id)\n\(body)"
+            case .files:
+                let raw = documents[id] ?? ""
+                let body = id == "USER" ? UserMDAutogenMarkers.promptText(raw, userMemoryCore: layout.userMemoryCore) : raw
+                return "--- \(id).md ---\n" + (body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(empty)" : body)
             }
-            return body.isEmpty ? nil : "# \(id)\n\(body)"
         }.joined(separator: "\n\n")
+        return layout.trimmed ? sections.trimmingCharacters(in: .whitespacesAndNewlines) : sections
     }
 
     public static func identityPrompt(dataRoot: URL) throws -> String {
@@ -136,71 +143,22 @@ public actor PersonaCompiler {
         return "Your name is \(name). This saved name is authoritative even when your personal documents use an earlier name."
     }
 
-    public func contextSourceSnapshot(
-        surface: String,
-        personaOverride: String? = nil
-    ) async throws -> PersonaContextSourceSnapshot {
-        let resolved = try await resolvedCompilation(
-            surface: surface,
-            personaOverride: personaOverride
-        )
-        return contextSourceSnapshot(resolved)
-    }
-
     public func contextSourceSnapshots(
         surfaces: [String],
-        personaOverrides: [String: String] = [:]
+        personaOverrides: [String: String] = [:],
+        held: Held
     ) async throws -> [PersonaContextSourceSnapshot] {
-        let root = await engine.personaRoot
         let selected = PersonaSelection.current() ?? ""
         let identity = try Self.identityPrompt(dataRoot: await engine.dataRootURL)
-        var resolvedByOverride: [String: (kind: String, id: String, subdir: URL?)] = [:]
-        var documentsByPersona: [String: [PersonaContextDocumentSource]] = [:]
         var snapshots: [PersonaContextSourceSnapshot] = []
         for surface in surfaces {
-            let override = personaOverrides[surface] ?? selected
-            let persona: (kind: String, id: String, subdir: URL?)
-            if let cached = resolvedByOverride[override] {
-                persona = cached
-            } else {
-                persona = try Self.resolveActivePersona(
-                    root: root, personaOverride: override
-                )
-                resolvedByOverride[override] = persona
-            }
-            let documents: [PersonaContextDocumentSource]
-            if let cached = documentsByPersona[persona.id] {
-                documents = cached
-            } else {
-                let loaded = try await canonicalDocuments(root: root, personaSubdir: persona.subdir)
-                documentsByPersona[persona.id] = loaded
-                documents = loaded
-            }
-            let resolved = try resolvedCompilation(
-                surface: surface, root: root, persona: persona, documents: documents, identity: identity
-            )
-            snapshots.append(contextSourceSnapshot(resolved))
+            let persona = try Self.resolveActivePersona(held: held, personaOverride: personaOverrides[surface] ?? selected)
+            let documents = try Self.canonicalDocuments(persona: persona, held: held)
+            let resolved = Self.resolvedCompilation(
+                surface: surface, persona: persona, documents: documents, identity: identity, held: held)
+            snapshots.append(PersonaContextSourceSnapshot(packet: resolved.packet, documents: resolved.documents))
         }
         return snapshots
-    }
-
-    private func contextSourceSnapshot(_ resolved: ResolvedCompilation) -> PersonaContextSourceSnapshot {
-        let packet = resolved.packet
-        let root = resolved.personaRoot
-        let activeDirectory = resolved.activePersonaDirectory
-        var watched = Set<URL>([
-            root,
-            root.deletingLastPathComponent(),
-            root.appendingPathComponent("surfaces", isDirectory: true),
-        ])
-        if let activeDirectory { watched.insert(activeDirectory) }
-        return PersonaContextSourceSnapshot(
-            packet: packet,
-            personaRoot: root,
-            activePersonaDirectory: activeDirectory,
-            documents: resolved.documents,
-            watchedDirectories: watched.sorted { $0.path < $1.path }
-        )
     }
 
     public nonisolated static func compileProfile(
@@ -252,81 +210,28 @@ public actor PersonaCompiler {
     }
 
 
-    private static let personaMarkerDocs: Set<String> = ["SOUL", "VOICE", "GROWTH", "USER", "AGENTS"]
-
     private static func resolveActivePersona(
-        root: URL,
+        held: Held,
         personaOverride: String?
-    ) throws -> (kind: String, id: String, subdir: URL?) {
+    ) throws -> (kind: String, id: String) {
         if let raw = personaOverride ?? PersonaSelection.current() {
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty {
-                if name == "canonical" { return ("Default", "canonical", nil) }
-                let candidate = try selectedPersonaDirectory(name: name, root: root)
-                if try subdirHasMarker(candidate) {
-                    return ("Custom", name, candidate)
+            if !name.isEmpty, name != canonical {
+                guard held[name]?.isEmpty == false else {
+                    throw PersonaEngineError.underlying(
+                        "Selected persona \(name) holds nothing in mind. Repair the selection or select canonical.")
                 }
-                throw PersonaEngineError.rootUnreadable(
-                    reason: "Selected persona \(name) has no persona documents at \(candidate.path). Repair the selection or select canonical.")
+                return ("Custom", name)
             }
         }
-        return ("Default", "canonical", nil)
-    }
-
-    private static func selectedPersonaDirectory(name: String, root: URL) throws -> URL {
-        guard !name.isEmpty, name != ".", name != "..",
-              !name.contains("/"), !name.contains("\\"),
-              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw PersonaEngineError.rootUnreadable(reason: "persona name must be a safe directory name")
-        }
-        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
-        let candidate = root.appendingPathComponent(name, isDirectory: true)
-            .standardizedFileURL.resolvingSymlinksInPath()
-        guard let tail = NativeAgentWorkspaceRoot.relativePath(candidate.path, under: resolvedRoot.path), !tail.isEmpty else {
-            throw PersonaEngineError.rootUnreadable(reason: "selected persona directory is outside the persona root")
-        }
-        return candidate
-    }
-
-    private static func subdirHasMarker(_ dir: URL) throws -> Bool {
-        let isDirectory: Bool?
-        do { isDirectory = try dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory }
-        catch CocoaError.fileReadNoSuchFile { return false }
-        guard isDirectory == true else {
-            return false
-        }
-        for id in Self.personaMarkerDocs {
-            let f = dir.appendingPathComponent("\(id).md")
-            do {
-                if try f.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { return true }
-            } catch CocoaError.fileReadNoSuchFile { continue }
-        }
-        return false
-    }
-
-    private func readDoc(root: URL, id: String, order: Int, surfaceOverride: Bool = false, required: Bool = false) throws -> PersonaContextDocumentSource? {
-        let url = root.appendingPathComponent("\(id).md")
-        if try PersonaEngine.personaDocumentIsMissing(at: url) {
-            if required { throw PersonaEngineError.missingRequiredDocument(path: url.path) }
-            return nil
-        }
-        let content: String
-        do { content = try PersonaEngine.readPersonaDocument(at: url) }
-        catch {
-            throw PersonaEngineError.rootUnreadable(
-                reason: "cannot read \(url.path): \(error.localizedDescription). Repair or restore this document before continuing."
-            )
-        }
-        return PersonaContextDocumentSource(id: surfaceOverride ? "surface:\(id)" : id,
-            fileURL: url, content: content, canonicalOrder: order,
-            optional: surfaceOverride || id == "MEMORY", surfaceOverride: surfaceOverride)
+        return ("Default", canonical)
     }
 
     public static func fingerprint(documents: [String: String], surface: String) -> String {
         var documents = documents
         let surfaceID = "surface:\(surface)"
         if let guidance = documents.removeValue(forKey: surfaceID) {
-            documents["surfaceGuidance"] = renderPrompt(documents: [surfaceID: guidance], surface: surface)
+            documents["surfaceGuidance"] = render([surfaceID: guidance], Layout(documents: [surfaceID]))
         }
         var hasher = SHA256()
         let ids = documents.keys.sorted()

@@ -42,22 +42,31 @@ can make a later-created item with that handle visible. A damaged base is rebuil
 by replaying the checked previous generation with its recorded work-retention day.
 If the Desk's compacted state cannot be read or rebuilt, the user can restore a
 verified local point that captured the Desk under Trust → Advanced → Backups.
-For a verified iCloud Drive → NativeAgent-Backups snapshot, quit NativeAgent,
-move the current `desk` folder aside and copy `data/desk` into the active data
+For an iCloud Drive → NativeAgent-Backups snapshot, first
+[verify and unpack the copy](canonical_data_paths.md#off-disk-recovery).
+Quit NativeAgent, move the current `desk` folder aside and copy `data/desk` into the active data
 root before reopening NativeAgent.
 
 A `DeskItem` has a stable handle and a permanent visible number.
 `DeskState.matching` resolves a handle, number, `desk.<number>`,
 `#<number>`, number with title or exact title. Where a name is ambiguous, use the handle.
 Read with `app {"page":"desk"}` and open a row by its item address.
-`ToolDispatcher` owns `desk.read` paging for notes, refs, detail and
-archived rows. `waiting_on_user:true` filters the live list by recorded Desk
-owner waits and MY QUEUE steps filed for user messages or presence. A
-descriptive wait counts when it leads with the user's saved profile name or
-a name they went by before (a wait that leads with someone else's work and names the user later is that party's): `personality.user_name` keeps each earlier name in
-the profile, so a wait written under one still counts.
+`desk.read` lists board or query results in `items`. For a live item,
+`desk.read {handle}` returns `record` and three sibling arrays. `children`
+holds its direct parts, `notes` starts with the newest note and `linked_evidence`
+holds its refs. Each can be empty. `offset`, `total` and `has_more` describe
+`items` or `children`. Follow `next_read`, `next_notes` and `next_links` for
+their respective pages. With `detail_offset`, read `record` and `detail_text`.
+
+`waiting_on_user:true`, Home's Waiting on you row and the phone
+question all use the owner case of `DeskNextMove`. A message or presence trigger
+is an event. It asks nothing of the user. The reserved party `owner` (also
+`user` or `human`) and an exact saved name identify the user. For older waits
+this includes exact first names and names preserved by `personality.user_name`.
+A longer description beginning with one of those names stays a separate wait.
 Follow the returned offsets. Read a finished item by exact handle with
-`include_archived:true`. `next_archive_read` carries further archive pages.
+`include_archived:true`. Archived rows are in `archives.items` and
+`next_archive_read` carries further archive pages.
 A failed archive read carries its cause.
 An exact live handle can also name an Inbox card. `desk.read` reports an
 unreadable Inbox when the handle requires a card lookup. Door pages use the
@@ -88,22 +97,57 @@ row per open step, with what it waits on and what brings it back. Its notes and 
 behind `desk.read {handle}`.
 
 `MyQueue` files a `DeskStep` with `queue.add` and updates its named fields
-with `queue.update`. The step holds the timing or causal wait, words, habit
+with `queue.update`; `text` there replaces the step's words whole. A new `when` on a step another party still holds is saved and the receipt's `timing` says the wait still governs until the step is handed back. The step holds the timing or causal wait, words, habit
 and ending where declared. Use `queue.done` or `queue.drop` with its exact ID.
 Queue updates, causal waits, and closure recognize the `desk.` number prefix
 regardless of case.
+An explicit queue close by the agent releases a single eligible return
+already ended on that step, even if cleanup after the close fails. An
+ambiguous or unconfirmed linked judgment is owed for review in Ongoing work.
+
+[After-turn promise capture](INTENTIONS.md#promises-the-agent-makes) preserves an existing
+step's instructions. On the reviewed revision, `MyQueue.capture` keeps or changes its condition
+and `DeskStore` commits the step reference and a note for any additional work together. Capture
+preserves the item's title subject to the existing withholding rule. Explicit `queue.update`
+remains the way to replace the words. A new source quote takes its own evidence
+session and turn together. Repeating or omitting the quote keeps the earlier
+source. The delivery session and reply route of an existing queue entry stay
+with the entry. Older steps with no recorded evidence session never infer it
+from the delivery route. See [the Desk read](ONE_DOOR.md) for the source pair.
+
 `MyQueue` settles any retained habit result before choosing the step's ending, including for `desk.close` and subtree closes.
 Repeated matching closure reads the retained outcome. The
 [intentions contract](INTENTIONS.md) owns timing, readiness, causal offers,
 promise filing and completion evidence.
 
-`DeskSequencing` reads dependencies on other Desk work. A declared wait on a
-pursuit, a queue step or any open item the agent carries follows the
-[causal wait contract](INTENTIONS.md#declared-pursuit-waits): `desk.wait` with `on` set to one
-cause (`{at}`, `{happening}` or `{desk}`) files it on the item itself, so the item comes back
-when that cause arrives; if the item is blocked by a described wait, declaring the cause clears
-that block. A wait described only in words is a status that cannot release itself: only a status
-change ends it, and, unless it waits on the user, it still comes back once a day to be looked at again.
+[DeskNextMove](../Modules/NativeAgentCore/Sources/DeskCore/Desk/DeskNextMove.swift)
+decides who owes the next move. An explicit party takes precedence over an
+assignment and the step's filed timing. Ordinary open work the agent takes on or
+leaves unassigned comes back in free time [once per ready revision](INTENTIONS.md#moments)
+unless a condition holds it.
+`desk.read` and `queue.list` report the effective `next_move`, `when` and
+`comes_back`. Saved step references retain the filing history.
+
+A pursuit stays on the board. Its steps link to it through `lane_of`.
+While a step is live, the pursuit waits for the last live step to end.
+When that happens, the Desk names the ended step and the
+[one return on the agent's own turn](INTENTIONS.md#when-the-last-pursuit-step-ends).
+After that return is spent, a pursuit with no step or wait reads
+`no automatic return`. A declared wait keeps its own cause.
+Canceling a step leaves the pursuit open. Vetoing the pursuit ends it.
+
+Use `desk.wait` with the same handle for board work and queue steps.
+
+| `on` | What happens |
+|---|---|
+| `"agent"` | Take the item back. Ordinary work returns in free time. This replaces a named wait, declared cause or ordinary step timing. Independent dependencies and deferrals still apply. Bound habits, fixed speech, rhythms and card conditions keep their timing. |
+| `"owner"` | Put the question in `note`. The agent sees the wait on the user's [next verified message](INTENTIONS.md#the-agents-words-for-it) and judges whether to take it back. An unrelated message leaves the wait in place. |
+| Another name, conversation or description | Hold for that party or condition until handed back. For automatic return on a contact's reply use the send's `wait_on` id. |
+| A Desk or experience id, or a list | `DeskSequencing` holds the work until the dependencies settle. |
+| `{at}`, `{happening}` or `{desk}` | A [declared cause](INTENTIONS.md#declared-pursuit-waits) replaces a described block on a pursuit, queue step or other carried item and brings it back when that cause arrives. |
+
+A live Codex or Claude Code send needs no wait: its job returns the answer
+to the conversation that sent it, once. Read an ended job with `agent.read {job}`.
 Complete item detail checks each named dependency in the recorded experience
 store without initializing it. It reports open, settled, unresolved or unavailable.
 `DeskBlockedOnArgs` and `DeskDeferArgs` require strings for `blocked_on` and
@@ -125,7 +169,8 @@ without a note. `desk.close`, `desk.wait`, `desk.note`,
 `desk.set_status`, `desk.blocked_on` and `desk.work_log` hand the door the
 operations they committed, and the door reads them back with one `desk.read`
 per affected handle: a close by its stored status, a status by its stored
-status and waiting party, a blocker change by its blocker handles, and a note
+status and waiting party, a handback that refiles a step by its current
+`step_ref`, a blocker change by its blocker handles, and a note
 or work log by a note with the operation's timestamp and exact text. A note the
 read clips, or one missing from a read whose notes continue, is `unknown`, not
 a mismatch. Title, reference, cadence, notify and ordinary defer writes carry
@@ -144,6 +189,15 @@ same way when its note does not confirm, carrying the saved `wait_for`.
 An unreadable saved mute date counts as unmuted.
 The user can still change reminder settings, and direct and urgent Desk notifications
 still follow their own consent rules.
+Notification checks use the Desk's existing replay of the base and operation log.
+They count direct blockers with the same rule as sequencing and look up parents
+by handle. Settlement rechecks both files under the Desk lock, compares the
+observed items and checks the reminder settings before accepting the proposal.
+When only the person's delivery record changes or quiet hours end, the runner checks
+for held notices and keeps the next Desk deadline. Startup, Desk edits, settings,
+policy edits, clock changes and due Desk deadlines take precedence when wakes coincide.
+If a notice or digest still needs a delivery stamp, the next wake reconciles it against
+the Desk. A failed or interrupted policy check also leaves review pending.
 
 `PartRunStore` owns stopped part checkpoints. `DeskStore` keeps
 their reservations on the referenced live items while the checkpoint is

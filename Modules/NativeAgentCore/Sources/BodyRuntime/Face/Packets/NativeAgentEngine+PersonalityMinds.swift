@@ -18,8 +18,8 @@ extension NativeAgentEngine {
                 let split = ChatComposerModelGroup.splitsByVendor(models.map(\.id))
                 return try models.map { model in
                     PartFace.Control.Option(id: try personalityMindID(provider.provider_id, model.id),
-                        label: provider.display_name + " · " + model.name,
-                        path: ChatComposerModelGroup.menuPath(account: provider.display_name, modelID: model.id,
+                        label: provider.shownName + " · " + model.name,
+                        path: ChatComposerModelGroup.menuPath(account: provider.shownName, modelID: model.id,
                                                              name: model.name, splitByVendor: split))
                 }
             }
@@ -27,7 +27,8 @@ extension NativeAgentEngine {
             if let providerID, let preference {
                 selected = try personalityMindID(providerID, preference.model)
             } else { selected = nil }
-            let saved = [providerID, preference?.model].compactMap { $0 }.joined(separator: " · ")
+            let savedAccount = providerID.map { id in connections.first { $0.provider_id == id }?.shownName ?? id }
+            let saved = [savedAccount, preference?.model].compactMap { $0 }.joined(separator: " · ")
             let unoffered = selected.map { id in !options.contains { $0.id == id } } ?? false
             let savedRow = connections.first { $0.provider_id == providerID }?.models.first { $0.id == preference?.model }
             let awaitingList = savedRow.map { !$0.isOffered } ?? false
@@ -44,7 +45,7 @@ extension NativeAgentEngine {
                 control: options.isEmpty ? nil : .choice(options, selected: selected, call: PartFace.Call("personality.mind")))]
             for provider in connections where provider.auth_status.eligible || provider.provider_id == providerID {
                 if let note = provider.models_note, !note.isEmpty {
-                    rows.append(.init(id: "mind-catalog:" + provider.provider_id, title: provider.display_name, detail: note,
+                    rows.append(.init(id: "mind-catalog:" + provider.provider_id, title: provider.shownName, detail: note,
                                       tone: provider.offeredModels.isEmpty ? .attention : nil))
                 }
             }
@@ -58,7 +59,7 @@ extension NativeAgentEngine {
     func personalityResetLever() -> PartFace.Section {
         .init(id: "reset", title: "Reset identity", style: .list, rows: [
             .init(id: "reset", title: "Identity documents",
-                detail: "SOUL, VOICE, USER, GROWTH and AGENTS are backed up, then cleared. The onboarding wizard appears next launch.",
+                detail: "SOUL, VOICE, USER, GROWTH and AGENTS leave mind; what they held stays in its history. The onboarding wizard appears next launch.",
                 actions: [.init(id: "reset", label: "Reset identity", role: .destructive, doors: ["mac"], call: PartFace.Call("personality.reset"))])
         ])
     }
@@ -80,7 +81,7 @@ extension NativeAgentEngine {
             throw PartCallError(code: "reset_failed",
                 message: "The identity documents were not reset: " + (result.error ?? "the reset owner gave no reason."))
         }
-        return "Reset complete. \(result.backedUp.count) document(s) backed up. The onboarding wizard appears next launch."
+        return "Reset complete. The onboarding wizard appears next launch."
     }
 
     @MainActor func personalityMindChoice(_ value: String?) async throws -> @MainActor () async throws -> String {

@@ -6,7 +6,7 @@ import SenseCore
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AgentScreen+RecentLife.swift` | Read recent thoughts, acts and owed events from the experience record |
+// Blueprint: | `AgentScreen+RecentLife.swift` | Read recent thoughts, resolve recorded act effects to their causes and show owed events |
 
 extension AgentScreen {
     static func elsewhereRoom(workspace: WorkspaceOperation, dataRoot: URL, scope: String, now: Date = Date()) async -> String {
@@ -26,6 +26,7 @@ extension AgentScreen {
         let target: String?
         let outcome: Experience.Outcome
         let at: Date
+        let cause: [String]
     }
 
     package struct ElsewhereReading: Sendable {
@@ -37,36 +38,38 @@ extension AgentScreen {
         fileprivate var peerNames: [String: String] = [:]
         fileprivate var desk: DeskState?
         package fileprivate(set) var since: Date?
-        package var lastThought: (id: String, at: Date, words: String)?
+        package var lineage: Set<String> = []
+        package var lastThought: (id: String, answer: String, at: Date, words: String)?
         package var failed: Bool { failure != nil || !rowFailures.isEmpty || !actFailures.isEmpty }
     }
 
-    package static func readElsewhere(dataRoot: URL, scope: String?, turn: Date,
+    package static func readElsewhere(dataRoot: URL, scope: String?, members: [String] = [], lineage: Set<String> = [], turn: Date,
                                       since: Date?) async -> ElsewhereReading? {
         do {
             guard try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) else { return nil }
-            let read = try await ExperienceStore.at(dataRoot).conversationLife(in: scope, since: since, through: turn)
+            let read = try await ExperienceStore.at(dataRoot).conversationLife(in: (scope.map { [$0] } ?? []) + members,
+                                                                              since: since, through: turn, includeActs: scope != nil)
             let rows = read.rows.experiences
             let indexed = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
             let lastThought = rows.first { row in
                 row.kind == .thought && row.outcome?.thought?.isEvidence == true && row.steeredBy == []
-            }.flatMap { row -> (id: String, at: Date, words: String)? in
+            }.flatMap { row -> (id: String, answer: String, at: Date, words: String)? in
                 guard let at = NativeTimestampFormat.parseISO8601FractionalFirst(row.at),
                       let run = row.thought?.run, let answer = indexed[Experience.answer(run: run)], answer.steeredBy == [],
                       let words = answer.face?.words, !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return (row.id, at, words)
+                return (row.id, answer.id, at, words)
             }
             let acts: (lines: [ElsewhereAct], failures: [String])
             if let scope {
                 do {
-                    acts = try await elsewhereActs(dataRoot: dataRoot, scope: scope, since: read.since, now: turn, indexed: indexed,
+                    acts = try await elsewhereActs(read.acts, dataRoot: dataRoot, scope: scope, since: read.since, now: turn, indexed: indexed,
                         sessions: SessionConversation(dataRoot: dataRoot))
                 } catch {
                     return ElsewhereReading(failure: nameFailure(error), since: read.since, lastThought: lastThought)
                 }
             } else { acts = ([], []) }
             var reading = ElsewhereReading(rowFailures: read.rows.unreadable.map(\.words), rows: rows,
-                acts: acts.lines, actFailures: acts.failures, since: read.since, lastThought: lastThought)
+                acts: acts.lines, actFailures: acts.failures, since: read.since, lineage: lineage, lastThought: lastThought)
             if scope != nil, !rows.isEmpty || !acts.lines.isEmpty {
                 reading.desk = try? await DeskStore(dataRoot: dataRoot).liveState()
                 do { reading.peerNames = try AgentContactIdentity(dataRoot: dataRoot).peerNames }
@@ -76,8 +79,9 @@ extension AgentScreen {
         } catch { return ElsewhereReading(failure: nameFailure(error)) }
     }
 
-    private static func elsewhereActs(dataRoot: URL, scope: String, since: Date, now: Date, indexed: [String: Experience],
-                                      sessions: SessionConversation) async throws -> (lines: [ElsewhereAct], failures: [String]) {
+    private static func elsewhereActs(_ read: ExperienceStore.Folded, dataRoot: URL, scope: String, since: Date, now: Date,
+                                      indexed: [String: Experience], sessions: SessionConversation) async throws
+        -> (lines: [ElsewhereAct], failures: [String]) {
         let path = dataRoot.appendingPathComponent("experiences/experiences.sqlite").path
         func unavailable(_ detail: String) -> ToolFailureError {
             ToolFailureError("Actions elsewhere could not be read: " + detail, effects: .none, owner: path,
@@ -85,7 +89,6 @@ extension AgentScreen {
         }
         do {
             let store = ExperienceStore.at(dataRoot)
-            let read = try await store.born(kinds: [.act], after: since, limit: Int.max)
             let born = read.experiences
             let effected = Set(born.filter { $0.outcome?.effects == .occurred }.map(\.id))
             var dispatchUnreadable = 0
@@ -111,7 +114,7 @@ extension AgentScreen {
                 guard row.kind == .heard else { return nil }
                 return row.evidence.first { $0.source.hasPrefix("chat/messages/") && $0.source.hasSuffix(".jsonl") }
             }
-            var candidates: [(act: String, reference: String, session: String, outcome: Experience.Outcome, at: Date)] = []
+            var candidates: [(act: Experience, reference: String, session: String, outcome: Experience.Outcome, at: Date)] = []
             var native: [ElsewhereAct] = []
             var failures: [String] = []
             func gap(_ error: Error) {
@@ -136,7 +139,7 @@ extension AgentScreen {
                     if !disclosesRecentLifeWords(act) { targets[act.id] = nil }
                     if mindActs.contains(act.id) {
                         if scope != Attention.stream {
-                            native.append(ElsewhereAct(id: act.id, door: ownDoor, personDoor: false, target: targets[act.id], outcome: outcome, at: at))
+                            native.append(ElsewhereAct(id: act.id, door: ownDoor, personDoor: false, target: targets[act.id], outcome: outcome, at: at, cause: act.cause))
                         }
                         continue
                     }
@@ -158,10 +161,7 @@ extension AgentScreen {
                                 next = read
                             }
                         }
-                        guard let next else {
-                            if cause.cause.allSatisfy({ $0.hasPrefix("wake-") }) { break }
-                            throw unavailable("Cause " + first + " is not recorded yet.")
-                        }
+                        guard let next else { break }
                         visited.insert(next.id)
                         cause = next
                     }
@@ -174,7 +174,7 @@ extension AgentScreen {
                     guard sessions.kind(session) != nil else {
                         throw unavailable("Conversation classification is unavailable for " + session + ".")
                     }
-                    candidates.append((act.id, "message:" + session + "/" + transcript.id, session, outcome, at))
+                    candidates.append((act, "message:" + session + "/" + transcript.id, session, outcome, at))
                 } catch { gap(error) }
             }
             guard !candidates.isEmpty else { return (native, failures) }
@@ -199,8 +199,8 @@ extension AgentScreen {
                         throw unavailable("The originating transcript row has unreadable content or time for " + candidate.reference + ".")
                     }
                     guard let door = spokenDoor(speech, kind: kind) else { return nil }
-                    return ElsewhereAct(id: candidate.act, door: door, personDoor: door != "bridge" && door != ownDoor,
-                        target: targets[candidate.act], outcome: candidate.outcome, at: candidate.at)
+                    return ElsewhereAct(id: candidate.act.id, door: door, personDoor: door != "bridge" && door != ownDoor,
+                        target: targets[candidate.act.id], outcome: candidate.outcome, at: candidate.at, cause: candidate.act.cause)
                 } catch { gap(error); return nil }
             }
             return ((native + lines).sorted { ($0.at, $0.id) < ($1.at, $1.id) }, failures)
@@ -218,13 +218,13 @@ extension AgentScreen {
     }
 
     fileprivate static func disclosedActs(_ reading: ElsewhereReading, peer: Bool, shown: Set<String>) -> [ElsewhereAct] {
-        reading.acts.filter { (!peer || $0.personDoor) && !shown.contains($0.id) }
+        reading.acts.filter { (!peer || $0.personDoor) && !shown.contains($0.id) && !$0.cause.contains(where: reading.lineage.contains) }
     }
 
-    package static func breath(dataRoot: URL, scope: String, peer: Bool, since: Date?, shown: Set<String>,
+    package static func breath(dataRoot: URL, scope: String, peer: Bool, since: Date?, shown: Set<String>, lineage: Set<String>,
                                now: Date) async -> (text: String?, read: Bool, acts: [String]) {
-        guard let reading = await readElsewhere(dataRoot: dataRoot, scope: scope, turn: now, since: since)
-        else { return (nil, true, []) }
+        guard let reading = await readElsewhere(dataRoot: dataRoot, scope: scope, lineage: lineage, turn: now, since: since)
+        else { return (nil, false, []) }
         if let failure = reading.failure { return (failure, false, []) }
         let lines = lifeLines(reading, scope: scope, peer: peer, shown: shown, now: now,
                               wordCap: turnWordCap, totalCap: turnTotalCap)
@@ -233,19 +233,17 @@ extension AgentScreen {
     }
 
     package static func elsewhere(dataRoot: URL, scope: String, surface: String, peer: Bool, turn: Date?,
-                                  reading: ElsewhereReading? = nil, shown: Set<String> = []) async -> String? {
-        guard door(surface) != nil else { return nil }
-        do { guard try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) else { return nil } }
-        catch { return nameFailure(error) }
+                                  reading: ElsewhereReading? = nil, shown: Set<String> = []) async -> (text: String?, through: Date?)? {
+        guard door(surface) != nil || scope == Attention.stream else { return nil }
         let now = turn ?? Date()
         let gathered: ElsewhereReading?
         if let reading { gathered = reading }
         else { gathered = await readElsewhere(dataRoot: dataRoot, scope: scope, turn: now, since: nil) }
-        guard let reading = gathered else { return nil }
-        if let failure = reading.failure { return failure }
+        guard let reading = gathered else { return (nil, nil) }
+        if let failure = reading.failure { return (failure, reading.since) }
         let lines = lifeLines(reading, scope: scope, peer: peer, shown: shown, now: now,
                               wordCap: turnWordCap, totalCap: turnTotalCap)
-        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        return (lines.isEmpty ? nil : lines.joined(separator: "\n"), reading.failed ? reading.since : now)
     }
 
     private static func lifeLines(_ reading: ElsewhereReading, scope: String, peer: Bool, shown: Set<String> = [],
@@ -299,6 +297,26 @@ extension AgentScreen {
                 return "an agent"
             }
         }
+        func heardSpeaker(_ heard: Experience, quote: String, sender: String?) -> String {
+            guard !quote.isEmpty, let attribution = heard.attribution else {
+                return party(sender, disclose: !peer && disclosesRecentLifeWords(heard), unknown: "an unknown sender")
+            }
+            let speaker: String = switch attribution.speaker {
+            case .owner: "the user"
+            case .person: "a person"
+            case .peer(let id): party("peer:" + id, disclose: true, unknown: "an agent")
+            case .myself: "myself"
+            case .helper: "a helper"
+            case .body: "the app"
+            case .unknown: attribution.evidence == .reported ? "a reported but unverified sender" : "an unknown sender"
+            }
+            let relay = attribution.relay
+            if let id = relay.contactID, attribution.speaker != .peer(id: id) {
+                return speaker + " through " + name("peer:" + id)
+            }
+            if let via = relay.via { return speaker + " via " + clip(ChatSecretRedactor.redactText(via), 100) }
+            return speaker
+        }
         func owed(_ rows: [Experience]) -> String {
             let open = rows.filter(disclosesRecentLifeWords).flatMap { row in row.owes.sorted { $0.key < $1.key }.filter { !$0.value.phase.isSettled }
                 .map { $0.key + " to " + name($0.value.to) } }
@@ -308,7 +326,7 @@ extension AgentScreen {
                                 "deliver:telegram": "Telegram", "deliver:slack": "Slack"]
         var lines: [(at: Date, text: String)] = []
         var conversationPrefix: String?
-        for row in reading.rows {
+        for row in reading.rows where ![.heard, .answer].contains(row.kind) || !SessionStrand.holds(row, in: reading.lineage) {
             guard let at = NativeTimestampFormat.parseISO8601FractionalFirst(row.at), at > since, at <= now,
                   !shown.contains(row.id), !thoughts.contains(row.id), !(row.kind == .heard && answered.contains(row.id)) else { continue }
             let ask = row.kind == .answer ? row.cause.compactMap { indexed[$0] }.first(where: { $0.kind == .heard }) : nil
@@ -333,12 +351,14 @@ extension AgentScreen {
                       let prose = answer.face?.words, !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                 let door = row.happening?.door ?? recordedDoor ?? conversation.map { "conversation:" + $0 } ?? row.addressedTo.first ?? "self"
                 let disclose = disclosesRecentLifeWords(row)
+                let due = !peer && disclose ? owed([row, answer]) : ""
+                if due.isEmpty, reading.lineage.contains(answer.id) { continue }
                 line = name(door, disclose: !peer && disclose) + ", thought, " + elapsed + ", I thought"
                 if disclose {
                     let quote = words(answer)
                     if !quote.isEmpty { line += ": " + quote }
                 }
-                if !peer && disclose { line += owed([row, answer]) }
+                line += due
             } else {
                 let destination = row.addressedTo.first { $0 == "person" || $0 == "self" || isAgent($0) }
                 let contactConversation = source.face?.from == "self" && conversation.map { session in
@@ -384,7 +404,7 @@ extension AgentScreen {
                     conversationPrefix = conversationPrefix ?? id
                 }
                 if let ask {
-                    let speaker = party(sender, disclose: !peer && disclosesRecentLifeWords(ask), unknown: "an unknown sender")
+                    let speaker = heardSpeaker(ask, quote: askWords, sender: sender)
                     let request = speaker == "myself" ? "I asked myself" : "\(speaker) asked"
                     line = "\(request), \(location), \(elapsed)"
                     if !askWords.isEmpty { line += ": " + askWords }
@@ -393,7 +413,7 @@ extension AgentScreen {
                     let action: String
                     switch row.kind {
                     case .heard:
-                        action = "I heard from " + party(sender, disclose: disclose, unknown: "an unknown sender")
+                        action = "I heard from " + heardSpeaker(row, quote: rowWords, sender: sender)
                     case .answer:
                         action = "I answered " + party(destination, disclose: disclose, unknown: "an unknown sender")
                     case .message where row.owes["repair"] != nil:

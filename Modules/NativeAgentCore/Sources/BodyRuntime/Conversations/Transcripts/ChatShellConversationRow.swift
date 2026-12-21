@@ -11,7 +11,6 @@ public enum ChatShellConversationRow {
         return doors().first { row in row.contact.map { session.id.hasPrefix(ContactThread.prefix(owner: $0.id)) } == true }
     }
 
-    public static let bridgePrefix = BridgeRoutingPrefix.prefix
     public static let titleLimit = 30
 
     public static func isWorking(_ session: NativeAgentShared.ChatSession) -> Bool {

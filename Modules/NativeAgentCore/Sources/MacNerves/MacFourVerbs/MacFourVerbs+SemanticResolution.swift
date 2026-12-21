@@ -11,13 +11,13 @@ import UserNotifications
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacFourVerbs+SemanticResolution.swift` | `MacFourVerbs`: `typeWithoutTarget`, `sightAndResolve`, `noMatchReply`, `ambiguousReply` (a named act's sight: targetless typing at focus, the fresh read held to its window, name resolution with motion samples, live-checked memory and bare fields; no match and ambiguity answer without acting) |
+// Blueprint: | `MacFourVerbs+SemanticResolution.swift` | `MacFourVerbs`: `typeWithoutTarget`, `sightAndResolve`, `noMatchReply`, `ambiguousReply` (a named act's sight: targetless typing at focus, the fresh read held to its window or to the window named by its title, name resolution with motion samples, live-checked memory and bare fields; no match and ambiguity answer without acting) |
 extension MacFourVerbs {
     func typeWithoutTarget(verb: MacActVerb, target: String, text: String?, app: String?, carry: SightCarry?, expect: FrontExpectation?,
                            attention: BurstAttention?, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply? {
         if verb == .type, target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let text {
             if app != nil { return Self.needsFront("typing at keyboard focus needs the app in front", app: app) }
-            var before = carry?.take()
+            var before = await carry?.take(app: nil, expectedPid: expect?.pid, turn: turn, context: context)
             var windowlessPid: Int32?
             if before == nil {
                 switch await sight(part: nil, turn: turn, context: context) {
@@ -33,16 +33,28 @@ extension MacFourVerbs {
         return nil
     }
 
-    func sightAndResolve(verb: MacActVerb, rawVerb: String, target: String, text: String?, mode: MacTypeMode, app: String?,
+    func sightAndResolve(verb: MacActVerb, rawVerb: String, target: String, text: String?, mode: MacTypeMode, app: String?, window: String?,
                          expect: FrontExpectation?, carry: SightCarry?, attention: BurstAttention?,
                          firstSighted: (label: String, kind: String, window: MacAXWindowIdentity)?, turn: Turn, context: MacOperationContext)
         async -> ActOnceStep<(sighting: Sighting, resolution: Resolution, reobservedAfterTransientMiss: Bool, fromMemory: Bool,
                               bareFields: [ActTarget], bareFieldHit: Bool)> {
         var sighting: Sighting
-        if let carried = carry?.take() {
+        let carried = await carry?.take(app: app, expectedPid: expect?.pid, turn: turn, context: context)
+        func resolve(_ targets: [ActTarget], in view: Sighting) -> Resolution {
+            verb == .scroll ? Self.resolveScrollTarget(target, among: targets, viewport: view.visibleFrame ?? view.windowFrame)
+                : Self.resolve(target, among: targets, pressing: [.click, .select, .toggle, .open].contains(verb))
+        }
+        let needsFreshVisual = carried.map { view in
+            if case .hit(let hit) = resolve(view.targets, in: view) {
+                return (hit.isSupplemental || hit.physicalOnly) && hit.sourceAXPath == nil
+            }
+            return false
+        } ?? false
+        if let carried, !needsFreshVisual {
             sighting = carried
         } else {
-            switch await sight(part: nil, app: app, seek: verb == .scroll || Self.isMenuPath(target) ? nil : target, turn: turn, context: context) {
+            switch await sight(part: nil, app: app, window: window, seek: verb == .scroll || Self.isMenuPath(target) ? nil : target, turn: turn,
+                               context: context) {
             case .blind(let reply):
                 if mode == .replace, reply.detail["status"] == .string("in_process_route") {
                     if let expect, !PersonOnlyWindows.isOwnProcess(expect.pid) {
@@ -76,23 +88,19 @@ extension MacFourVerbs {
            let menu = await menuCommandReply(target, verb: verb, app: app, seen: sighting, turn: turn, context: context) {
             return .reply(menu)
         }
-        let scrollViewport = sighting.visibleFrame ?? sighting.windowFrame
-        func resolve(_ targets: [ActTarget]) -> Resolution {
-            verb == .scroll ? Self.resolveScrollTarget(target, among: targets, viewport: scrollViewport)
-                : Self.resolve(target, among: targets, pressing: [.click, .select, .toggle, .open].contains(verb))
-        }
         var acquisitionSamples = 0
-        if app == nil {
+        if app == nil, window == nil {
+            let view = sighting
             let acquisition = await reacquireSight(for: target, sighting: &sighting, turn: turn, context: context) {
-                if case .none = resolve($0) { return true }
+                if case .none = resolve($0, in: view) { return true }
                 return false
             }
             if let reply = acquisition.reply { return .reply(reply) }
             acquisitionSamples = acquisition.samples
         }
         let reobservedAfterTransientMiss = acquisitionSamples > 0
-        var resolution = resolve(sighting.targets)
-        if app == nil, verb == .click || verb == .open {
+        var resolution = resolve(sighting.targets, in: sighting)
+        if app == nil, window == nil, verb == .click || verb == .open {
             let sampledApp = sighting.bundleIdentifier ?? sighting.appName
             for _ in 0..<max(0, 2 - acquisitionSamples) {
                 guard case .hit(let candidate) = resolution,
@@ -135,6 +143,7 @@ extension MacFourVerbs {
             if let hit = bare.hit { resolution = .hit(hit); bareFieldHit = true } else { bareFields = bare.candidates }
         }
         if mode == .replace, unanswered, verb == .type, let text, firstSighted == nil, Self.typesAtFocus(target, in: sighting) {
+            if let window { return .reply(Self.byNameIn(window)) }
             if app != nil { return .reply(Self.needsFront("typing where the keyboard focus is takes real keystrokes", app: app, screen: sighting.render)) }
             let focused = sighting.targets.first { !$0.isSupplemental && $0.sourceAXPath == sighting.focusPath }
             return .reply(await typeKeystrokes(text, into: focused.map(Self.name) ?? "the focused element",

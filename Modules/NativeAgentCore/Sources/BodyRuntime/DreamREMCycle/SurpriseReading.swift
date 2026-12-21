@@ -37,9 +37,32 @@ public struct SurpriseReading: Sendable {
         }
     }
     public struct Timed: Sendable {
+        enum Execution: Sendable, Equatable {
+            case version(String), unknown, ambiguous
+
+            func joined(with other: Self) -> Self { self == other ? self : .ambiguous }
+        }
+
         public let owner: Owner
         public let kind: String
         public let at: Date
+        let execution: Execution
+
+        func versionKey(in versions: [String: JSONValue]) -> String? {
+            let matches: [String]
+            switch execution {
+            case .version(let digest):
+                matches = versions.keys.filter { $0.hasPrefix(digest + "@") }
+            case .unknown:
+                matches = versions.keys.filter { key in
+                    guard let seen = versions[key]?.objectValue?["first_seen"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601) else { return false }
+                    return seen <= at
+                }
+            case .ambiguous:
+                return nil
+            }
+            return matches.count == 1 ? matches.first : nil
+        }
     }
     public static let turnKinds = ["incomplete", "stopped", "repeated", "malformed", "healed"]
     static let slogRun = 3
@@ -218,20 +241,20 @@ public struct SurpriseReading: Sendable {
     private struct TraceCollection {
         struct FailureKey: Hashable { let action, code: String }
         struct Heal: Hashable { let turn, digest: String }
-        struct Call: Equatable { let action: String; let arguments: String? }
+        struct Call: Equatable { let action: String; let arguments: String?; let part: String? }
         struct Slog: Hashable { let turn, part: String }
         struct Nest: Hashable { let turn, call: String }
         var reading: SurpriseReading
         var failures: [FailureKey: (count: Int, reason: String)] = [:]
         var helper: [String: String] = [:]
-        var parts: [String: Set<String>] = [:]
+        var parts: [String: [String: Timed.Execution]] = [:]
         var sealed = Set<String>()
         var failedUnder: [Nest: Set<String>] = [:]
         var surprised: [String: Set<String>] = [:]
         var heals = Set<Heal>()
         var settled: [(turn: String, session: String?, at: Date, inWindow: Bool)] = []
         var roundsByTurn: [String: Int] = [:]
-        var streak: [String: (call: Call, length: Int)] = [:]
+        var streak: [String: (call: Call, length: Int, execution: Timed.Execution)] = [:]
         var slogged = Set<Slog>()
         var counted = Set<String>()
 
@@ -250,18 +273,8 @@ public struct SurpriseReading: Sendable {
                     guard let action = fields["receipt"]?.objectValue?["action"]?.stringValue else {
                         throw malformed(event, field: "receipt.action")
                     }
-                    if fields["phase"] == .string("end"), let part = ToolNameAliases.authoredTool(action) {
-                        if !sealed.contains(event.turnId) { parts[event.turnId, default: []].insert(part) }
-                        if inWindow { reading.uses[.ability(part), default: 0] += 1 }
-                    }
-                    if fields["phase"] == .string("end"), fields["parentId"] == nil {
-                        let call = Call(action: action, arguments: fields["args"]?.stringValue)
-                        let length = streak[event.turnId].map { $0.call == call ? $0.length + 1 : 1 } ?? 1
-                        streak[event.turnId] = (call, length)
-                        if length == SurpriseReading.slogRun, call.arguments != nil, let part = ToolNameAliases.authoredTool(action),
-                           slogged.insert(Slog(turn: event.turnId, part: part)).inserted, inWindow {
-                            reading.surprises.append(Timed(owner: .ability(part), kind: "slog", at: event.ts))
-                        }
+                    if fields["phase"] == .string("end") {
+                        recordDispatch(event, fields: fields, action: action, inWindow: inWindow)
                     }
                     guard fields["status"] == .string("failed") else { continue }
                     let own = fields["failure_code"]?.stringValue ?? fields["code"]?.stringValue
@@ -312,6 +325,37 @@ public struct SurpriseReading: Sendable {
             }
         }
 
+        mutating func recordDispatch(_ event: TurnTraceEvent, fields: [String: JSONValue], action: String, inWindow: Bool) {
+            let result = fields["receipt"]?.objectValue?["resultReceipt"]?.objectValue
+            let run = result?["ability_run"] ?? result?["result"]?.objectValue?["ability_run"]
+            let id = run?.objectValue?["id"]?.nonblankString
+            let part = ToolNameAliases.authoredTool(action) ?? id
+            let execution: Timed.Execution
+            if let version = run?.objectValue?["version"]?.nonblankString, id == part {
+                execution = .version(version)
+            } else {
+                execution = run == nil ? .unknown : .ambiguous
+            }
+            let turn = event.turnId
+            if let part {
+                if !sealed.contains(turn) {
+                    let prior = parts[turn]?[part]
+                    parts[turn, default: [:]][part] = prior?.joined(with: execution) ?? execution
+                }
+                if inWindow { reading.uses[.ability(part), default: 0] += 1 }
+            }
+            guard fields["parentId"] == nil else { return }
+            let call = Call(action: action, arguments: fields["args"]?.stringValue, part: part)
+            let prior = streak[turn].flatMap { $0.call == call ? $0 : nil }
+            let length = (prior?.length ?? 0) + 1
+            let ran = prior?.execution.joined(with: execution) ?? execution
+            streak[turn] = (call, length, ran)
+            if length == SurpriseReading.slogRun, call.arguments != nil, let part,
+               slogged.insert(Slog(turn: turn, part: part)).inserted, inWindow {
+                reading.surprises.append(Timed(owner: .ability(part), kind: "slog", at: event.ts, execution: ran))
+            }
+        }
+
         mutating func project() {
             let failed = failures.sorted {
                 if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
@@ -356,15 +400,15 @@ public struct SurpriseReading: Sendable {
             for moment in moments {
                 let before = settled.filter { $0.session != nil && $0.session == moment.session && $0.at < moment.at }.max { $0.at < $1.at }
                 guard let turn = before?.turn, let settledAt = before?.at else { corrected[Owner.none, default: 0] += 1; continue }
-                let ran = (parts[turn] ?? []).sorted()
+                let ran = parts[turn] ?? [:]
                 if ran.isEmpty {
                     let owner = Owner.turnProgram(helper[turn])
                     corrected[owner, default: 0] += 1
                     if counted.contains(turn) { reading.turnSurprises[owner, default: [:]][turn, default: []].insert("corrected") }
                 }
-                for part in ran {
+                for (part, execution) in ran.sorted(by: { $0.key < $1.key }) {
                     corrected[.ability(part), default: 0] += 1
-                    reading.surprises.append(Timed(owner: .ability(part), kind: "corrected", at: settledAt))
+                    reading.surprises.append(Timed(owner: .ability(part), kind: "corrected", at: settledAt, execution: execution))
                 }
             }
             for (owner, count) in corrected.sorted(by: { SurpriseReading.order($0.key) < SurpriseReading.order($1.key) }) {

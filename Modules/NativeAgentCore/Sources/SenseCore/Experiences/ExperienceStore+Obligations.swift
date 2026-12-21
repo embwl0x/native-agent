@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Obligations.swift` | Open obligations, repair work and unweighed happenings |
+// Blueprint: | `ExperienceStore+Obligations.swift` | Open obligations, checked absence of claims, birth claim matches and unweighed happenings |
 
 extension ExperienceStore {
     func unweighedHappenings() throws -> [Experience] {
@@ -54,6 +54,10 @@ extension ExperienceStore {
 
     func open(claiming lines: [String], idPrefix: String? = nil) throws -> [Experience] {
         guard !lines.isEmpty else { return [] }
+        if let current = try warmCirculation(), current.unreadable.isEmpty,
+           !current.open.contains(where: { row in row.claims.contains { lines.contains($0.claim) } }) {
+            return []
+        }
         return try database().read { try Self.open(claiming: lines, idPrefix: idPrefix, in: $0) }
     }
 

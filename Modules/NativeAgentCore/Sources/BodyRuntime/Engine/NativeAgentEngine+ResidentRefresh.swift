@@ -27,9 +27,7 @@ public extension NativeAgentEngine {
     }
 
     var onboarding: OnboardingClient {
-        hasBody ? OnboardingClient() : OnboardingClient(
-            personaRoot: PersonaRootResolver.resolveIsolated(dataRoot: dataRoot), dataRoot: dataRoot
-        )
+        hasBody ? OnboardingClient() : OnboardingClient(dataRoot: dataRoot)
     }
 
     @MainActor

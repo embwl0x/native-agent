@@ -10,7 +10,7 @@ import DeskCore
 
 extension AppToolExecutor {
     @MainActor
-    func doorDo(_ id: String, resolved: (action: AppAction, discovery: [String: JSONValue])?, input: [String: JSONValue], surface: String,
+    func doorDo(_ id: String, resolved: AppActions.Resolution?, input: [String: JSONValue], surface: String,
         inProcess: Bool, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         func stamped(_ result: JSONValue) -> JSONValue {
             guard case .object(var fields) = result, fields["decided_by"] == nil else { return result }
@@ -22,7 +22,7 @@ extension AppToolExecutor {
             return stamped(try await doorDoBound(id, resolved: nil, input: input, surface: surface, inProcess: inProcess, turn: turn,
                 execution: execution))
         }
-        var binding = AppActions.boundArguments(resolved.action, input["args"]?.objectValue ?? [:], schema: resolved.discovery["args_schema"])
+        var binding = AppActions.boundArguments(resolved.action, input["args"]?.objectValue ?? [:], schema: resolved.schema)
         var input = input
         if !binding.understood.isEmpty { input["args"] = .object(binding.args) }
         var unmended: JSONValue?
@@ -58,17 +58,21 @@ extension AppToolExecutor {
         var receipt = advised.objectValue ?? ["result": advised, "action": .string(resolved.action.id),
             "status": .string(ChatToolOutcome.statusWord(advised, verdict: reply.outcome)),
             "execution": .string(reply.outcome == .succeeded ? "executed" : "attempted")]
+        if receipt["would_refuse"] != nil || !ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome) {
+            Self.projectArgumentPaths(&receipt, action: resolved.action)
+        }
         if !binding.understood.isEmpty { receipt["understood"] = .string(binding.understood.joined(separator: "; ")) }
         return stamped(.object(receipt))
     }
 
     @MainActor
-    private func doorDoBound(_ id: String, resolved: (action: AppAction, discovery: [String: JSONValue])?, input: [String: JSONValue], surface: String,
+    private func doorDoBound(_ id: String, resolved: AppActions.Resolution?, input: [String: JSONValue], surface: String,
         inProcess: Bool, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-        guard let action = resolved?.action else {
+        guard let resolved else {
             return try await doorUnknownAction(id, input: input, root: root, turn: turn)
         }
+        let action = resolved.action
         let ownsLever = if action.lever?.asks == true {
             try await TrustCenter(dataRoot: root).agentOwnsLevers(turn: turn)
         } else { false }
@@ -83,14 +87,11 @@ extension AppToolExecutor {
         if !action.partAction, action.page != "*" {
             receipt["guide"] = .object(["page": .string(action.page), "item": .string("guide:" + action.id)])
         }
-        let discovery = resolved?.discovery ?? [:]
-        let door = DoorBoundCall(action: action, discovery: discovery, input: input, surface: surface, inProcess: inProcess, turn: turn,
+        let door = DoorBoundCall(resolved: resolved, input: input, surface: surface, inProcess: inProcess, turn: turn,
             execution: execution, root: root, ownsLever: ownsLever, receipt: receipt)
         if let refused = try doorAdmitArguments(door) { return refused }
         if let owners = doorOwnersCall(door) { return owners }
-        if let early = try await doorBindCall(door) { return early }
-        if input["preview"] == .bool(true) { return try await doorPreview(door) }
-        return try await doorRun(door)
+        return try await doorBindCall(door)
     }
 
     @MainActor
@@ -147,8 +148,8 @@ extension AppToolExecutor {
 
     @MainActor
     private func doorAdmitArguments(_ door: DoorBoundCall) throws -> JSONValue? {
-        let action = door.action, discovery = door.discovery, input = door.input, execution = door.execution
-        let properties = discovery["args_schema"]?.objectValue?["properties"]?.objectValue ?? [:]
+        let action = door.action, schema = door.schema, input = door.input, execution = door.execution
+        let properties = schema.objectValue?["properties"]?.objectValue ?? [:]
         var acceptedNames: String { properties.isEmpty ? "no arguments" : properties.keys.sorted().joined(separator: ", ") }
         func badArgs(_ reason: String, _ detail: String, _ path: String, accepted: String) -> JSONValue {
             return ChatToolOutcome.refusedBeforeRunning(code: reason, detail: detail, extra: [
@@ -160,7 +161,7 @@ extension AppToolExecutor {
         case .object(let given)?:
             args = try Self.resolvingConversationPrefix(Self.normalizedCallArguments(action,
                 properties["why"] == nil ? given.filter { $0.key != "why" } : given,
-                schema: discovery["args_schema"], recordShims: door.turn.doorPreview == nil), dataRoot: door.turn.dataRoot)
+                schema: schema, recordShims: door.turn.doorPreview == nil), dataRoot: door.turn.dataRoot)
         case nil, .null?: args = [:]
         default:
             return badArgs("invalid_args", "Pass args as an object. Nothing ran.", "args", accepted: acceptedNames)
@@ -168,15 +169,10 @@ extension AppToolExecutor {
         let read = action.readOnly(args: args)
         let validationArgs = Self.doorValidationArgs(action, args)
         let woken = action.authored && execution.wake != nil
-        guard let schema = discovery["args_schema"] else {
-            throw ToolFailureError("\(action.id)'s input schema is unavailable. Nothing ran.", effects: .none,
-                owner: "Tool catalog", code: "tool_schema_unavailable",
-                instruction: "Repair this action's registered schema before calling it again.", recovery: .repair)
-        }
         if !woken {
             do throws(DoorAdmissionError) {
                 if execution.argumentPreflightOnly, action.isFold || read,
-                   let (key, values) = Self.doorPlural(action, args, discovery: discovery) {
+                   let (key, values) = Self.doorPlural(action, args, schema: schema) {
                     for value in values {
                         let scalar = Self.normalizedCallArguments(action, args.merging([key: value]) { $1 },
                             schema: schema, recordShims: false)
@@ -220,8 +216,8 @@ extension AppToolExecutor {
             case "inbox.open_on_mac": tap = "Inbox → \(target) → Open on Mac"
             case "inbox.approve": tap = "Today → \(target) → Approve"
             case "inbox.deny": tap = "Today → \(target) → Decline"
-            case "provider.sign_in": tap = "Mac → Providers → Accounts → Add key or Sign in → protected entry"
-            case "provider.disconnect": tap = "Providers → Accounts → \(target) → Disconnect"
+            case "provider.sign_in": tap = "Mac → Providers → Accounts or Add a provider → choose the account → Add key or Sign in → protected entry"
+            case "provider.disconnect": tap = "Providers → Accounts → \(target) → More actions (…) → Disconnect → confirm Disconnect"
             case "connector.on": tap = target.lowercased() == "telegram"
                 ? "Connectors → Telegram → Enable Telegram" : "iPhone → Connectors → \(target) → Enabled"
             case "connector.disconnect": tap = "iPhone → Connectors → \(target) → Disconnect"
@@ -282,7 +278,7 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    private func doorBindCall(_ door: DoorBoundCall) async throws -> JSONValue? {
+    private func doorBindCall(_ door: DoorBoundCall) async throws -> JSONValue {
         let action = door.action, args = door.args, read = door.read, input = door.input, surface = door.surface
         let inProcess = door.inProcess, turn = door.turn, execution = door.execution, root = door.root
         if let reason = args["reason"]?.scalarText { door.receipt["reason_given"] = .string(String(reason.prefix(280))) }
@@ -303,7 +299,7 @@ extension AppToolExecutor {
         door.receipt[ToolResult.receiptUnderlyingCall] = .object(["input": .object(shown.mapValues(Self.receiptEcho))])
         let expected = JSONValue.trimmedScalarTextOrEmpty(input["expected_version"])
         let scope = expected.split(separator: "@", maxSplits: 1).first.map(String.init) ?? action.page
-        let returnsVersion = !read && (!expected.isEmpty || action.page == "chat")
+        let returnsVersion = !read && !expected.isEmpty
         if !expected.isEmpty {
             let scopeName = scope.split(separator: "/", maxSplits: 1).first.map(String.init)
             let scopePage: String? = if let scopeName { await doorPage(scopeName).page?.id } else { nil }
@@ -334,15 +330,11 @@ extension AppToolExecutor {
         }
         if let session = input["__session_id"] { call["__session_id"] = session }
         if let address = input["__sense_address"] { call["__sense_address"] = address }
-        if action.id == "ability.resume" {
-            return Self.actionResult(await doorPartResume(args, preview: input["preview"] == .bool(true),
-                surface: surface, root: root, turn: turn, execution: execution), action: action, args: args)
-        }
         if action.authored, input["preview"] == .bool(true) {
             return Self.actionResult(await doorPartPreview(action, args: call.filter { !$0.key.hasPrefix("__") }, input: input,
                 surface: surface, root: root, turn: turn, execution: execution), action: action, args: args)
         }
-        guard execution.perform != nil || inProcess else {
+        guard action.id == "ability.resume" || execution.perform != nil || inProcess else {
             return Self.doorRefusal("door_unavailable",
                 "This call did not come from inside a chat turn, so it has no gate to pass. Nothing was read or done.",
                 remedy: "correct_arguments", "Call app from inside a chat turn; this caller cannot bind a chat by supplying a session id.")
@@ -350,7 +342,16 @@ extension AppToolExecutor {
         door.call = call
         door.scope = scope
         door.returnsVersion = returnsVersion
-        return nil
+        let preview = input["preview"] == .bool(true)
+        if preview, action.id != "ability.resume" { return try await doorPreview(door) }
+        let operations = preview ? nil : turn[DoorOperations.self].flatMap { $0.turnID == turn.id ? $0 : nil }
+        let ran: (receipt: JSONValue, result: JSONValue)
+        do { ran = try await doorRun(door) } catch {
+            operations?.record(action, args: args, thrown: error, root: turn.dataRoot)
+            throw error
+        }
+        operations?.record(action, args: args, result: ran.result, root: turn.dataRoot)
+        return ran.receipt
     }
 
     @MainActor
@@ -409,6 +410,9 @@ extension AppToolExecutor {
             door.receipt["detail"] = .string("""
                 Arguments and available preflight checks passed. See checks_not_run; this does not prove the action can run. Nothing was done.
                 """)
+            if action.tool == "chat_post", let named = call["session_id"]?.stringValue, !named.isEmpty {
+                door.receipt["checked_session_id"] = .string(named)
+            }
             if case .object(let would)? = refusal {
                 door.receipt.merge(would.filter { !["status", "detail"].contains($0.key) }) { $1 }
                 door.receipt["detail"] = .string(JSONValue.trimmedScalarTextOrEmpty(would["detail"]) + " Nothing was done.")

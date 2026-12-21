@@ -1,6 +1,52 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ShellControls.swift` | The Mac's control treatments: `.shellPlain` words and `.shellGlyph` glyphs (quiet ink that lifts on hover, a fill on press, eased unless Reduce Motion is on; inside the HUD a wash of the HUD's ink for both), `.shellProminent` and `.shellAnswer` fills, and `ShellCloseGlyph`, the one close glyph for bars too tight for a word |
+// Blueprint: | `ShellControls.swift` | The Mac's control treatments: `ShellInk`, the three inks (text, quiet, faint) and the two status inks (trouble, calm) as one style that takes the HUD's own white levels and the glass's status inks wherever it is drawn on HUD glass and the shell's inks everywhere else, `.shellFocusRing(_:focused:)`, `.shellPlain` words and `.shellGlyph` glyphs (quiet ink that lifts on hover, a fill on press, eased unless Reduce Motion is on; inside the HUD a wash of the HUD's ink for both), `.shellProminent` fills, and `ShellCloseGlyph`, the one close glyph for bars too tight for a word |
+
+enum ShellInk: ShapeStyle {
+    case text, quiet, faint, trouble, calm
+
+    func resolve(in environment: EnvironmentValues) -> Color {
+        guard environment.hudInk else {
+            switch self {
+            case .text: return NativeAgentShell.text
+            case .quiet: return NativeAgentShell.secondary
+            case .faint: return NativeAgentShell.tertiary
+            case .trouble: return NativeAgentShell.trouble
+            case .calm: return NativeAgentShell.calm
+            }
+        }
+        switch self {
+        case .text: return .white
+        case .quiet: return environment.faceSecondaryInk ?? .white.opacity(HUDGlass.secondaryInk)
+        case .faint: return .white.opacity(HUDGlass.tertiaryInk)
+        case .trouble: return FaceStyle.Inks.glass.trouble
+        case .calm: return FaceStyle.Inks.glass.calm
+        }
+    }
+}
+
+extension View {
+    func shellFocusRing<S: InsettableShape>(_ shape: S, focused: Bool) -> some View {
+        modifier(ShellFocusRing(shape: shape, focused: focused))
+    }
+}
+
+private struct ShellFocusRing<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var window
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            shape
+                .strokeBorder(ShellInk.text, lineWidth: focused && window == .key ? NativeAgentShellLayout.focusRingWidth : 0)
+                .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: focused)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
 
 struct ShellPlainButtonStyle: ButtonStyle {
     enum Fit { case word, glyph }
@@ -35,7 +81,7 @@ private struct ShellPlainButtonBody: View {
     }
 
     private func fill(pressed: Bool, lifted: Bool) -> AnyShapeStyle {
-        if hud { return lifted ? AnyShapeStyle(ForegroundStyle().opacity(HUDGlass.wash)) : AnyShapeStyle(Color.clear) }
+        if hud { return lifted ? AnyShapeStyle(ForegroundStyle().opacity(HUDGlass.wash * (pressed ? 2 : 1))) : AnyShapeStyle(Color.clear) }
         if pressed { return AnyShapeStyle(NativeAgentShell.pressedFill) }
         return AnyShapeStyle(lifted ? NativeAgentShell.quietFill : Color.clear)
     }
@@ -66,22 +112,19 @@ private struct ShellPlainButtonBody: View {
 }
 
 struct ShellProminentButtonStyle: ButtonStyle {
-    var answersAsk = false
-
     func makeBody(configuration: Configuration) -> some View {
-        ShellProminentButtonBody(configuration: configuration, answersAsk: answersAsk)
+        ShellProminentButtonBody(configuration: configuration)
     }
 }
 
 private struct ShellProminentButtonBody: View {
     let configuration: ButtonStyleConfiguration
-    let answersAsk: Bool
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous)
-        let fill = answersAsk ? NativeAgentBrand.accentDeep : NativeAgentShell.text
-        let ink = answersAsk ? Color.white : NativeAgentShell.room
+        let fill = NativeAgentShell.text
+        let ink = NativeAgentShell.room
         configuration.label
             .font(ShellType.labelSemibold)
             .lineLimit(1)
@@ -101,7 +144,6 @@ extension ButtonStyle where Self == ShellPlainButtonStyle {
 
 extension ButtonStyle where Self == ShellProminentButtonStyle {
     static var shellProminent: ShellProminentButtonStyle { ShellProminentButtonStyle() }
-    static var shellAnswer: ShellProminentButtonStyle { ShellProminentButtonStyle(answersAsk: true) }
 }
 
 struct ShellCloseGlyph: View {

@@ -47,8 +47,9 @@ struct TalkModeView: View {
                 if !talk.status.isEmpty { Text(talk.status).lineLimit(1) }
             }
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(AlivePalette.secondary)
         }
+        .foregroundStyle(AlivePalette.text)
         .accessibilityElement(children: .combine)
     }
 
@@ -91,7 +92,7 @@ struct TalkModeView: View {
             line(talk.agentName, talk.agentCaption, emphasized: true)
             line("You", talk.userCaption, emphasized: false)
             if let error = talk.error {
-                Text(error).font(.callout).foregroundStyle(.orange)
+                AliveNotice(message: error, systemImage: "exclamationmark.circle", tone: .attention)
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -99,10 +100,10 @@ struct TalkModeView: View {
 
     private func line(_ who: String, _ text: String, emphasized: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(who).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            Text(who).font(.caption.weight(.semibold)).foregroundStyle(AlivePalette.secondary)
             Text(text.isEmpty ? "…" : text)
                 .font(emphasized ? .title3 : .body)
-                .foregroundStyle(emphasized ? .primary : .secondary)
+                .foregroundStyle(emphasized ? AlivePalette.text : AlivePalette.secondary)
                 .lineLimit(4)
                 .truncationMode(.head)
                 .contentTransition(.opacity)

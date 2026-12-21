@@ -99,6 +99,8 @@ public struct DeskItem: Sendable, Equatable {
         return opened.addingTimeInterval(TimeInterval(pursuit.maxDays) * 86_400)
     }
 
+    package var nextMove: DeskNextMove { DeskNextMove(self) }
+    package var waitsOnParty: Bool { DeskNextMove.party(self) != nil }
     public var requiresOwnerInput: Bool { OwnerAttentionPolicy.waitsOnOwner(self) }
 
     public init(

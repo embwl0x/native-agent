@@ -8,25 +8,29 @@ import SwiftUI
 struct TranscriptDocumentView: View {
     var sessionID: String
     var presentation = "conversation"
-    var wholeHistory = false
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
+    var floatingLift: CGFloat = 0
     var handle: TranscriptDocumentHandle?
 
     @Environment(AppModel.self) private var appModel
+    @Environment(\.sheetRoom) private var room
+    @Environment(\.chatStage) private var chatStage
     @State private var model = TranscriptDocumentModel()
 
     var body: some View {
         TranscriptDocumentRepresentable(
-            sessionID: sessionID, presentation: presentation, wholeHistory: wholeHistory, topInset: topInset, bottomInset: bottomInset,
-            handle: handle, model: model, appModel: appModel, sent: appModel.chatSent[sessionID] ?? []
+            sessionID: sessionID, presentation: presentation, topInset: topInset, bottomInset: bottomInset,
+            floatingLift: floatingLift, pageVisible: chatStage.shown, handle: handle, model: model, appModel: appModel, sent: appModel.chatSent[sessionID] ?? []
         )
         .environment(\.transcriptSession, sessionID)
         .overlay(alignment: .topLeading) { TranscriptHoverLayer(model: model) }
-        .overlay(alignment: .bottom) { TranscriptToastLayer(model: model, bottomInset: bottomInset) }
+        .overlay(alignment: .bottom) {
+            TranscriptToastLayer(model: model, handle: handle, bottomInset: bottomInset, floatingLift: floatingLift)
+        }
         .overlay(alignment: .top) {
             if let issue = model.conversationIssue ?? model.commandIssue ?? model.pressIssue {
-                Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                Text(issue).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled)
                     .padding(NativeAgentShellLayout.plateInsets)
                     .chatNotice()
                     .padding(.horizontal, NativeAgentSpacing.md)
@@ -37,8 +41,8 @@ struct TranscriptDocumentView: View {
                 ChatWaitingLine(text: "Reading earlier messages… Close this conversation to cancel.")
             }
         }
-        .sheet(item: $model.dataMessage) { MessageJSONSheet(message: $0) }
-        .sheet(item: $model.revising) { revision in
+        .pageSheet(item: $model.dataMessage) { MessageJSONSheet(message: $0) }
+        .pageSheet(item: $model.revising) { revision in
             TranscriptReviseSheet(revision: revision) { text in
                 guard let controller = model.controller else { throw WireFailure(code: "face_unavailable", message: "The transcript closed.",
                     cause: nil, effects: .none) }
@@ -47,8 +51,10 @@ struct TranscriptDocumentView: View {
         }
         .sheet(isPresented: Binding(get: { model.openedContact != nil }, set: { if !$0 { model.openedContact = nil } })) {
             if let contact = model.openedContact {
-                SimpleContactThread(contactID: contact) { model.openedContact = nil }.frame(minWidth: 600, minHeight: 500)
+                SimpleContactThread(contactID: contact) { model.openedContact = nil }
+                    .frame(minWidth: min(600, room?.width ?? 600), minHeight: min(500, room?.height ?? 500))
                     .closable { model.openedContact = nil }
+                    .environment(\.pageSheetStage, nil)
             }
         }
         .confirmationDialog("Retry this reply?", isPresented: Binding(
@@ -73,6 +79,8 @@ struct TranscriptDocumentView: View {
 @MainActor @Observable
 final class TranscriptDocumentHandle {
     var isAtEnd = true
+    var turnLineRides = false
+    var latestShown = false
     @ObservationIgnored weak var controller: TranscriptDocumentController?
     @ObservationIgnored var pendingReveal: TranscriptReveal?
     @ObservationIgnored var places: [String: TranscriptPlace] = [:]
@@ -112,6 +120,7 @@ final class TranscriptDocumentModel {
     @ObservationIgnored var retryMessage: String?
     @ObservationIgnored var barHovered = false
     var speechOperation: UUID?
+    var ridingHeight: CGFloat = 0
     @ObservationIgnored weak var controller: TranscriptDocumentController?
 
     func show(_ text: String) {
@@ -183,7 +192,9 @@ private struct TranscriptHoverLayer: View {
 
 private struct TranscriptToastLayer: View {
     let model: TranscriptDocumentModel
+    let handle: TranscriptDocumentHandle?
     let bottomInset: CGFloat
+    let floatingLift: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -193,20 +204,27 @@ private struct TranscriptToastLayer: View {
                 HouseGlassContainer(spacing: 0) {
                     NoticePill(text: toast)
                 }
-                .padding(.bottom, bottomInset + NativeAgentSpacing.sm)
+                .padding(.bottom, bottomInset + NativeAgentSpacing.sm + floating)
                 .transition(NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottom))
             }
         }
         .animation(Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion), value: toast)
+    }
+
+    private var floating: CGFloat {
+        if model.ridingHeight > 0 { return floatingLift + model.ridingHeight }
+        guard handle?.latestShown == true else { return 0 }
+        return max(0, NativeAgentSpacing.lg - bottomInset) + floatingLift + NativeAgentShellLayout.controlHeight + NativeAgentSpacing.sm
     }
 }
 
 private struct TranscriptDocumentRepresentable: NSViewRepresentable {
     let sessionID: String
     let presentation: String
-    let wholeHistory: Bool
     let topInset: CGFloat
     let bottomInset: CGFloat
+    let floatingLift: CGFloat
+    let pageVisible: Bool
     let handle: TranscriptDocumentHandle?
     let model: TranscriptDocumentModel
     let appModel: AppModel
@@ -226,8 +244,8 @@ private struct TranscriptDocumentRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: TranscriptDocumentScrollView, context: Context) {
         context.coordinator.update(
-            sessionID: sessionID, presentation: presentation, wholeHistory: wholeHistory, topInset: topInset, bottomInset: bottomInset,
-            environment: context.environment, appModel: appModel, handle: handle, sent: sent
+            sessionID: sessionID, presentation: presentation, topInset: topInset, bottomInset: bottomInset,
+            floatingLift: floatingLift, pageVisible: pageVisible, environment: context.environment, appModel: appModel, handle: handle, sent: sent
         )
     }
 
@@ -244,7 +262,8 @@ struct TranscriptReveal: Equatable {
 
 struct TranscriptPlace: Equatable {
     var message: String
-    var block: String
+    var line: TranscriptReaderCore.Place
+    var openingMessageID: String
 }
 
 struct TranscriptRevision: Identifiable, Equatable {
@@ -256,7 +275,8 @@ struct TranscriptRevision: Identifiable, Equatable {
 struct TranscriptReviseSheet: View {
     let revision: TranscriptRevision
     let send: (String) async throws -> Void
-    @Environment(\.dismiss) private var dismiss
+    @SheetDismiss private var dismiss
+    @Environment(\.sheetInPlace) private var place
     @State private var text = ""
     @State private var sending = false
     @State private var failure: String?
@@ -265,16 +285,17 @@ struct TranscriptReviseSheet: View {
         PageSheetHost(title: "Revise", size: .reading, onDone: { dismiss() }) {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
                 Text("Change these words the way you'd have them. Your version is sent as your message, and both versions are kept.")
-                    .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
-                TextEditor(text: $text).transcriptFont().frame(minHeight: 220)
+                    .font(ShellType.label).foregroundStyle(ShellInk.quiet)
+                TextEditor(text: $text).transcriptFont().frame(minHeight: place == nil ? 220 : nil, idealHeight: place == nil ? nil : 220)
                 HStack {
                     if let failure { Text(failure).font(ShellType.caption).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
                     Spacer()
                     Button("Send revision") {
                         sending = true; failure = nil
+                        let close = dismiss
                         Task {
                             defer { sending = false }
-                            do { try await send(text); dismiss() } catch { failure = error.localizedDescription }
+                            do { try await send(text); close() } catch { failure = error.localizedDescription }
                         }
                     }
                         .buttonStyle(.shellProminent)

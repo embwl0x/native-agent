@@ -68,21 +68,21 @@ public struct OutcomeFeedbackStore: Sendable {
         let history = SessionHistoryReader(dataRoot: dataRoot)
         let transcript = try history.transcriptPath(for: sessionID, transcriptURL: nil)
         let anchor: (messageID: String, turnID: String, surface: String)? = try await DurableFiles.withFileLock(transcript) {
-            let messages: [HistoryChatMessage]
+            let rows: [JSONValue]
             do {
-                messages = try await history.checkedSavedMessages(forSessionId: sessionID)
+                rows = try await history.checkedSavedRows(forSessionId: sessionID)
             } catch let error as CocoaError where error.isFileAbsent {
                 throw OutcomeFeedbackError.transcriptMissing
             } catch {
                 throw OutcomeFeedbackError.transcriptCorrupt
             }
-            guard messages.count >= 3,
-                  let reaction = messages.last?.extras, case .object(let reactionRow) = reaction,
+            guard rows.count >= 3,
+                  let reaction = rows.last, case .object(let reactionRow) = reaction,
                   reactionRow["id"] == .string(reactionMessageID),
-                  case .object(let assistant)? = messages[messages.count - 2].extras,
+                  case .object(let assistant) = rows[rows.count - 2],
                   Self.hasCanonicalContinuation(
                     assistant: assistant, reaction: reaction,
-                    precedingRows: messages.dropLast(2).reversed().lazy.map { $0.extras ?? .null }, sessionID: sessionID),
+                    precedingRows: rows.dropLast(2).reversed(), sessionID: sessionID),
                   let outcome = ResponseOutcomeObservationV2.read(from: assistant, sessionID: sessionID),
                   OutcomeTraceIdentity.normalized(outcome.messageID) != nil,
                   OutcomeTraceIdentity.normalized(outcome.turnID) != nil,

@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import Darwin
-// Blueprint: | `LocalConnectorActions.swift` | File/system handlers; `nativeReadOnly` selects seven native/slash tools |
+// Blueprint: | `LocalConnectorActions.swift` | File/system handlers; `nativeReadOnly` selects six native/slash tools |
 
 
 public typealias ConnectorInvocation =
@@ -78,8 +78,6 @@ public struct LocalConnectorActions: Sendable {
             "git_diff":           { FileSystemActions.gitDiff($0, $1) },
             "git_log":            { FileSystemActions.gitLog($0, $1) },
             "repo_dirty_summary": { FileSystemActions.repoDirtySummary($0, $1) },
-            "persona_read":        { PersonaSystemActions.personaRead($0, $1) },
-            "persona_list_skills": { PersonaSystemActions.personaListSkills($0, $1) },
             "workspace_list":      { PersonaSystemActions.workspaceList($0, $1) },
             "time_now":            { PersonaSystemActions.timeNow($0, $1) },
         ],
@@ -87,7 +85,7 @@ public struct LocalConnectorActions: Sendable {
         trivialVerify: [
             "read_file", "file_excerpt", "list_dir", "file_info", "system_info",
             "grep", "git_status", "git_diff", "git_log", "repo_dirty_summary",
-            "persona_read", "persona_list_skills", "workspace_list", "time_now",
+            "workspace_list", "time_now",
         ]
     )
 
@@ -99,8 +97,6 @@ public struct LocalConnectorActions: Sendable {
             ("time_now", "Current Time"),
             ("system_info", "System Info"),
             ("workspace_list", "List Workspace"),
-            ("persona_list_skills", "List Persona Skills"),
-            ("persona_read", "Read Persona File"),
             ("read_file", "Read File"),
             ("file_excerpt", "Read File Excerpt"),
         ]

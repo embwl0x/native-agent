@@ -8,14 +8,8 @@ import DeskCore
 public extension TranscriptsFacade {
     @discardableResult
     @concurrent nonisolated func prepareToolFold(_ messages: [ChatMessage], expanded: Bool = false) async -> String {
-        let statuses = messages.map {
-            ChatShellToolSummary.status(kind: $0.metadata?.kind, ok: $0.metadata?.ok,
-                resultSummary: $0.metadata?.resultSummary, resultStatus: $0.metadata?.resultStatus,
-                interactionState: $0.metadata?.interactionState)
-        }
-        let headline = await presentation.prepare("headline:" + (messages.first?.id ?? "empty"),
-            input: ChatShellToolSummary.headlineInput(count: messages.count,
-                failed: statuses.filter { $0 == .failed }.count, needsYou: statuses.filter { $0 == .needsYou }.count))
+        let statuses = Self.foldStatuses(messages)
+        let headline = await presentation.prepare("headline:" + (messages.first?.id ?? "empty"), input: Self.headline(statuses))
         if expanded {
             for (message, status) in zip(messages, statuses).prefix(ChatShellToolSummary.detailLimit) {
                 await presentation.prepare("detail:" + message.id,
@@ -24,6 +18,27 @@ public extension TranscriptsFacade {
             }
         }
         return headline
+    }
+
+    @concurrent nonisolated func prepareToolHeadlines(_ folds: [[ChatMessage]]) async {
+        let inputs = folds.compactMap { rows -> (String, JSONValue)? in
+            guard let first = rows.first else { return nil }
+            return ("headline:" + first.id, Self.headline(Self.foldStatuses(rows)))
+        }
+        await presentation.prepareHeadlines(inputs)
+    }
+
+    private nonisolated static func foldStatuses(_ messages: [ChatMessage]) -> [ChatShellToolSummary.Status] {
+        messages.map {
+            ChatShellToolSummary.status(kind: $0.metadata?.kind, ok: $0.metadata?.ok,
+                resultSummary: $0.metadata?.resultSummary, resultStatus: $0.metadata?.resultStatus,
+                interactionState: $0.metadata?.interactionState)
+        }
+    }
+
+    private nonisolated static func headline(_ statuses: [ChatShellToolSummary.Status]) -> JSONValue {
+        ChatShellToolSummary.headlineInput(count: statuses.count, failed: statuses.filter { $0 == .failed }.count,
+            needsYou: statuses.filter { $0 == .needsYou }.count)
     }
 }
 
@@ -88,7 +103,7 @@ public enum ChatShellToolSummary {
               let resultSummary, let result = try? JSONValue.parse(Data(resultSummary.utf8)) else { return nil }
         let reply = ToolResult(result)
         guard (ChatToolOutcome.recordedResultClass(reply.payload) ?? reply.outcome) == .succeeded,
-              let path = ChatTranscriptEvidenceRendering.receiptField("path", in: reply.payload)?.stringValue, !path.isEmpty else { return nil }
+              let kind = ChatTranscriptEvidenceRendering.receiptField("kind", in: reply.payload)?.stringValue, !kind.isEmpty else { return nil }
         guard let inputJSON,
               let data = inputJSON.data(using: .utf8),
               let call = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -103,6 +118,6 @@ public enum ChatShellToolSummary {
         guard title == requiredTitle else { return nil }
         let line = content.split(separator: "\n", omittingEmptySubsequences: true)
             .first.map(String.init) ?? content
-        return (line, "Written to \((path as NSString).lastPathComponent) · \(title)")
+        return (line, "Written to \(kind.uppercased()) · \(title)")
     }
 }

@@ -12,18 +12,18 @@ import UniformTypeIdentifiers
 public struct CoreGraphicsMacScreenImageRenderer: MacScreenImageRenderer {
     public init() {}
 
-    public func renderPNG(
+    public func renderImage(
         shot: MacScreenShot,
         placements: [MacScreenMarkerPlacement],
         secretFrames: [MacAXFrame],
         downscale: Double
-    ) -> Data? {
+    ) -> CGImage? {
         guard let source = shot.cgImage, shot.bounds.w > 0, shot.bounds.h > 0 else { return nil }
         let factor = max(0.05, min(downscale, 1.0))
         let width = max(1, Int((Double(shot.pixelWidth) * factor).rounded()))
         let height = max(1, Int((Double(shot.pixelHeight) * factor).rounded()))
         if placements.isEmpty, secretFrames.isEmpty, width == source.width, height == source.height {
-            return Self.encodePNG(source)
+            return source
         }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
@@ -75,8 +75,7 @@ public struct CoreGraphicsMacScreenImageRenderer: MacScreenImageRenderer {
             )
         }
 
-        guard let annotated = context.makeImage() else { return nil }
-        return Self.encodePNG(annotated)
+        return context.makeImage()
     }
 
     private func drawBadge(

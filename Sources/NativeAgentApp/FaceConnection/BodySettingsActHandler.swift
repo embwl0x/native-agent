@@ -10,7 +10,7 @@ import PersistenceCore
 import DeskCore
 import ProviderRouting
 import UniformTypeIdentifiers
-// Blueprint: | `BodySettingsActHandler.swift` | Body platform acts, mounted presentation demands and pipe-owned reverse calls |
+// Blueprint: | `BodySettingsActHandler.swift` | Body platform acts, chat settings and grant refreshes, mounted presentation demands and pipe-owned reverse calls |
 
 @MainActor
 final class BodySettingsActHandler: FaceActHandler {
@@ -152,11 +152,10 @@ final class BodySettingsActHandler: FaceActHandler {
 
     private func restoreFaceConversation() async throws -> FaceActReply {
         let model = try requireModel()
-        await model.loadChatState()
-        guard !model.chatStateLoadFailed, !model.activeChatSessionId.isEmpty else {
+        guard let selected = await model.loadChatState() else {
             throw PartCallError(code: "conversation_restore_failed", message: model.statusText)
         }
-        return try await engine.faceActs.handle(.selectConversation(session: model.activeChatSessionId, userInitiated: false))
+        return .accepted(session: selected, turn: nil, operation: nil)
     }
 
     private func observeFaceComposer(id: UUID, session: String) throws -> FaceActReply {
@@ -172,6 +171,12 @@ final class BodySettingsActHandler: FaceActHandler {
     }
 
     private func observeFaceDemand(id: UUID, demand: FaceDemand) async throws -> FaceActReply {
+        if case .pageAhead(let page) = demand {
+            await engine.pages.observe(page: page, reader: id,
+                renderer: try BodyFacePresentation.current(model: requireModel()).connection, seen: false)
+            await engine.pages.refresh(page: page)
+            return .observation(id: id)
+        }
         guard case .key(let key) = demand else {
             throw PartCallError(code: "observation_owner_unmounted", message: "This presentation has not been mounted in the body.")
         }
@@ -312,8 +317,9 @@ final class BodySettingsActHandler: FaceActHandler {
         case .settings:
             _ = try await BodySettingsPreferences.refreshPreferences(engine: engine)
             _ = try await refreshProviders()
-            _ = try await engine.trust.load()
-            await engine.macIntegration.refresh()
+            let prior = engine.trust.policy
+            let policy = try await engine.trust.load()
+            await engine.macIntegration.refresh(refreshWatches: prior != nil && prior?.macControlPolicy != policy.macControlPolicy)
         case .panel(SidebarItem.providers.rawValue):
             engine.providers.startAskingMissingModelLists()
             let saved = try await refreshProviders()

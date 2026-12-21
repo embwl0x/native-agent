@@ -8,7 +8,6 @@ enum NativeAgentMotion {
     static let quickDuration = 0.12
     static let arrivalDuration = 0.18
     static let settleDuration = 0.2
-    static let pointerMoveDuration = 0.25
     static let standardDuration = 0.28
     static let windowFadeDuration = 0.3
     static let springDuration = 0.35
@@ -19,10 +18,7 @@ enum NativeAgentMotion {
     static let settleSpringResponse = 0.4
     static let settleSpringDamping = 0.7
 
-    static let sweepPeriod = 1.6
-    static let shimmerTextPeriod = 2.0
     static let glowRimPeriod = 2.6
-    static let orbBreathePeriod = 2.8
     static let glowShimmerSlide = 3.0
 
     static var reducesMotion: Bool {
@@ -45,7 +41,6 @@ enum NativeAgentMotion {
     static let liftCurve = Animation.easeOut(duration: arrivalDuration)
     static let pulseCurve = Animation.easeOut(duration: pulseDuration)
     static let glowFadeCurve = Animation.easeInOut(duration: glowFadeDuration)
-    static let settleSpring = Spring(response: settleSpringResponse, dampingRatio: settleSpringDamping)
     static let scrollJump = Animation.snappy
     static let breatheDuration = standardDuration * 5
     static func loopPhase(at date: Date, period: TimeInterval) -> CGFloat {

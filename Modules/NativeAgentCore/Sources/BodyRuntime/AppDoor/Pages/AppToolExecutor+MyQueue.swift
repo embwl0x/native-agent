@@ -5,9 +5,19 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, schedules, habits and closure receipts |
+// Blueprint: | `AppToolExecutor+MyQueue.swift` | `runMyQueue`; Exact-id intentions, watch reporting, schedules, habits and closure receipts |
 
 extension AppToolExecutor {
+    static func relativeSeconds(_ text: String) -> TimeInterval? {
+        let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+        if words.count == 3, words[0] == "in", let count = Double(words[1]),
+           let unit = ["second": 1.0, "seconds": 1, "sec": 1, "secs": 1, "minute": 60, "minutes": 60, "min": 60, "mins": 60,
+                       "hour": 3600, "hours": 3600, "day": 86400, "days": 86400][String(words[2])] {
+            return count * unit
+        }
+        return nil
+    }
+
     private static func queueTiming(_ raw: JSONValue?, field: String, now: Date) throws -> (text: String?, rhythm: JSONValue?) {
         guard let raw, raw != .null else { return (nil, nil) }
         func invalid(_ words: String) -> ToolFailureError { ToolFailureError("\(field): \(words)", argumentPath: "$.\(field)", effects: .none) }
@@ -55,12 +65,7 @@ extension AppToolExecutor {
         let dateText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let word = dateText.lowercased().hasPrefix("at ") ? String(dateText.dropFirst(3)) : dateText
         if let date = dateWord(word) { return (MyQueue.When.at(date).stored, nil) }
-        let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
-        if words.count == 3, words[0] == "in", let count = Double(words[1]),
-           let unit = ["second": 1.0, "seconds": 1, "sec": 1, "secs": 1, "minute": 60, "minutes": 60, "min": 60, "mins": 60,
-                       "hour": 3600, "hours": 3600, "day": 86400, "days": 86400][String(words[2])] {
-            return (try relative(count * unit), nil)
-        }
+        if let seconds = relativeSeconds(text) { return (try relative(seconds), nil) }
         return (text.trimmedNonEmpty, field == "when" ? SchedulerJobNormalizer.rhythm(raw) : nil)
     }
 
@@ -72,7 +77,8 @@ extension AppToolExecutor {
             if verb == "add" || verb == "update" {
                 return try await addOrUpdateQueueStep(verb: verb, input: input, named: named, surface: surface, turn: turn, store: store)
             }
-            return try await closeQueueStep(verb: verb, input: input, store: store)
+            return try await closeQueueStep(verb: verb, input: input, store: store, turn: turn,
+                                            sources: turn.steeringStamp(sources: PeerDataTaint.carried(turn: turn, surface: surface).sources))
         } catch let conflict as DeskHoldConflict {
             return conflict.refusal()
         } catch let error as MyQueue.RunCleanupFailure {
@@ -149,7 +155,7 @@ extension AppToolExecutor {
                 return try await missingQueueStep(id, alias: alias, in: state, verb: verb, store: store)
             }
             editing = entry
-            input["text"] = .string(entry.step.words)
+            if queueText("text", in: input) == nil { input["text"] = .string(entry.step.words) }
             if input["say"] == nil { input["say"] = entry.step.say.map(JSONValue.string) ?? .null }
             if input["action"] == nil { input["action"] = entry.step.action ?? .null }
         }
@@ -173,9 +179,15 @@ extension AppToolExecutor {
                     "No pursuit was opened: this thought carries another agent's steering, and a pursuit opens only from your own unsteered thought.",
                     remedy: "none", "Take the care up from a thought of your own that no other agent steered.")
             }
-            if let when = input["when"], when != .null, MyQueue.When(when.scalarText) != .ownTurn {
-                return Self.doorRefusal("invalid_input", "No pursuit was opened: a pursuit's first step waits for your own turn.",
-                    remedy: "fix_args", "Leave when out (or own_turn).")
+            let timing: (text: String?, rhythm: JSONValue?)
+            do { timing = try Self.queueTiming(input["when"], field: "when", now: Date()) } catch {
+                return Self.doorRefusal("invalid_input", "No pursuit was opened.", remedy: "fix_args", error.localizedDescription)
+            }
+            let first = MyQueue.When(timing.text ?? MyQueue.When.ownTurn.stored)
+            let timed = if case .at? = first { true } else { false }
+            guard timing.rhythm == nil, timed || first == .ownTurn else {
+                return Self.doorRefusal("invalid_input", "No pursuit was opened: its first step waits for your own turn or for one time.",
+                    remedy: "fix_args", "Leave when out for your own turn, or give one date/time. Queue other steps under the pursuit once it is open.")
             }
             if let refusal = await UnattendedWork.refusal(dataRoot: store.dataRoot)?.objectValue {
                 return ChatToolOutcome.refusedBeforeRunning(code: refusal["reason"]?.stringValue ?? "unattended_work",
@@ -185,7 +197,7 @@ extension AppToolExecutor {
             }
             taken = (title, Pursuit(why: why, evidence: PromotionDossier(citations: turn.careWakes.map { DossierSource.care(id: $0.careID.uuidString) }),
                                     doneLooksLike: done, abandonCondition: abandon))
-            input["when"] = .string(MyQueue.When.ownTurn.stored)
+            input["when"] = .string(timing.text ?? MyQueue.When.ownTurn.stored)
         }
         let action = DeskStep.plannedAction(input["action"])
         if let value = input["action"], value != .null, action == nil {
@@ -208,7 +220,7 @@ extension AppToolExecutor {
             return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args", error.localizedDescription)
         }
         let (whenText, rhythm) = start
-        let condition = rhythm == nil ? MyQueue.When(whenText) : .every
+        let condition = rhythm == nil ? MyQueue.When(whenText ?? MyQueue.When.ownTurn.stored) : .every
         if condition == .every, rhythm == nil {
             return Self.doorRefusal("invalid_input", "Nothing was queued.", remedy: "fix_args",
                 "Use every N minutes, hours or days, a five-field cron expression, or a recurring schedule object such as {type:\"weekly\", …}.")
@@ -243,13 +255,36 @@ extension AppToolExecutor {
             }
         }
         let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-        let proposed = DeskStep(words: words, when: when.stored, card: when.card, action: action,
+        var proposed = DeskStep(words: words, when: when.stored, card: when.card, action: action,
                                                     peers: steer.sources,
                                                     session: turn.verifiedSessionID,
                                                     origin: turn.originPrincipal,
                                                     replyRoute: TurnEnvelope.current(turn: turn, surface: surface).persistedMetadata(),
                                                     rhythm: rhythm, until: until.stored, say: queueText("say", in: input),
                                                     fileAccessCeiling: turn.fileAccessCeiling)
+        proposed.quietReport = editing?.step.quietReport ?? false
+        if let report = input["report"] {
+            guard report == .string("quiet") || report == .string("reply"),
+                  let session = turn.verifiedSessionID, turn.originPrincipal == "person",
+                  TurnRunner.isUsersTurn(surface: surface, sessionId: session, dataRoot: store.dataRoot, turn: turn),
+                  steer.sources.isEmpty, steer.elevated.isEmpty,
+                  editing.map({ $0.owedToPerson && $0.step.session == session }) ?? true else {
+                return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args",
+                    "Set report to quiet or reply in the user's own conversation for this watch.")
+            }
+            proposed.quietReport = report == .string("quiet")
+        }
+        if proposed.quietReport {
+            let trigger = named.contains("when") ? when : (editing.flatMap { MyQueue.when($0) } ?? when)
+            let conversational: Bool = switch trigger {
+            case .nextTurn, .userWrites: true
+            default: false
+            }
+            if (named.contains("say") ? proposed.say : editing?.step.say) != nil || conversational {
+                return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args",
+                    "Quiet reports are for independent checks. Fixed speech and conversation triggers need report:reply.")
+            }
+        }
         let watchSignals: [String] = if case .signal(let signal) = when { [signal] } else { [] }
         if let editing {
             if editing.step.causalWait != nil, !named.isDisjoint(with: ["action", "say", "when"]) {
@@ -258,6 +293,8 @@ extension AppToolExecutor {
             }
             if let conflict = try await store.runHold(editing.item.handle) { return conflict.refusal(editing.name) }
             var step = editing.step
+            step.quietReport = proposed.quietReport
+            if named.contains("text") { step.words = proposed.words }
             if named.contains("action") { step.action = proposed.action }
             if named.contains("say") { step.say = proposed.say }
             if named.contains("when") { step.when = proposed.when; step.card = proposed.card; step.rhythm = proposed.rhythm; step.clockStart = nil }
@@ -273,7 +310,11 @@ extension AppToolExecutor {
             let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: store.dataRoot, declaration: .queue) {
                 let updated = try await MyQueue.update(editing, step: step, store: store)
                 let change: MyQueue.Change = updated.item.updatedAt == editing.item.updatedAt ? .reused : .updated
-                return await queueFilingReceipt(updated, change: change, reportedChange: .updated, store: store)
+                var receipt = await queueFilingReceipt(updated, change: change, reportedChange: .updated, store: store)
+                if named.contains("when"), receipt["next_move"] == .string("other") {
+                    receipt["timing"] = .string("New timing saved (\(step.when)). The existing wait still holds this step; the timing takes effect once the step is handed back to you.")
+                }
+                return receipt
             }
             return .object(PartWakeCoordinator.fileWatchReceipt(watches, in: receipt))
         }
@@ -282,7 +323,7 @@ extension AppToolExecutor {
             do {
                 opened = try await store.openPursuit(project: DeskItem.workshopProject, title: taken.title, pursuit: taken.pursuit,
                     firstStep: proposed, notify: NotifyPolicy(level: .direct, on: [NotifyPolicy.explicitTrigger],
-                        notifyReason: "\(PersonaCompiler.agentDisplayName(dataRoot: store.dataRoot)) opened a self-pursuit: \(taken.title)"))
+                        notifyReason: "I opened a pursuit of my own: \(taken.title)"))
             } catch let refusal as DeskError {
                 switch refusal {
                 case .pursuitCapReached, .pursuitCareCanceled:
@@ -326,7 +367,8 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    private func closeQueueStep(verb: String, input: [String: JSONValue], store: DeskStore) async throws -> JSONValue {
+    private func closeQueueStep(verb: String, input: [String: JSONValue], store: DeskStore, turn: Turn, sources: [String]) async throws -> JSONValue {
+        let started = Date()
         guard let id = queueText("id", in: input) else {
             return Self.doorRefusal("invalid_input", "Nothing changed.", remedy: "fix_args", "Pass id: the step's desk.N from home.")
         }
@@ -340,11 +382,21 @@ extension AppToolExecutor {
             return conflict.refusal(entry.name)
         }
         let dropped = verb == "drop"
-        let ending = try await MyQueue.finish(entry, dropped: dropped,
-            why: queueText("reason", in: input) ?? (dropped ? "dropped" : "done"), store: store)
-        var receipt = JSONValue.objectOrEmpty(queueReceipt(entry, dropped && ending == .requested ? "dropped" : "done"))
+        let closed = try await MyQueue.finishCommitted(entry, dropped: dropped,
+            why: queueText("reason", in: input) ?? (dropped ? "dropped" : "done"), store: store, sources: sources)
+        await settle { [root = store.dataRoot, op = closed.op] in
+            let jobs = AgentJobStore(dataRoot: root)
+            if let gap = jobs.deskJudgment([op], started: started, turn: turn) {
+                await RepairOwed.owe(root, id: op.opId, kind: .message, steeredBy: turn.steeringStamp(),
+                    evidence: [.init(source: "act", id: op.opId)], operation: "agent.job:desk-judgment:" + op.opId,
+                    owner: jobs.fileURL.path, words: "Linked return judgment for \(op.handle): \(gap)",
+                    lever: "Review the linked returns and decide their endings directly.").value
+            }
+        }
+        try closed.settlement.get()
+        var receipt = JSONValue.objectOrEmpty(queueReceipt(entry, dropped && closed.closure == .requested ? "dropped" : "done"))
         receipt["effects"] = .string("occurred")
-        if ending == .finishedHabit { receipt["outcome_summary"] = .string("habit finished") }
+        if closed.closure == .finishedHabit { receipt["outcome_summary"] = .string("habit finished") }
         return .object(receipt)
     }
 
@@ -420,15 +472,17 @@ extension AppToolExecutor {
 
     @MainActor
     private func queueReceipt(_ entry: MyQueue.Entry, _ change: String) -> JSONValue {
+        let move: DeskNextMove = change == "done" || change == "dropped" ? .closed : entry.item.nextMove
         var fields: [String: JSONValue] = ["status": .string("ok"), "id": .string(entry.name), "handle": .string(entry.item.handle),
                  "queue": .string(change), "owner": .string("agent"),
                  "peerSteering": .object(["sources": .array(entry.step.peers.map(JSONValue.string)),
                                            "elevated": .array(entry.step.elevated.map(JSONValue.string))]),
-                 "when": .string(entry.step.causalWait?.trigger.words ?? (entry.step.when + (entry.step.card.map { " " + $0 } ?? ""))),
+                 "next_move": .string(move.who), "when": .string(move.condition),
                  "confirmation": .string("\(entry.name) \(change): \"\(entry.step.words.trimmedNonEmpty ?? entry.item.title)\"")]
+        if let report = entry.step.report { fields["report"] = .string(report) }
         if change == MyQueue.Change.reused.rawValue { fields["effects"] = .string("none") }
         if change == MyQueue.Change.added.rawValue || change == MyQueue.Change.updated.rawValue { fields["effects"] = .string("occurred") }
-        if entry.step.rhythm != nil, change != "done", change != "dropped" {
+        if move.when == .every {
             var times: [JSONValue] = [], cursor = Date()
             while times.count < 3, let next = IntentionClock.next(entry.step, after: cursor) {
                 times.append(.string(MyQueue.shown(next))); cursor = next

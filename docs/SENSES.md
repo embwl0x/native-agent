@@ -51,6 +51,7 @@ is added: recognized words and indicators outside it are left out. A capture
 made only for the preview, or a picture that was not delivered, adds nothing
 and leaves the structural look as it was. This adds no capture. What visual
 compilation dropped or could not run reaches the look as `vision_notes`.
+Pixels collected only for an act result do not add surface recognition.
 
 ## Body joints
 
@@ -103,7 +104,17 @@ from the original observation. A queued Workspace activation rechecks the
 driver lease before taking focus. The pointer path check retains overlapping
 foreign windows from the stack even when a center hit reaches the target.
 Menu validation and settlement report an unavailable Accessibility menu bar
-separately from an exited app or a changed menu path.
+separately from an exited app or a changed menu path. An act's post-input
+observation is the act's answer: the result says what it saw (the window
+changed, nothing changed, or another window is in front), and a declared
+expectation is judged apart as met, unmet or unread. Input that may not have
+gone out, input after which nothing could be read, typed text that reads
+unchanged or different, and an answer readout that is unreadable or unchanged
+leave the outcome unknown. That observation can also supply a masked result crop and the next
+act's current view.
+Key bursts keep one observation through live input checks and observe the
+result once when they finish or stop. The [Mac action contract](ONE_DOOR.md)
+describes the result fields and when visual evidence is available.
 
 ### Append observation
 

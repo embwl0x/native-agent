@@ -96,7 +96,7 @@ public enum ContextBudgetPolicy {
     }
 
 
-    public static func resolve(turn: Turn, dataRoot: URL?) throws -> Resolved {
+    public static func resolve(turn: Turn) throws -> Resolved {
         guard let admission = turn.admission,
               !admission.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !admission.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -162,19 +162,6 @@ public enum ContextBudgetPolicy {
             isDerived: true
         )
     }
-
-    public static func resolve(
-        model: String?,
-        providerID: String? = nil,
-        dataRoot: URL? = nil
-    ) throws -> Resolved {
-        try resolve(
-            windowTokens: windowTokens(
-                forModel: model, providerID: providerID, dataRoot: dataRoot
-            )
-        )
-    }
-
 
     static func floorBudget(floors: Floors, windowTokens: Int?) -> Resolved {
         Resolved(

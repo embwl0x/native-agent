@@ -30,7 +30,6 @@ struct AttentionCrossing {
     let node: AttentionNode
     let drive: Double
     let readings: JSONValue?
-    let hour: (happening: String, opportunity: HourOpportunity)?
     let once = "attention.ignite:" + UUID().uuidString
     var claimed: Attended?
 }

@@ -1,9 +1,8 @@
-// Blueprint: | `BotLearnArgs.swift` | Declared arguments for `BotLearnArgs` |
+// Blueprint: | `BotLearnArgs.swift` | Helper learning action with its enforced note length |
 
 struct BotLearnArgs: StandingBotArgs {
     static let textField = DoorFieldDescriptor.string("text", """
-        What you learned doing this work that would make your next run better, in a sentence or two: where the answer was, what the user \
-        did not want, a method that worked.
+        A lesson for your next run in up to \(BotDefinition.noteBound) characters, such as a source, preference or method.
         """, required: true)
     static let doorFields = [textField]
 

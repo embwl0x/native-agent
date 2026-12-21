@@ -6,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import MacNerves
-// Blueprint: | `AttentionRouter.swift` | Reserve retained attention deliveries, route them and settle their outcomes |
+// Blueprint: | `AttentionRouter.swift` | Reserve attention deliveries and private helper reports in flight and settle their outcomes |
 
 public actor AttentionRouter {
     public typealias PhoneSender = @Sendable (NotificationDefaults.Note, [String: String]) async throws -> MobileNotificationDeliveryReceipt
@@ -18,6 +18,7 @@ public actor AttentionRouter {
         let stamp: SnapshotTailOpLog.FileStamp
         let pending: [(row: JSONValue, intent: [String: JSONValue])]
     }
+    var postingBriefs: Set<URL> = []
     var resultScanInFlight = false
     var scannedResultFiles: [URL: ScannedResultFile] = [:]
     var cachedMessagesDir: (url: URL, stamp: SnapshotTailOpLog.FileStamp, paths: [URL])?

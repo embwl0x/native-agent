@@ -8,6 +8,7 @@ public final class DisplayFrame: NSObject {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var link: CADisplayLink?
     private var screen: NSScreen?
+    private var windowsChangedSinceBind = true
 
     public override init() {
         super.init()
@@ -21,16 +22,18 @@ public final class DisplayFrame: NSObject {
     public func next() async {
         await withCheckedContinuation { waiter in
             waiters.append(waiter)
-            if link == nil { bindToVisibleScreen() }
+            if windowsChangedSinceBind { bindToVisibleScreen() }
             if let link { link.isPaused = false } else { tick() }
         }
     }
 
     @objc private func windowsChanged(_ notification: Notification) {
-        if link != nil { bindToVisibleScreen() }
+        windowsChangedSinceBind = true
+        if link?.isPaused == false { bindToVisibleScreen() }
     }
 
     private func bindToVisibleScreen() {
+        windowsChangedSinceBind = false
         let windows = NSApp?.windows.filter {
             $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
         } ?? []

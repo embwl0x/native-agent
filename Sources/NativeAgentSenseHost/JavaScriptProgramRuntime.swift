@@ -308,7 +308,7 @@ import PersistenceCore
         } else {
             var settings: [String: Any] = ["part": program.isPart, "strict": program.isStrict, "turn": kind == .turn,
                 "optionKeys": OwnedProgram.Calls.optionKeys, "requestKeys": OwnedProgram.Calls.requestKeys,
-                "files": OwnedProgramRunner.hostFilePrimitives.sorted()]
+                "files": OwnedProgramRunner.hostFilePrimitives.sorted(), "pastAction": OwnedProgramRunner.pastCallsAction]
             if program.isPart {
                 guard let home, let workspace, let dataRoot, let measurementSystem else {
                     throw failure("bad_input", "An ability requires its home, workspace, data paths and measurement system from the app.")

@@ -85,15 +85,12 @@ public struct OnboardingCompleteResult: Sendable, Equatable {
 }
 public struct OnboardingResetResult: Sendable, Equatable {
     public let ok: Bool
-    public let backedUp: [String]
     public let error: String?
     public init(
         ok: Bool,
-        backedUp: [String] = [],
         error: String? = nil
     ) {
         self.ok = ok
-        self.backedUp = backedUp
         self.error = error
     }
 }

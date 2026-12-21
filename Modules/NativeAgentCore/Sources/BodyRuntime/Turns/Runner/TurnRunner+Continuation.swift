@@ -195,7 +195,7 @@ extension TurnRunner {
             await Self.recordAnswer(runID: runId, heardID: heardID, evidence: answerRef, state: state,
                 dataRoot: dataRoot, words: content, attachments: response.attachments ?? [],
                 steeredBy: line.provenanceFailure == nil ? recordedTurn.steeringStamp(sources: sources) : ["unrecorded"],
-                conversation: (sessionId, outcome.turnID))
+                conversation: (sessionId, outcome.turnID), lifeReading: try metadata["lifeReading"]?.decoded(as: Experience.LifeReading.self))
             await RepairOwed.settle(dataRoot, operation: "session.delivery:" + sessionId + ":" + runId, evidence: answerRef).value
             let repliedAt = fields["createdAt"]?.stringValue.flatMap { NativeTimestampFormat.parseISO8601FractionalFirst($0) }
             return (delivery, response, repliedAt, metadata["careMomentOwed"] == .bool(true))
@@ -296,8 +296,9 @@ extension TurnRunner {
             return saved.compactMap { if case .string(let source) = $0, !PeerDataTaint.routeLabels.contains(source) { return source }; return nil }
         }
         let admitted = PeerDataTaint.carried(turn: turn, surface: request.surface)
-        let taint = PeerDataTaint(dataRoot: turn.dataRoot, restoring: (checkpoint.peerSources ?? []) + (checkpoint.answeredPeers ?? [])
-            + sources + admitted.sources, elevated: (checkpoint.answeredPeers ?? []) + admitted.elevated)
+        let restoring = (checkpoint.peerSources ?? []) + (checkpoint.answeredPeers ?? []) + sources + admitted.sources
+        let elevated = (checkpoint.answeredPeers ?? []) + admitted.elevated
+        let taint = PeerDataTaint(dataRoot: turn.dataRoot, restoring: restoring, elevated: elevated)
         if let saved = try await Self.savedReplyEvidence(dataRoot: dataRoot, sessionId: checkpoint.sessionId,
                                                          runId: checkpoint.runId, turnId: checkpoint.turnId) {
             let response = saved.delivery
@@ -306,10 +307,12 @@ extension TurnRunner {
             let reason: TurnEngineResult.TerminalReason = state == .completed ? .replyCompleted
                 : state == .waiting ? .interactionRequired : state == .failed ? .executionFailed
                 : state == .stopped ? .cancelled : .incomplete
+            let counters = TurnEngineResult.LoopCounters(restoring: checkpoint.log ?? [])
             let terminal = TurnTraceEvent(turnId: checkpoint.turnId, kind: "turn.terminal",
                 sessionId: checkpoint.sessionId, surface: checkpoint.surface, payload: .object([
                     "schema": .string("metacognition.observed.v1"), "status": .string(state.rawValue),
                     "terminalReason": .string(reason.rawValue), "observedBy": .string("checkpoint_recovery"),
+                    "emptyReplyRoundCount": .int(Int64(counters.emptyReplyRoundCount)),
                     "silence": response.isSilentCompletion ? .string(checkpoint.turnId) : .null]), turn: turn)
             try await settle { [self, restoredTurn] in
                 if saved.careMomentOwed, checkpoint.sessionId == Happening.stream, let careWakes, !careWakes.isEmpty,
@@ -322,7 +325,16 @@ extension TurnRunner {
                     try await engine.recordRecoveredCareReply(userMessage: checkpoint.userMessage, assistantMessage: transcriptText,
                         sessionId: checkpoint.sessionId, surface: checkpoint.surface, repliedAt: saved.repliedAt, turn: careTurn, work: work)
                 }
-                let reader = restoredTurn.with(\.peerSteering, taint)
+                var reader = restoredTurn.with(\.peerSteering, taint)
+                if checkpoint.sessionId == Attention.stream {
+                    let reads = rows.filter { SessionHistoryPromptRenderer.renderable($0)?.isTool == true }
+                        .compactMap { try? TurnEngine.savedDispatch($0).record }
+                    let origin = try? Self.afterTurnOrigin(in: history.messages.compactMap(\.extras),
+                        sessionId: checkpoint.sessionId, runId: checkpoint.runId)
+                    let observation = ToolLoopTraceObservation()
+                    observation.record(counters, dispatches: reads, reply: transcriptText)
+                    reader = reader.with(\.observation, observation).with(\.careWakes, careWakes ?? []).with(\.afterTurnOrigin, origin)
+                }
                 try await settleTurnCheckpoint(terminal, sessionId: checkpoint.sessionId, runId: checkpoint.runId,
                     replySettlement: .success(transcriptText), turn: reader, response: saved.delivery)
             }
@@ -351,6 +363,8 @@ extension TurnRunner {
             try await settle { try await MindStream.finishConfirmedArrivals(delivered, session: checkpoint.sessionId, reader: reader) }
         }
         restoredTurn = try await MindStream.restoreThought(checkpoint, turn: restoredTurn)
+        let resumed = PeerDataTaint(dataRoot: turn.dataRoot,
+            restoring: restoring + (restoredTurn[MindStream.ThoughtRun.self]?.steering ?? []), elevated: elevated)
         var request = request
         if let id = checkpoint.replacementAssistantMessageID { restoredTurn.rows.replacementAssistantMessageID = id }
         request.careWakes = careWakes
@@ -371,6 +385,7 @@ extension TurnRunner {
             request.message = checkpoint.userMessage
             request.suppressUserAppend = checkpoint.attentionBatchID == nil || rows.contains { $0.role == "user" }
             request.persona = input.persona
+            request.attribution = input.attribution
             request.origin = .some(try input.origin.map {
                 try JSONDecoder().decode(ChatMessageOrigin.self, from: $0.serializedData(pretty: false))
             })
@@ -391,6 +406,7 @@ extension TurnRunner {
             guard case .object(let fields)? = user.extras, case .object(let metadata)? = fields["metadata"] else {
                 throw ChatOrchestrationError.underlying("The resumed turn's input metadata is missing; repair its transcript.")
             }
+            request.attribution = .recorded(in: metadata)
             if let savedQuery = metadata["queryUserMessage"] {
                 guard case .string(let query) = savedQuery else {
                     throw ChatOrchestrationError.underlying("The resumed turn's relevance query is unreadable. Repair its transcript.")
@@ -411,9 +427,9 @@ extension TurnRunner {
         let turn = restoredTurn
         var record = checkpoint
         try await work.journal?.resume()
-        return try await holding(turn.with(\.peerSteering, taint)) { turn in
-        record.peerSources = taint.checkpointSources
-        record.answeredPeers = taint.elevatedSources
+        return try await holding(turn.with(\.peerSteering, resumed)) { turn in
+        record.peerSources = resumed.checkpointSources
+        record.answeredPeers = resumed.elevatedSources
         return try await TurnTraceContext.$turnId.withValue(record.turnId) {
         try await holding(turn.with(\.resumingCheckpoint, record)) { turn in
         try await holding(work.with(\.resumedRows, rows)) { work in

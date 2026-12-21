@@ -12,7 +12,7 @@
 */
 function face(input) {
     const keys = input.keys;
-    const STATUS = {now:"now",next:"next",blocked:"blocked",flag:"needs attention",done:"done",todo:"to do",watch:"watching",canceled:"cancelled"};
+    const STATUS = {now:"Now",next:"Next",blocked:"Blocked",flag:"Needs attention",done:"Done",todo:"To do",watch:"Watching",canceled:"Cancelled"};
     const ACTIVITY = {working:"Working",queued:"Queued",watching:"Watching",deferred:"Deferred",blocked:"Blocked",
         stale:"Stale — activity unconfirmed",unknown:"Activity unknown",finished:"Finished"};
     const terminal = item => item.status === "done" || item.status === "canceled";
@@ -147,8 +147,8 @@ function face(input) {
             title: selected.unavailable === null ? "This item is not in the current reading. Refresh the Desk to read it again."
                 : selected.unavailable, tone: "attention"}, back]});
     } else if (selected !== null) {
-        const s = selected, rows = [row({id: "item-detail:" + s.handle, title: s.title,
-            value: [s.alias, s.itemKind, said(s.status, s.itemKind), s.project,
+        const s = selected, rows = [row({id: "item-detail:" + s.handle, title: s.title, value: said(s.status, s.itemKind),
+            detail: [s.alias, s.itemKind, s.project,
                 // "owner" is what every item is recorded as unless it is my own pursuit, so it says nothing about who added it.
                 s.origin === "owner" ? null : "added by " + s.origin].filter(part => part !== null && part !== "").join(" · "), at: s.updatedAt})];
         if (s.summary !== null && s.summary !== "") rows.push({id: "summary", title: s.summary});
@@ -305,14 +305,13 @@ function face(input) {
         if (holding.length) return "Waiting on " + holding.join(", ") + ".";
         if (item.plan !== null && item.plan.cycle) return "These items block each other.";
         if (trimmed(item.lastNote)) return "Last note: " + line(item.lastNote, 96);
-        return "Blocked, with no reason written down.";
+        return item.status === "blocked" ? "No reason written down." : "Blocked, with no reason written down.";
     }
     function itemDetail(item) {
         if (item.status === "blocked" || held(item)) return stuckReason(item);
         if (trimmed(item.summary)) return line(item.summary, 96);
         if (item.status === "flag") return "Flagged for a second look.";
-        const words = said(item.status, item.kind);
-        return words ? words[0].toUpperCase() + words.slice(1) : null;
+        return null;
     }
     function group(item) {
         if (terminal(item)) return item.closedDay === input.day ? "done-today" : "history";
@@ -417,18 +416,18 @@ function face(input) {
     const gaps = [gone.desk, gone.jobs, gone.reminders, gone.helpers, gone.liveUpdates, gone.schedule, gone.contacts, gone.inbox]
         .filter(gap => gap !== null).concat(gone.overview);
     if (input.activity.state === "unavailable") gaps.push("Live activity: " + input.activity.reason);
-    if (!input.loaded) gaps.push("The Desk has not been read.");
-    if (!input.scheduleRead) gaps.push("The schedule has not returned a reading.");
-    if (gaps.length) sections.push({id: "source-gaps", title: "Unavailable readings", style: "note",
+    if (!input.loaded) gaps.push("I haven't read the Desk yet.");
+    if (!input.scheduleRead) gaps.push("I haven't read the schedule yet.");
+    if (gaps.length) sections.push({id: "source-gaps", title: "What I couldn't read", style: "note",
         rows: [...new Set(gaps)].sort(byCodePoint).map((title, i) => ({id: "source-gap:" + i, title, tone: "attention"}))});
     if (input.activity.state === "rows") {
         const stale = input.activity.stale;
         sections.push({id: "live-reading", title: "Live activity", style: "timeline", rows: [row({id: "live-reading",
-            title: stale ? "This reading is stale." : "Board reading", at: input.generatedAt, tone: stale ? "attention" : "quiet"})]});
+            title: stale ? "This may be out of date." : "Last read", at: input.generatedAt, tone: stale ? "attention" : "quiet"})]});
     }
     for (const finished of [board["done-today"], overview["recent-work"]]) if (finished) sections.push(finished);
     const jobs = input.jobs.slice().sort((a, b) => descending(a.at, b.at) || ascending(a.id, b.id));
-    if (jobs.length) sections.push({id: "lines", title: "Work and finished lines", style: "timeline", rows: jobs.map(job => ({id: job.id,
+    if (jobs.length) sections.push({id: "lines", title: "Background work", style: "timeline", rows: jobs.map(job => ({id: job.id,
         title: job.title, detail: job.summary, value: job.state, at: job.at, tone: job.terminal ? "done" : job.needsYou ? "attention" : "plain",
         actions: keyActions(job.id, () => "Read details")}))});
     // A section holds at most 256 rows, nested ones counted: history past that goes on in further folded sections, and a single
@@ -491,10 +490,11 @@ function face(input) {
     // what I am on.
     if (marks.length) {
         const live = marks.filter(item => !terminal(item)), current = live.find(item => group(item) === "now");
-        const title = ["My own upkeep", live.length ? live.length + " open" : "earlier days", current ? "working on " + line(current.title, 60) : null]
-            .filter(Boolean).join(" · ");
+        const footer = live.length ? spelled(live.length)[0].toUpperCase() + spelled(live.length).slice(1) + " open"
+            + (current ? "; I'm working on " + line(current.title, 60) + "." : ".") : "Only earlier days.";
         packed(live.map(itemRow).concat(byDay("marks:", marks.filter(terminal))), 256).forEach((rows, index) => sections.push({
-            id: index ? "my-marks-" + index : "my-marks", title: index ? "My own upkeep, older" : title, style: "list", rows, folded: true}));
+            id: index ? "my-marks-" + index : "my-marks", title: index ? "My own upkeep, older" : "My own upkeep",
+            ...(index ? {} : {footer}), style: "list", rows, folded: true}));
     }
     const sectionLimit = 64;
     sections.length = Math.min(sections.length, input.table ? sectionLimit - 1 : sectionLimit);

@@ -5,7 +5,7 @@ import NativeAgentCore
 
 final class DoorBoundCall {
     let action: AppAction
-    let discovery: [String: JSONValue]
+    let schema: JSONValue
     let input: [String: JSONValue]
     let surface: String
     let inProcess: Bool
@@ -21,10 +21,10 @@ final class DoorBoundCall {
     var call: [String: JSONValue] = [:]
     var scope = ""
     var returnsVersion = false
-    init(action: AppAction, discovery: [String: JSONValue], input: [String: JSONValue], surface: String, inProcess: Bool, turn: Turn,
+    init(resolved: AppActions.Resolution, input: [String: JSONValue], surface: String, inProcess: Bool, turn: Turn,
          execution: AppActionExecution, root: URL, ownsLever: Bool, receipt: [String: JSONValue]) {
-        self.action = action
-        self.discovery = discovery
+        self.action = resolved.action
+        self.schema = resolved.schema
         self.input = input
         self.surface = surface
         self.inProcess = inProcess

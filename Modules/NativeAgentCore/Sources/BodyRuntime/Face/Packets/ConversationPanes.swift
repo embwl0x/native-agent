@@ -38,7 +38,9 @@ public actor ConversationPanes {
         let instanceID = UUID()
         var shown: String
         var presentingTurn: String
-        var settlesWith: String?
+        var until: Until = .closed
+        var settlesWith: String? { until == .turn ? presentingTurn : nil }
+        var expiry: Task<Void, Never>?
         var quiet = false
         var leaving = false
         var glass: GlassLook?
@@ -78,13 +80,14 @@ public actor ConversationPanes {
     }
 
     isolated deinit {
+        for pane in held.values { pane.expiry?.cancel() }
         if let endings { NotificationCenter.default.removeObserver(endings) }
     }
 
     func show(session: String, id given: String, title: String?, face: JSONValue?, code: String?, reads: JSONValue?, keys: JSONValue?,
-              until: JSONValue? = nil, glass: GlassLook?? = nil, dry: Bool = false, turn: Turn, door: Door?,
+              until: Until? = nil, glass: GlassLook?? = nil, dry: Bool = false, turn: Turn, door: Door?,
               preview: Door? = nil, addresses: Set<String> = [],
-              checkPresentation: PresentationCheck) async throws -> (words: String, tried: Sight?, back: Kept?) {
+              checkPresentation: PresentationCheck) async throws -> (words: String, tried: Sight?, back: Kept?, revision: String?) {
         guard !session.isEmpty else {
             throw PartCallError(code: "no_conversation", message: "This turn has no conversation of its own, so no pane opens in it.")
         }
@@ -107,9 +110,9 @@ public actor ConversationPanes {
                 var look = glass
                 if look == nil, let own = back.glass { look = own }
                 let shown = try await show(session: session, id: id, title: back.title, face: back.face, code: back.code, reads: back.reads,
-                                           keys: back.keys, until: until ?? .string("closed"), glass: look, turn: turn, door: door,
+                                           keys: back.keys, until: until ?? .closed, glass: look, turn: turn, door: door,
                                            preview: preview, checkPresentation: checkPresentation)
-                return ("It was closed and came back as it was, its reads read afresh.\n" + shown.words, nil, back)
+                return ("It was closed and came back as it was, its reads read afresh.\n" + shown.words, nil, back, shown.revision)
             }
             if until == nil, let glass {
                 var pane = prior
@@ -118,7 +121,7 @@ public actor ConversationPanes {
                 remember(pane)
                 await publish(key, moved: true)
                 return ("The pane \u{201C}\(pane.title)\u{201D} (\(pane.id)) keeps its face, its reads and its turn; only its glass changed."
-                    + Self.glassWords(pane, given: true), nil, nil)
+                    + Self.glassWords(pane, given: true), nil, nil, revision(of: pane))
             }
             let reads = Self.rebound(prior.reads, to: turn)
             let renewed = reads.filter { prior.reads[$0.key] != $0.value }
@@ -135,22 +138,21 @@ public actor ConversationPanes {
             pane.preview = preview
             pane.remotes = [:]
             pane.addresses = addresses
-            pane.settlesWith = Self.settling(until, held: pane, turn: turn)
+            pane.until = until ?? Self.inherited(pane)
             if let glass { pane.glass = glass }
             let waking = pane.quiet || !renewed.isEmpty
             pane.quiet = false
             pane.leaving = false
             pane.published = nil
             pane.publishedFrom = nil
-            held[key] = pane
-            remember(pane)
-            listenForEnds()
+            hold(pane)
             await recompute(key)
             guard let current = held[key], current.instanceID == pane.instanceID else { throw Self.absent(id) }
             let drawn = try Self.drawn(current)
             if waking { await serve(current) }
             await quietIfSettled(current)
-            return (Self.words(current, held[key]?.published ?? drawn) + Self.untilWords(current) + Self.glassWords(current, given: glass != nil), nil, nil)
+            return (Self.words(current, held[key]?.published ?? drawn) + Self.untilWords(current) + Self.glassWords(current, given: glass != nil),
+                    nil, nil, revision(of: pane))
         }
         guard face == nil || code == nil else {
             throw Refused(failure: PartCallError(code: "face_or_code",
@@ -204,7 +206,6 @@ public actor ConversationPanes {
         pane.addresses = addresses
         pane.faceReads = projection.reads
         pane.drawnFrom = Self.basis(pane)
-        pane.settlesWith = Self.settling(until, held: held[pane.key], turn: turn)
         pane.glass = glass ?? held[pane.key]?.glass
         if case .failure(let faulted) = PartFace.admitted(computed, admitting: true) {
             throw Refused(failure: code == nil ? faulted.failure : PartCallError(code: faulted.failure.code,
@@ -216,21 +217,25 @@ public actor ConversationPanes {
             throw Refused(failure: PartCallError(code: failure.code, message: failure.message + " Nothing was shown."), path: path)
         }
         try await checkPresentation()
+        pane.until = until ?? Self.inherited(held[pane.key])
         if dry {
             let seen = await admitted(drawn, in: pane)
             let words = "Tried, not shown: nothing is on screen and nothing was kept. Shown, it would answer:\n"
                 + Self.words(pane, seen) + Self.untilWords(pane) + Self.glassWords(pane, given: glass != nil)
-            return (words, Sight(id: pane.id, face: seen, levers: Self.levers(pane), title: pane.title, words: words, glass: pane.glass), nil)
+            return (words, Sight(id: pane.id, face: seen, levers: Self.levers(pane), title: pane.title, words: words, glass: pane.glass), nil, nil)
         }
-        held[pane.key] = pane
         gates[pane.key] = nil
         admitting[pane.key] = nil
-        remember(pane)
-        listenForEnds()
+        hold(pane)
         await publish(pane.key)
         await serve(pane)
         await quietIfSettled(pane)
-        return (Self.words(pane, held[pane.key]?.published ?? drawn) + Self.untilWords(pane) + Self.glassWords(pane, given: glass != nil), nil, nil)
+        return (Self.words(pane, held[pane.key]?.published ?? drawn) + Self.untilWords(pane) + Self.glassWords(pane, given: glass != nil),
+                nil, nil, revision(of: pane))
+    }
+
+    private func revision(of pane: Pane) -> String? {
+        held[pane.key]?.shown == pane.shown ? pane.shown : nil
     }
 
     static func glassWords(_ pane: Pane, given: Bool) -> String {
@@ -287,7 +292,8 @@ public actor ConversationPanes {
         guard shown == nil || held[key]?.shown == shown, let pane = held.removeValue(forKey: key) else { return false }
         gates[key] = nil
         admitting[key] = nil
-        if remembering, pane.settlesWith == nil { rememberClosed(pane) } else { forgetKept { $0.key == key } }
+        pane.expiry?.cancel()
+        if remembering, pane.until == .closed { rememberClosed(pane) } else { forgetKept { $0.key == key } }
         listenForEnds()
         await settle { [pages, live] in
             await live.withdraw(page: key)
@@ -368,7 +374,7 @@ public actor ConversationPanes {
             + (panes.count == 1 ? " is closed; its values were not kept." : " are closed; their values were not kept.")
         let kept = shut.isEmpty ? "" : shut.map(said).joined(separator: ", ")
             + (shut.count == 1 ? ", kept to come back with the HUD, is closed and will not." : ", kept to come back with the HUD, are closed and will not.")
-        let back = shut.isEmpty && !panes.contains(where: { $0.settlesWith == nil }) ? ""
+        let back = shut.isEmpty && !panes.contains(where: { $0.until == .closed }) ? ""
             : " pane.show {view:\"face\", id} with no face brings a pane kept until closed back as it was."
         return [open, kept].filter { !$0.isEmpty }.joined(separator: " ") + back
     }

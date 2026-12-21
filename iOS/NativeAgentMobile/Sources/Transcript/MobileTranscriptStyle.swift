@@ -9,17 +9,30 @@ enum TranscriptMetrics {
     static let documentInset: CGFloat = NativeAgentSpacing.md
     static let bubblePadH: CGFloat = 14
     static let bubblePadV: CGFloat = 10
-    static let userCorners = (topLeading: CGFloat(18), topTrailing: CGFloat(18), bottomTrailing: CGFloat(6), bottomLeading: CGFloat(18))
+    static let userRadius: CGFloat = 18
     static let codePad: CGFloat = NativeAgentSpacing.md
     static let codeRadius: CGFloat = 12
+    static let messageGap: CGFloat = NativeAgentSpacing.xl
 }
 
 enum TranscriptInk {
-    static var userBubble: UIColor { UIColor(NativeAgentMobileTheme.Colors.softFill) }
-    static var codeFill: UIColor { UIColor(NativeAgentMobileTheme.Colors.quietFill) }
-    static var hairline: UIColor { UIColor(NativeAgentMobileTheme.Colors.hairline) }
-    static var trouble: UIColor { UIColor(NativeAgentMobileTheme.Colors.trouble) }
-    static var action: UIColor { UIColor(NativeAgentMobileTheme.Colors.accentText) }
+    static var userBubble: UIColor {
+        UIColor {
+            $0.userInterfaceStyle == .dark ? UIColor(red: 0xC2 / 255, green: 0xCC / 255, blue: 0xD4 / 255, alpha: 0.30)
+                : UIColor.black.withAlphaComponent(0.11)
+        }
+    }
+    static var userRim: UIColor {
+        UIColor { traits in
+            if traits.accessibilityContrast == .high { return UIColor.separator.resolvedColor(with: traits) }
+            return traits.userInterfaceStyle == .dark ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.06)
+        }
+    }
+    static var aside: UIColor { UIColor(AlivePalette.secondary) }
+    static var codeFill: UIColor { UIColor(AlivePalette.quietFill) }
+    static var hairline: UIColor { UIColor(AlivePalette.hairline) }
+    static var trouble: UIColor { UIColor(AlivePalette.trouble) }
+    static var action: UIColor { UIColor(AlivePalette.needsYou) }
 }
 
 enum TranscriptLink: Equatable {
@@ -84,11 +97,11 @@ extension TranscriptLook {
             userLineSpacing: 3, quietLineSpacing: { _ in 2 }, listMarkerColumn: listMarkerColumn, listMarkerGap: listMarkerGap,
             listIndent: { depth in CGFloat(min(max(0, depth), 8)) * (listMarkerColumn + listMarkerGap) / 2 },
             quoteIndent: NativeAgentSpacing.md, foldIndent: 18, codePad: TranscriptMetrics.codePad,
-            messageGap: 26,
+            messageGap: TranscriptMetrics.messageGap,
             body: font(.body), quiet: quiet, heading: font(.headline),
             code: .monospacedSystemFont(ofSize: quiet.pointSize, weight: .regular), caption: font(.caption1),
             foldHeadline: quiet, codeLabel: font(.caption2, .medium),
-            label: .label, secondary: .secondaryLabel, listMarker: .secondaryLabel, trouble: { TranscriptInk.trouble },
+            label: .label, secondary: TranscriptInk.aside, listMarker: TranscriptInk.aside, trouble: { TranscriptInk.trouble },
             styleLink: { link, base, attributes in
                 if TranscriptLink(link) != nil {
                     attributes[.font] = try TranscriptRenderer.styled(base, bold: true, italic: false, code: false)

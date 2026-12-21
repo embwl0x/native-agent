@@ -25,11 +25,12 @@ struct TurnProgram {
     private(set) var afterTurn = false
     private(set) var quietReflection: String?
     private(set) var answered = ""
-    private(set) var uncertain: [JSONValue] = []
+    private(set) var uncertain: [StartedCall] = []
+    private(set) var heldStarts: [StartedCall] = []
     private var finished = false
     private var queue: [(effect: [String: JSONValue], identity: String, step: Int, askID: String)] = []
     private var state: JSONValue = .null
-    private var round: (ordinal: Int, ids: [String], used: Set<Int>)?
+    private var round: Round?
     private var rounds = 0
     private var seen: [String: Int] = [:]
     private var file: AbilityStore.File
@@ -121,19 +122,9 @@ struct TurnProgram {
     mutating func resume(turn: Turn) async throws -> Bool {
         try checkAsk(turn.id)
         if Task.isCancelled || ChatCancelFlag.isRaised(stop) { throw CancellationError() }
-        guard log.first?.objectValue?["event"]?.objectValue?["type"] == .string("message") else {
-            throw PersistenceCoreError.ioFailure("The turn could not resume because its saved log has no opening message.")
-        }
-        for (index, row) in log.enumerated() {
-            guard let entry = row.objectValue, ["event", "start", "streamed", "arrival"].count(where: { entry[$0] != nil }) == 1,
-                  entry["event"].map({ Self.isValidSavedEvent($0, opening: index == 0) }) == true
-                    || entry["start"]?.objectValue?["id"]?.stringValue?.isEmpty == false
-                    || entry["streamed"]?.stringValue != nil || entry["arrival"]?.objectValue != nil else {
-                throw PersistenceCoreError.ioFailure("The turn could not resume because row \(index + 1) of its saved log is invalid.")
-            }
-        }
+        try validateLog()
         let before = heals
-        let inFlight = try await rebuild(turn: turn)
+        let inFlight = try await rebuild(turn: turn, startingHeld: true)
         let lastStart = log.lastIndex { if case .object(let entry) = $0 { entry["start"] != nil } else { false } } ?? -1
         let pending = queue.filter {
             $0.effect["effect"] != .string("app") && (heals != before || !inFlight || $0.step > lastStart)
@@ -141,27 +132,6 @@ struct TurnProgram {
         let dropped = pending.count != queue.count
         queue = pending
         return inFlight || dropped
-    }
-
-    private static func isValidSavedEvent(_ value: JSONValue, opening: Bool) -> Bool {
-        guard let event = value.objectValue else { return false }
-        switch event["type"] {
-        case .string("message"):
-            return opening && event["text"]?.stringValue != nil
-        case .string("model"):
-            guard let calls = event["calls"]?.arrayValue else { return false }
-            return calls.enumerated().allSatisfy { position, call in
-                guard let fields = call.objectValue, fields["tool"] == nil,
-                      fields["name"]?.stringValue != nil, fields["input"]?.objectValue != nil else { return false }
-                return fields["id"]?.stringValue?.isEmpty == false || fields["index"] == .int(Int64(position))
-            }
-        case .string("observation"), .string("provider_failure"), .string("resumed"):
-            return event["text"]?.stringValue != nil
-        case .string("result"):
-            return true
-        default:
-            return false
-        }
     }
 
     mutating func next(turn: Turn) async throws -> (effect: [String: JSONValue], event: [String: JSONValue])? {
@@ -174,7 +144,9 @@ struct TurnProgram {
         let item = queue[0]
         try checkAsk(item.askID)
         queue.removeFirst()
-        log.append(.object(["start": .object(["id": .string(item.identity)])]))
+        var effect = item.effect
+        log.append(.object(["start": .object(Self.start(item.identity, effect: &effect))]))
+        if effect["effect"] == .string("app") { return (effect, [:]) }
         if case .object(let entry) = log[item.step], case .object(let event)? = entry["event"],
            event["type"] == .string("provider_failure") {
             if item.effect["effect"] == .string("model.call") {
@@ -347,60 +319,47 @@ struct TurnProgram {
         return found
     }
 
-    private mutating func reconstruct(turn: Turn) async throws(TurnPartStepError) -> Bool {
+    private mutating func reconstruct(turn: Turn, startingHeld: Bool) async throws(TurnPartStepError) -> Bool {
         state = .null; queue = []; round = nil; rounds = 0; seen = [:]
         openingBody = nil
         system = nil; offeredTools = nil; finished = false; afterTurn = false; quietReflection = nil; answered = ""
-        var open: Set<String> = []
-        var named: [String: JSONValue] = [:]
+        var recovery = Recovery()
         for index in log.indices {
             guard case .object(let entry) = log[index] else { continue }
             if case .object(let start)? = entry["start"], case .string(let identity)? = start["id"] {
                 let item = queue.firstIndex(where: { $0.identity == identity }).map { queue.remove(at: $0) }
                 if identity.hasPrefix("reply.end:") { endReply(step: item?.step) }
                 if identity.hasPrefix("after:") { afterTurn = true }
-                if identity.hasPrefix("model.call:") || identity.hasPrefix("app:") { open.insert(identity) }
+                recovery.started(identity, start: start, at: index, authored: item?.effect["call"])
             } else if case .string(let text)? = entry["streamed"] {
                 answered += text
             } else if case .object(let event)? = entry["event"] {
-                switch event["type"] {
-                case .string("model"), .string("observation"), .string("provider_failure"):
-                    open = open.filter { !$0.hasPrefix("model.call:") }
-                case .string("result"):
-                    if let round, case .int(let at)? = event["index"], round.ids.indices.contains(Int(at)) {
-                        open.remove(Self.callIdentity(round, Int(at)))
-                    } else if event["index"] == nil, case .string(let id)? = event["id"] {
-                        open.remove("app:" + id)
-                    }
-                case .string("resumed"):
-                    queue.removeAll { $0.effect["effect"] == .string("app") }
-                default: break
-                }
-                try await step(index, turn: turn)
-                if event["type"] == .string("model"), let round, case .array(let calls)? = event["calls"] {
-                    for (at, call) in calls.enumerated() where round.ids.indices.contains(at) {
-                        named[Self.callIdentity(round, at)] = call
-                    }
-                }
-                for item in queue where item.step == index {
-                    guard case .object(let call)? = item.effect["call"], case .string(let id)? = call["id"] else { continue }
-                    named["app:" + id] = .object(["name": .string("app"), "input": call["input"] ?? .object([:])])
+                recovery.receive(event, round: round)
+                if event["type"] == .string("resumed") { queue.removeAll { $0.effect["effect"] == .string("app") } }
+                try await step(index, turn: turn, replaying: true)
+                if let round, case .array(let calls)? = event["calls"] {
+                    recovery.remember(calls, round: round)
                 }
             }
         }
-        uncertain = open.sorted().compactMap { named[$0] }
-        return !open.isEmpty
-    }
-
-    private mutating func rebuild(turn: Turn) async throws -> Bool {
-        do throws(TurnPartStepError) { return try await reconstruct(turn: turn) }
-        catch {
-            return try await heal(error, turn: turn)
+        if startingHeld {
+            for item in queue where item.effect["held"] != nil {
+                var effect = item.effect
+                let start = Self.start(item.identity, effect: &effect)
+                log.append(.object(["start": .object(start)]))
+                recovery.started(item.identity, start: start, at: log.count - 1, authored: nil)
+            }
         }
+        uncertain = recovery.uncertain
+        heldStarts = recovery.heldStarts
+        return recovery.hasOpenStart
     }
 
-    private static func callIdentity(_ round: (ordinal: Int, ids: [String], used: Set<Int>), _ at: Int) -> String {
-        round.ids[at].isEmpty ? "app:\(round.ordinal):\(at)" : "app:" + round.ids[at]
+    private mutating func rebuild(turn: Turn, startingHeld: Bool = false) async throws -> Bool {
+        do throws(TurnPartStepError) { return try await reconstruct(turn: turn, startingHeld: startingHeld) }
+        catch {
+            return try await heal(error, turn: turn, startingHeld: startingHeld)
+        }
     }
 
     private static func digest(_ value: JSONValue) throws(TurnPartStepError) -> String {
@@ -408,23 +367,29 @@ struct TurnProgram {
         catch { throw .storageUnavailable(error) }
     }
 
-    private mutating func step(_ index: Int, turn: Turn) async throws(TurnPartStepError) {
+    private mutating func step(_ index: Int, turn: Turn, replaying: Bool = false) async throws(TurnPartStepError) {
         guard case .object(var entry) = log[index], case .object(let event)? = entry["event"] else { return }
         var logged: [String: JSONValue] = [:]
         if case .object(let answers)? = entry["reach"] { logged = answers }
-        let host = Reach(context: context, answers: logged)
+        let host = Reach(context: context, dataRoot: dataRoot, answers: logged)
         defer { entry["reach"] = .object(host.answers); log[index] = .object(entry) }
         var input = event
         input["ask"] = entry["ask"]
-        let answer = try await run(.object(["state": state, "event": .object(input)]), host: host, turn: turn)
+        let savedHold = entry["held"]?.nonblankString
+            ?? entry["held"]?.objectValue?.values.compactMap(\.nonblankString).first
+        var request: [String: JSONValue] = ["state": state, "event": .object(input)]
+        if replaying { request["roundHold"] = savedHold.map(JSONValue.string) ?? .null }
+        let answer = try await run(.object(request), host: host, turn: turn)
         guard let next = answer["state"], case .array(let list)? = answer["do"] else {
             throw .programFault(code: "malformed", why: "Its step returned no {state, do: [effects]}.")
         }
         var calls: [JSONValue] = []
         if case .array(let given)? = event["calls"] { calls = given }
+        let roundHold = (savedHold ?? answer["roundHold"]?.nonblankString).map(JSONValue.string)
         if event["type"] == .string("model") || event["type"] == .string("provider_failure") {
+            if let roundHold { entry["held"] = roundHold }
             rounds += 1
-            round = (rounds, calls.map { if case .object(let call) = $0, case .string(let id)? = call["id"] { id } else { "" } }, [])
+            round = (rounds, calls.map { if case .object(let call) = $0, case .string(let id)? = call["id"] { id } else { "" } }, [], roundHold)
         } else if event["type"] != .string("result") { round = nil }
         var effects: [(effect: [String: JSONValue], identity: String, step: Int, askID: String)] = []
         var opened: (system: SystemPromptSegments, tools: [String]?)?
@@ -432,6 +397,9 @@ struct TurnProgram {
         for (place, item) in list.enumerated() {
             guard case .object(var effect) = item, case .string(let name)? = effect["effect"], Self.effects.contains(name) else {
                 throw .programFault(code: "malformed", why: "Its step returned an effect the stem does not run: \((try? item.serialize(pretty: false)) ?? "?").")
+            }
+            guard effect["held"] == nil else {
+                throw .programFault(code: "malformed", why: "Only the nerve wrapper can hold a model round.")
             }
             if ended, name != "after" {
                 throw .programFault(code: "malformed", why: "Its step returned \(name) after reply.end; the agent's reply ends the turn, "
@@ -462,9 +430,11 @@ struct TurnProgram {
                 guard let position, current.ids.indices.contains(position), current.used.insert(position).inserted else {
                     throw .programFault(code: "malformed", why: "Its app effect names a call the model did not ask for, or one already run.")
                 }
+                let identity = Self.callIdentity(current, position)
                 round = current
                 effect = ["effect": .string("app"), "index": .int(Int64(position))]
-                admittedCall = Self.callIdentity(current, position)
+                effect["held"] = current.held
+                admittedCall = identity
             case "reply.end":
                 ended = true
             case "notebook":
@@ -586,7 +556,7 @@ struct TurnProgram {
         return answer
     }
 
-    private mutating func heal(_ failure: TurnPartStepError, turn: Turn) async throws -> Bool {
+    private mutating func heal(_ failure: TurnPartStepError, turn: Turn, startingHeld: Bool = false) async throws -> Bool {
         let code: String, why: String, helperFailure: Bool
         switch failure {
         case .programFault(let reason, let detail): (code, why, helperFailure) = (reason, detail, false)
@@ -677,7 +647,7 @@ struct TurnProgram {
             arrivals.append(Happening(.body, subject: "turn", door: "stem", who: "self", words: line,
                 once: "turn-heal:" + broken.bodyDigest, shows: why))
         }
-        return try await rebuild(turn: turn)
+        return try await rebuild(turn: turn, startingHeld: startingHeld)
     }
 
     private static func setTrialAside(_ store: AbilityStore, version: String, why: String, turn: Turn) async -> (closed: JSONValue?,
@@ -708,11 +678,12 @@ struct TurnProgram {
 
     private final class Reach: NoEffectsTurnHost {
         let context: LazyContextBox
+        let dataRoot: URL
         private let logged: Mutex<[String: JSONValue]>
         var answers: [String: JSONValue] { logged.withLock { $0 } }
 
-        init(context: LazyContextBox, answers: [String: JSONValue]) {
-            self.context = context; logged = Mutex(answers)
+        init(context: LazyContextBox, dataRoot: URL, answers: [String: JSONValue]) {
+            self.context = context; self.dataRoot = dataRoot; logged = Mutex(answers)
         }
 
         func reach(_ name: String, execution: OwnedProgramExecution) async throws -> JSONValue {
@@ -726,6 +697,7 @@ struct TurnProgram {
             case "pins": value = .array(try await context.ensurePrepared().turnReach.pins.map(JSONValue.string))
             case "recall": value = .string(try await context.ensurePrepared().turnReach.recall)
             case "body": value = try await context.ensurePrepared().turnReach.body
+            case "notebook": value = .object(try AttentionNotebook.read(dataRoot: dataRoot))
             case "context":
                 let prepared = try await context.ensurePrepared()
                 let gathered = prepared.turnReach
@@ -733,7 +705,7 @@ struct TurnProgram {
                                  "history": .string(gathered.history), "facts": .array(gathered.facts.map(JSONValue.string)),
                                  "tools": .array(prepared.toolSchemas.map { .string($0.name) }), "runtime": gathered.runtime])
             default: throw SenseFailure(code: "unknown_reach", message:
-                "turn.\(name)() is not in the turn part's reach; it has persona, pins, recall, context and body.")
+                "turn.\(name)() is not in the turn part's reach; it has persona, pins, recall, context, body and notebook.")
             }
             logged.withLock { $0[name] = value }
             return value

@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `MacFourVerbs+TargetResolution.swift` | `MacFourVerbs`: Exact names, ordinals and visible main-content scroll targets |
+// Blueprint: | `MacFourVerbs+TargetResolution.swift` | `MacFourVerbs`: Exact names, ordinals and visible main-content scroll targets; nested matches of one name are one thing, the innermost; a press that still matches several controls asks among the controls alone |
 
 extension MacFourVerbs {
 
@@ -27,6 +27,8 @@ extension MacFourVerbs {
         let needle = qualifier?.label ?? normalize(stripRoleWords(identityTarget))
         guard !needle.isEmpty || hint != nil else { return .none(nearest: nearest(to: "", among: targets)) }
 
+        let controlKinds: Set<String> = ["button", "link", "radio", "tab", "checkbox", "menu item"]
+
         func narrow(_ matches: [ActTarget], respectingQualifier: Bool = true) -> Resolution? {
             let candidates = respectingQualifier && qualifier != nil
                 ? matches.filter { $0.kind == qualifier?.kind }
@@ -38,7 +40,9 @@ extension MacFourVerbs {
                 if byRole.count == 1 { return .hit(byRole[0]) }
                 if byRole.count > 1 { return tiebreak(byRole).map { .hit($0) } ?? .ambiguous(byRole) }
             }
-            return tiebreak(candidates).map { .hit($0) } ?? .ambiguous(candidates)
+            if let hit = tiebreak(candidates) { return .hit(hit) }
+            let reachable = candidates.filter { controlKinds.contains($0.kind) }
+            return pressing && reachable.count > 1 ? .ambiguous(reachable) : .ambiguous(candidates)
         }
 
         func tiebreak(_ candidates: [ActTarget]) -> ActTarget? {
@@ -52,7 +56,7 @@ extension MacFourVerbs {
                let index = spans.firstIndex(of: best) {
                 return candidates[index]
             }
-            let controls: Set<String> = ["button", "link", "radio", "tab", "checkbox", "menu item"]
+            let controls = controlKinds
             let plain: Set<String> = ["text", "group", "window", "web area", "sheet"]
             let presses = candidates.filter { $0.actions.contains("AXPress") }
             if pressing, presses.count == 1, candidates.allSatisfy({
@@ -72,11 +76,21 @@ extension MacFourVerbs {
                 }
                 if !title.isEmpty, repeats { return window }
             }
-            guard picked.count == 1,
-                  candidates.allSatisfy({
-                      controls.contains($0.kind) || plain.contains($0.kind) || (actionable && $0.regionOnly)
-                  }) else { return nil }
-            return picked[0]
+            if picked.count == 1, candidates.allSatisfy({
+                controls.contains($0.kind) || plain.contains($0.kind) || (actionable && $0.regionOnly)
+            }) { return picked[0] }
+            guard Set(candidates.map { normalize($0.label ?? "") }).count == 1 else { return nil }
+            func within(_ inner: ActTarget, _ outer: ActTarget) -> Bool {
+                if let path = inner.sourceAXPath, let root = outer.sourceAXPath {
+                    return path.count > root.count && path.starts(with: root)
+                }
+                guard let a = inner.frame, let b = outer.frame, a != b else { return false }
+                return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h
+            }
+            let innermost = candidates.filter { candidate in !candidates.contains { $0 != candidate && within($0, candidate) } }
+            guard innermost.count == 1,
+                  candidates.allSatisfy({ $0 == innermost[0] || within(innermost[0], $0) }) else { return nil }
+            return innermost[0]
         }
 
         if hint == nil, qualifier == nil, let number = Int(needle) {

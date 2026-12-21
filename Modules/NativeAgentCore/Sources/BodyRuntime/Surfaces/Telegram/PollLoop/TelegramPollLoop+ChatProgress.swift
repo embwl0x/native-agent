@@ -193,21 +193,6 @@ extension TelegramPollLoop {
         }
     }
 
-    static func progressMessage(for event: TurnStreamEvent) -> String? {
-        switch event {
-        case .replyTextSettled, .writing:
-            return nil
-        case .notice(_, let text):
-            return text.trimmedNonEmpty
-        case .toolResult, .unstartedStep:
-            return nil
-        case .delta, .final, .error:
-            return nil
-        case .toolUse(_, let name, let input):
-            return ToolActivityPresentation.progress(name, args: input.stringFields)
-        }
-    }
-
     func runChatHandler(
         destination: TelegramDestination,
         text: String,

@@ -102,7 +102,7 @@ extension ToolDispatcher {
             }
             let outcome = LocalToolImage.showProducedImage(
                 at: URL(fileURLWithPath: path),
-                name: imageRow["filename"]?.stringValue, sink: invocation.imageSink
+                name: imageRow["filename"]?.stringValue, carriedByReply: true, sink: invocation.imageSink
             )
             imageRow["shownToModel"] = .bool(outcome.shown)
             imageRow["visionNote"] = .string(outcome.note)
@@ -118,7 +118,7 @@ extension ToolDispatcher {
         object["visionNote"] = .string(shown > 0
             ? "\(shown) of \(rows.count) generated image(s) follow this result as thumbnails —"
                 + " look at them before you describe or ship them. The thumbnails are for checking;"
-                + " the full-size files are at images[].path."
+                + " the full-size files are at images[].path and already go to the user with your reply."
             : "No generated image could be shown inline this turn — each row's visionNote says why."
                 + " Do NOT describe what you have not seen; read the path if you need to look.")
         return .object(object)

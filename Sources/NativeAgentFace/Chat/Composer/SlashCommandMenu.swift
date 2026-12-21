@@ -22,42 +22,40 @@ struct SlashCommandMenu: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(filtered) { cmd in
+                    let selected = selectedCommand == cmd.id
                     Button {
                         onSelect(cmd.selection)
                     } label: {
                         HStack(spacing: NativeAgentSpacing.sm) {
                             Text(cmd.displayedInvocation)
                                 .font(ShellType.mono)
-                                .foregroundStyle(NativeAgentShell.text)
+                                .foregroundStyle(selected ? NativeAgentShell.room : NativeAgentShell.text)
                             Text(cmd.description)
                                 .font(ShellType.caption)
-                                .foregroundStyle(NativeAgentShell.secondary)
+                                .foregroundStyle(selected ? NativeAgentShell.room.opacity(0.8) : NativeAgentShell.secondary)
                             Spacer()
                         }
                         .padding(.horizontal, NativeAgentSpacing.sm)
                         .padding(.vertical, NativeAgentSpacing.xs)
                         .background {
-                            if hoveredCommand == cmd.id || selectedCommand == cmd.id {
+                            if selected {
                                 RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous)
-                                    .fill(NativeAgentShell.softFill)
+                                    .fill(NativeAgentShell.text)
+                            } else if hoveredCommand == cmd.id {
+                                RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous)
+                                    .fill(NativeAgentShell.quietFill)
                             }
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous)
-                                .strokeBorder(NativeAgentShell.text, lineWidth: selectedCommand == cmd.id ? 2 : 0)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .id(cmd.id)
-                    .accessibilityAddTraits(selectedCommand == cmd.id ? [.isSelected] : [])
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                     .onHover { hoveredCommand = $0 ? cmd.id : (hoveredCommand == cmd.id ? nil : hoveredCommand) }
                 }
             }
         }
-        .frame(minWidth: 320, maxHeight: 280)
+        .frame(minWidth: NativeAgentShellLayout.menuWidth, maxHeight: NativeAgentShellLayout.menuMaxHeight)
         .padding(.vertical, NativeAgentSpacing.xs)
         .onChange(of: selectedCommand, initial: true) { _, command in
             if let command { proxy.scrollTo(command) }

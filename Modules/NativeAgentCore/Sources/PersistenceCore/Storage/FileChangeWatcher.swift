@@ -83,12 +83,6 @@ public final class FileChangeWatcher: Sendable {
         SharedFileChangeWatcherRegistry.shared.armingFailure(id: id, paths: paths, noFollow: noFollow)
     }
 
-    package func retryArming() {
-        let unarmed = unarmedPaths
-        guard !unarmed.isEmpty else { return }
-        SharedFileChangeWatcherRegistry.shared.retryArming(id: id, paths: unarmed, noFollow: noFollow)
-    }
-
     public static func armed(paths: [URL], handler: @escaping ChangedPathSink) async -> FileChangeWatcher {
         await Task.detached(priority: .utility) { FileChangeWatcher(paths: paths, handler: handler) }.value
     }
@@ -135,16 +129,6 @@ private final class SharedFileChangeWatcherRegistry: Sendable {
         }
 
         func start() { queue.sync { arm() } }
-
-        func retryArming() {
-            queue.sync {
-                guard !isArmed else { return }
-                arm()
-                if isArmed, let deliver = registry?.delivery(key, flags: .write) {
-                    deliver()
-                }
-            }
-        }
 
         var isArmed: Bool { armingFailure == nil }
 
@@ -335,10 +319,6 @@ private final class SharedFileChangeWatcherRegistry: Sendable {
         return zip(paths, observations).compactMap { path, entry in
             entry?.isArmed == true ? nil : path
         }
-    }
-
-    func retryArming(id: UUID, paths: [URL], noFollow: Bool) {
-        for case let entry? in subscriptions(id: id, paths: paths, noFollow: noFollow) { entry.retryArming() }
     }
 
     func armingFailure(id: UUID, paths: [URL], noFollow: Bool) -> FileChangeWatcher.ArmingFailure? {

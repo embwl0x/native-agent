@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `SystemMacAXElementSource+Attributes.swift` | Checked AX attributes, topology, masking and disclosure protection |
+// Blueprint: | `SystemMacAXElementSource+Attributes.swift` | Checked AX attributes, topology, masking and disclosure protection; an element that has no enabled attribute at all is enabled |
 
 extension SystemMacAXElementSource {
     public func settableAttributes(of ref: MacAXElementRef, context: MacOperationContext) -> [String] {
@@ -140,6 +140,7 @@ extension SystemMacAXElementSource {
             let state = MacAXAttributeRead.valueState(rawValue, role: role)
             let value = role == "AXHeading" ? textValue : state == nil ? rawValue.flatMap(Self.stringifiedValue) : nil
             let enabled = try MacAXAttributeRead.boolean(metadata[kAXEnabledAttribute], attribute: kAXEnabledAttribute)
+                ?? (metadata.unsupported(kAXEnabledAttribute) ? true : nil)
             let actions = try MacAXAttributeRead.observationActions(element, context: context)
             if masking {
                 return MacAXAttributes(role: role, subrole: names.subrole, title: names.identity, value: value, enabled: enabled, frame: names.frame,

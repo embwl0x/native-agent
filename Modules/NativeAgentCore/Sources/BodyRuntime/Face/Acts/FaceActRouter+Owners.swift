@@ -42,7 +42,7 @@ extension FaceActRouter {
             return completion(result)
         case .reset(let confirmed):
             let result = try await engine.resetOnboarding(confirm: confirmed, resident: engine)
-            return .result(.object(["ok": .bool(result.ok), "backedUp": .array(result.backedUp.map(PartFace.Value.string)),
+            return .result(.object(["ok": .bool(result.ok),
                 "error": result.error.map(PartFace.Value.string) ?? .null]))
         }
     }

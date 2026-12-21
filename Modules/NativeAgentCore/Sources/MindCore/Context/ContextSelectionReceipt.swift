@@ -145,18 +145,29 @@ extension ContextSelectionReceipt: Codable {
     }
 }
 public struct ContextMemoryRecallScore: Codable, Equatable, Sendable {
+    public enum Reading: String, Codable, Sendable {
+        case message
+        case messageNamed = "message_named"
+        case ownWords = "own_words"
+        case ownWordsNamed = "own_words_named"
+
+        var named: Bool { self == .messageNamed || self == .ownWordsNamed }
+    }
+
     public let atomID: ContextAtomID
     public let relevance: Double?
     public let reachability: Double
     public let rested: Bool
     public let rank: Double?
+    public let reading: Reading?
     public internal(set) var associationSeed: ContextAtomID?
 
-    public init(atomID: ContextAtomID, relevance: Double?, reachability: Double, rested: Bool, rank: Double? = nil) {
+    public init(atomID: ContextAtomID, relevance: Double?, reachability: Double, rested: Bool, rank: Double? = nil, reading: Reading? = nil) {
         self.atomID = atomID
         self.relevance = relevance
         self.reachability = reachability
         self.rested = rested
         self.rank = rank
+        self.reading = reading
     }
 }

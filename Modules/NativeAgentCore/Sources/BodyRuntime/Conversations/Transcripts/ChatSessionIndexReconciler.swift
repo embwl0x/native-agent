@@ -56,14 +56,14 @@ public actor ChatSessionIndexReconciler {
         var orphans: [URL]
     }
 
-    public func reconcile(
+    func reconcile(
+        _ inventory: ChatHistoryIndex.LaunchInventory,
         maximumBytes: Int64 = 32 * 1_024 * 1_024
     ) async throws -> ChatSessionIndexReconciliationReport {
         let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
-        let messagesDirectory = dataRoot.appendingPathComponent("chat/messages", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: messagesDirectory.path) else { return .init() }
+        guard !inventory.hot.isEmpty else { return .init() }
 
-        let selection = try await selectRepairs(sessionsPath: sessionsPath, messagesDirectory: messagesDirectory)
+        let selection = try await selectRepairs(sessionsPath: sessionsPath, inventory: inventory)
         let (recovered, startingReport, consumedBytes) = try await readOrphanRepairs(selection, maximumBytes: maximumBytes)
         let (repairs, readReport) = try await readStaleRepairs(
             selection, maximumBytes: maximumBytes, startingBytes: consumedBytes, startingReport: startingReport
@@ -76,23 +76,16 @@ public actor ChatSessionIndexReconciler {
         return report
     }
 
-    private func selectRepairs(sessionsPath: URL, messagesDirectory: URL) async throws -> SelectionPass {
+    private func selectRepairs(sessionsPath: URL, inventory: ChatHistoryIndex.LaunchInventory) async throws -> SelectionPass {
         return try await DurableFiles.withFileLock(sessionsPath) { () -> SelectionPass in
             let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: sessionsPath)
             let knownIDs = Set(rows.compactMap { row -> String? in
                 guard case .string(let raw)? = row["id"],
                       NativeAgentChatSessionID.normalizedPathComponent(raw) == raw else { return nil }
                 return raw
-            }).union(try Self.archivedSessionIDs(dataRoot: self.dataRoot))
+            }).union(inventory.archivedIDs)
 
-            let directoryEntries = try FileManager.default.contentsOfDirectory(
-                at: messagesDirectory,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey,
-                ],
-                options: [.skipsHiddenFiles]
-            ).filter { $0.pathExtension == "jsonl" }
-
+            let directoryEntries = inventory.hot
             let candidates = directoryEntries.filter { transcript in
                 let raw = transcript.deletingPathExtension().lastPathComponent
                 guard NativeAgentChatSessionID.normalizedPathComponent(raw) == raw else {
@@ -131,8 +124,9 @@ public actor ChatSessionIndexReconciler {
                 let legacy = row[Self.legacyTranscriptStampKey] != nil
                 guard case .string(let sessionID)? = row["id"],
                       let transcript = transcriptsByID[sessionID],
-                      let version = ChatSessionIndexFile.transcriptVersion(at: transcript.url),
-                      legacy || row[ChatSessionIndexFile.acknowledgedTranscriptKey] != version
+                      let stamp = inventory.versions[transcript.url] else { continue }
+                let version = ChatSessionIndexFile.transcriptVersion(stamp)
+                guard legacy || row[ChatSessionIndexFile.acknowledgedTranscriptKey] != version
                           || row[TranscriptRowStamp.previewKey] == nil else { continue }
                 let candidate = StaleCandidate(
                     sessionID: sessionID,

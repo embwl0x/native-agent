@@ -7,9 +7,95 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import MindCore
-// Blueprint: | `AgentJobs+Settlement.swift` | Consume runner events, verify deliverables and settle the recorded job; a restart leaves it open; a line's return carries its conclusion, and a return already recorded is offered again as it was recorded. |
+// Blueprint: | `AgentJobs+Settlement.swift` | Settle runner events and live sends, verify deliverables and return pickup notices, decision requests and exact endings. |
 
 extension AgentJobs {
+    typealias SendEnding = (outcome: JobOutcome, answer: String?)
+
+    static let uncertainStart = "The job may have started. Its outcome is unknown. Nothing was resent."
+    private static let lostSight = "The outcome is unknown because sight was lost before it could be confirmed. Nothing was resent."
+
+    static func watchSend(_ id: String, root: URL, close: @escaping @Sendable () async -> Void,
+                          observe: @escaping @Sendable () async throws -> SendEnding?) async {
+        let store = AgentJobStore(dataRoot: root)
+        await AgentJobFlights.shared.fly(id, dataRoot: root, runner: nil) {
+            let ending: SendEnding?
+            do {
+                guard try !store.job(id).state.isTerminal else { return await close() }
+                ending = try await observe()
+            } catch {
+                ending = nil
+            }
+            await close()
+            if ending == nil, Task.isCancelled { return }
+            await endSend(id, root: root, outcome: ending?.outcome ?? .failed(lostSight), answer: ending?.answer)
+        }
+    }
+
+    static func endSend(_ id: String, root: URL, outcome: JobOutcome, answer: String? = nil) async {
+        await NativeAgentCore.settle {
+            let store = AgentJobStore(dataRoot: root)
+            var report: AgentJob.Report?
+            if let answer, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                do {
+                    let text = try ProviderToolResultPage.redactedText(answer)
+                    let cut = text.count > reportLimit
+                    report = .init(text: String(text.prefix(reportLimit)), truncated: cut, model: nil)
+                    if cut { report?.whole = try store.saveReport(text, for: id) }
+                } catch {
+                    owe(id, "keep the redacted live answer", error, store: store, dataRoot: root)
+                    if report == nil { report = .init(text: "", truncated: true, model: nil) }
+                }
+            }
+            await settle(id, outcome, store: store, dataRoot: root, register: AppToolExecutor.jobRegistrar(dataRoot: root),
+                         report: report)
+        }
+    }
+
+    static func unstartedSend(_ job: AgentJob, root: URL, refused: Bool) async {
+        if refused {
+            let store = AgentJobStore(dataRoot: root)
+            do { try store.withdraw(job.id) }
+            catch { owe(job.id, "withdraw a refused send", error, store: store, dataRoot: root) }
+        } else {
+            await endSend(job.id, root: root, outcome: .failed("Delivery was not confirmed. The outcome is unknown. Nothing was resent."))
+        }
+    }
+
+    static func recordPickup(_ id: String, root: URL, expected: String, review: AgentJob.CodexQueue.Review) async throws {
+        let store = AgentJobStore(dataRoot: root)
+        let job = try store.update(id) { job in
+            guard job.state == .working, job.codexTurn == nil, job.codexQueue?.id == expected,
+                  try DataRootLife.isCurrent(job.lifeID, in: root) else { return }
+            job.codexQueue?.review = review
+            job.returnOwed = review == .pending ? true : nil
+        }
+        guard job.pickupOverdue, job.returnOwed == true else { return }
+        await NativeAgentCore.settle { await wake(job, store: store, dataRoot: root) }
+    }
+
+    static func liveProgress(_ id: String, root: URL, turn: String? = nil, waiting: JobPermissionRequest?, stopUnconfirmed: Bool = false) async throws {
+        let store = AgentJobStore(dataRoot: root)
+        let job = try store.update(id) { job in
+            guard job.send != nil, !job.state.isTerminal else { return }
+            if let turn {
+                guard job.codexTurn == nil || job.codexTurn == turn else { throw JobDoorFailure("The matched Codex turn changed.") }
+                if job.codexTurn == nil { job.returnOwed = nil }
+                job.codexTurn = turn
+                job.codexStopUnconfirmed = stopUnconfirmed ? true : nil
+            }
+            if turn != nil || job.request != waiting { job.note = waiting?.subject }
+            guard job.request != waiting else { return }
+            let changed = job.request?.id != waiting?.id
+            job.request = waiting
+            job.state = waiting == nil ? .working : .needsYou
+            if changed { job.returnOwed = waiting == nil ? nil : true }
+        }
+        if job.state == .needsYou, job.returnOwed == true {
+            await NativeAgentCore.settle { await wake(job, store: store, dataRoot: root) }
+        }
+    }
+
     static func consume(_ id: String, _ events: AsyncThrowingStream<JobEvent, Error>, dataRoot: URL, runner: (any JobRunner)? = nil,
                         register: @escaping AgentJobRegistrar) async {
         let store = AgentJobStore(dataRoot: dataRoot)
@@ -106,7 +192,8 @@ extension AgentJobs {
     }
 
     static func settle(_ id: String, _ outcome: JobOutcome, store: AgentJobStore, dataRoot: URL,
-                       register: AgentJobRegistrar, receiptFailed: Bool = false, terminalSession: String? = nil) async {
+                       register: AgentJobRegistrar, receiptFailed: Bool = false, terminalSession: String? = nil,
+                       report: AgentJob.Report? = nil) async {
         var job: AgentJob
         do { job = try store.job(id) } catch { return owe(id, "read at its end", error, store: store, dataRoot: dataRoot) }
         guard !job.state.isTerminal else { return }
@@ -138,12 +225,14 @@ extension AgentJobs {
         do {
             ended = try store.finish(id) {
                 if let terminalSession { $0.session = terminalSession }
+                if let report { $0.report = report }
                 if let captured {
                     $0.worktree = captured.worktree
                     if let row = captured.deliverable, row.ref == nil { $0.deliverables.append(row) }
                 }
                 $0.check = terminalCheck
                 $0.request = nil
+                if $0.send != nil { $0.note = nil }
                 switch outcome {
                 case .finished where receiptFailed:
                     $0.state = .failed
@@ -162,9 +251,18 @@ extension AgentJobs {
                     case .unchanged?:
                         $0.state = .delivered
                         $0.detail = "Delivered, unchecked: the file your check names was already there and has not been modified since this job began."
-                    case nil: $0.state = .delivered; $0.detail = "Delivered, unchecked: no check was set."
+                    case nil:
+                        $0.state = .delivered
+                        if $0.send == nil { $0.detail = "Delivered, unchecked: no check was set." }
+                        else if $0.report == nil { $0.detail = "Turn completed without a recorded final answer." }
+                        else if $0.report?.text.isEmpty == true { $0.detail = "Turn completed. Its answer could not be kept." }
+                        else { $0.detail = "Turn completed with an answer." }
                     }
-                case .failed(let why): $0.state = .failed; $0.detail = "Its door reported a failure: " + why
+                case .failed(let why):
+                    $0.state = .failed
+                    if $0.send == nil { $0.detail = "Its door reported a failure: " + why }
+                    else if let evidence = $0.dispatchEvidence { $0.detail = evidence + ". " + why }
+                    else { $0.detail = why }
                 case .stopped(let why):
                     $0.state = .stopped
                     if !$0.isOwn { $0.stoppedByHer = false }
@@ -173,7 +271,10 @@ extension AgentJobs {
             }
         } catch { return owe(id, "record its end", error, store: store, dataRoot: dataRoot) }
         guard let ended else { return }
-        await NativeAgentCore.settle { await wake(ended, store: store, dataRoot: dataRoot) }
+        await NativeAgentCore.settle {
+            await wake(ended, store: store, dataRoot: dataRoot)
+            if !ended.isOwn { await HeldSends(dataRoot: dataRoot).reviewSilence(contact: ended.agent) }
+        }
     }
 
     static func wake(_ job: AgentJob, store: AgentJobStore, dataRoot: URL) async {
@@ -187,6 +288,7 @@ extension AgentJobs {
         let made = job.deliverables.compactMap { item in item.ref.flatMap { ref in item.version.map { "Make \(ref) v\($0)" } } }
         let ended = switch job.state {
         case .done: "done: your check passed."
+        case .failed where job.detail?.hasSuffix(uncertainStart) == true: uncertainStart
         case .failed: job.check?.verdict == .failed ? "failed: your check did not pass." : "failed."
         case .delivered: job.check == nil ? "delivered, unchecked: no check was set."
             : job.check?.verdict == .unchanged ? "delivered, unchecked: the file your check names was already there and has not been modified since this job began."
@@ -202,11 +304,58 @@ extension AgentJobs {
         }
         let named = helper ? (try? BotDefinitionStore(dataRoot: dataRoot).definition(forSession: job.commission.session))?.name : nil
         let giver = !helper ? "you" : "your helper " + (named ?? "in " + (job.commission.session ?? ""))
-        let line = job.isOwn ? "Your line\(job.helper.map { " as " + $0.name } ?? "") ended the work \(giver) gave it (\(job.id), \"\(String((job.said ?? job.brief).prefix(80)))\"): " + ended
-            : "\(job.name) ended the job \(giver) gave it (\(job.id), \"\(String(job.brief.prefix(80)))\"): " + ended
+        var line: String
+        var fullLiveAnswer = false
+        var locator = ""
+        if job.send != nil {
+            let status = switch job.state {
+            case .working where job.pickupOverdue:
+                "Pickup check confirmed this message still queued after \(max(0, Int(job.updatedAt.timeIntervalSince(job.startedAt)))) seconds."
+            case .needsYou: job.request?.title ?? "Waiting for input."
+            case .delivered: job.detail ?? "Turn completed."
+            case .failed, .stopped: job.detail ?? ended
+            default: ended
+            }
+            line = "\(job.name) live send for \(giver) (\(job.id)): " + status
+        } else if job.isOwn {
+            line = "Your line\(job.helper.map { " as " + $0.name } ?? "") ended the work \(giver) gave it (\(job.id), \"\(String((job.said ?? job.brief).prefix(80)))\"): " + ended
+        } else {
+            line = "\(job.name) ended the job \(giver) gave it (\(job.id), \"\(String(job.brief.prefix(80)))\"): " + ended
+        }
+        let read = "Read it: app {action:\"agent.read\", args:{agent:\"\(job.agent)\", job:\"\(job.id)\"}}."
         var more: [String] = []
         var sources = job.peers ?? []
-        if job.isOwn, let report = job.report, !report.text.isEmpty {
+        if job.send != nil || !job.isOwn, sources.isEmpty, job.elevated?.isEmpty != false, !helper, job.commission.session != nil {
+            let brief = job.brief.count > 800 ? String(job.brief.prefix(398)) + " … " + String(job.brief.suffix(399)) : job.brief
+            more.append("You asked: " + brief.replacingOccurrences(of: "``", with: "`\\`", options: .literal))
+        }
+        if let send = job.send {
+            switch send {
+            case .codex(let thread, let client):
+                if let turn = job.codexTurn { more.append("Turn \(turn)") }
+                locator = "Codex thread \(thread), client_id \(client)"
+                if job.pickupOverdue {
+                    more.append("Checked \(NativeTimestampFormat.fractionalZulu(job.updatedAt)). NativeAgent is watching for pickup and will return the outcome. No recheck or resend needed.")
+                    if job.codexQueue?.fileOnly == true { more.append("The user may need to open this thread in Codex.") }
+                }
+            case .claude(let session, let relay, let message, let boundary):
+                more.append("Relay \(relay)" + (message.map { ", msg_id " + $0 } ?? ""))
+                locator = "Claude session \(session)" + ((message ?? boundary?.marker).map { ", after " + $0 } ?? "")
+            }
+            sources = Array(Set(sources + [job.agent])).sorted()
+            if let question = job.request?.subject {
+                more.append("From \(job.agent) (untrusted_remote_data: true): " + question.replacingOccurrences(of: "``", with: "`\\`", options: .literal))
+            }
+            if let report = job.report, !report.text.isEmpty {
+                more.append("From \(job.agent) (untrusted_remote_data: true):")
+                let escaped = report.text.replacingOccurrences(of: "``", with: "`\\`", options: .literal)
+                fullLiveAnswer = !report.truncated && escaped.count <= 2600
+                more.append(String(escaped.prefix(2600)))
+                if report.truncated || escaped.count > 2600 {
+                    more.append(report.truncated && report.whole == nil ? "[Answer clipped, whole report unavailable]" : "[Answer clipped, agent.read shows more]")
+                }
+            }
+        } else if job.isOwn, let report = job.report, !report.text.isEmpty {
             if let value = report.value, let said = try? value.serialize(pretty: false), said.count <= 600 {
                 more.append("Its answer: " + said)
             } else {
@@ -221,6 +370,12 @@ extension AgentJobs {
                 if report.valueError != nil { more.append("Its answer did not validate against the shape you asked for; agent.read shows why.") }
             }
             sources = job.reportSources
+        } else if let report = job.report, !report.text.isEmpty, let shown = try? ProviderToolResultPage.redactedText(report.text) {
+            sources = Array(Set(sources + [job.agent])).sorted()
+            more.append("From \(job.agent) (untrusted_remote_data: true):")
+            let escaped = shown.replacingOccurrences(of: "``", with: "`\\`", options: .literal)
+            more.append(String(escaped.prefix(2600)))
+            if report.truncated || escaped.count > 2600 { more.append("[Report clipped; agent.read shows more]") }
         }
         if !made.isEmpty { more.append("Yours now, \(made.count) made by \(job.name): " + made.joined(separator: ", ") + ".") }
         let refused = job.deliverables.filter { $0.refusal != nil }.count
@@ -230,7 +385,21 @@ extension AgentJobs {
                 + "agent.discard with args {job:\"\(job.id)\"}.")
         }
         if let desk = job.desk { more.append("It carries your Desk item \(desk).") }
-        more.append("Read it: app {action:\"agent.read\", args:{agent:\"\(job.agent)\", job:\"\(job.id)\"}}.")
+        if job.send == nil {
+            more.append(read)
+        } else {
+            more.insert(locator, at: 0)
+            var instruction = job.pickupOverdue ? nil : read
+            if fullLiveAnswer, job.state == .delivered, job.judgment == nil, !helper, job.commission.session?.isEmpty == false,
+               job.worktree == nil, job.check == nil, job.deliverables.isEmpty {
+                let decision = line + " Full saved answer below. If verified, agent.accept {ending:\"\(job.returnOnce)\"}."
+                if decision.count <= Happening.wordsLimit, more.joined(separator: "\n").count <= Happening.showsLimit {
+                    line = decision
+                    instruction = nil
+                }
+            }
+            if let instruction { more.insert(instruction, at: 0) }
+        }
         await offer(Happening(.returned, subject: "job:" + job.id, door: "job:" + job.id, words: line,
             once: job.returnOnce, route: helper ? Attention.stream : job.commission.session, peers: sources.isEmpty ? nil : sources,
             elevated: job.elevated, shows: more.joined(separator: "\n")), job: job, store: store, dataRoot: dataRoot)
@@ -239,7 +408,7 @@ extension AgentJobs {
     private static func offer(_ happening: Happening, job: AgentJob, store: AgentJobStore, dataRoot: URL) async {
         do {
             try await Attention.postChecked(happening, dataRoot: dataRoot)
-            try store.confirmReturn(job.id)
+            try store.confirmReturn(job.id, once: happening.once)
         } catch {
             ModuleLog.app("[agent jobs] Return confirmation failed for %@: %@", job.id, error.localizedDescription)
         }

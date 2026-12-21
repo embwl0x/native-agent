@@ -1,7 +1,7 @@
 import Foundation
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `DeskNotify.swift` | `DeskNotificationRead`, `DeskNotificationProposal`: native consent and locked settlement |
+// Blueprint: | `DeskNotify.swift` | Desk notification facts from indexed items and direct blockers, native consent and locked settlement against the current feed |
 
 public struct DeskNotificationProposal: Codable, Sendable {
     public struct Notification: Codable, Sendable {
@@ -32,25 +32,28 @@ public struct DeskNotificationRead: Sendable {
     public let config: DeskNagConfig
     public let now: Date
     public let unmute: Bool
+    private let positions: [String: Int]
     private let facts: [String: (parking: (parked: Bool, until: Date?), observed: DeskNagObservation)]
     private var allowsAutomaticReminders: Bool { config.enabled }
 
     public static func read(dataRoot: URL, now: Date, unmute: Bool = false) async throws -> Self {
         let store = DeskStore(dataRoot: dataRoot)
         let state = try await DurableFiles.withFileLock(store.opsPath) {
-            let feed = try await store.readFeedUnlocked()
-            return DeskStore.compact(base: feed.base, feed.ops)
+            try await store.replayedStateUnlocked(remember: true)
         }
         let config = try await DeskNagConfigStore(dataRoot: dataRoot).loadChecked()
-        let plan = DeskSequencing.compute(state, now: now)
+        let positions = Dictionary(uniqueKeysWithValues: state.items.indices.map { (state.items[$0].handle, $0) })
+        func lookup(_ handle: String) -> DeskItem? { positions[handle].map { state.items[$0] } }
         let facts = Dictionary(uniqueKeysWithValues: state.items.map { item in
-            let parked = Self.parking(item, in: state, now: now)
+            let parked = Self.parking(item, now: now, lookup: lookup)
             return (item.handle, (parking: parked, observed: DeskNagObservation(updatedAt: item.updatedAt,
-                effectiveBlockerCount: plan.byHandle[item.handle]?.effectiveBlockers.count ?? 0,
+                effectiveBlockerCount: DeskSequencing.directBlockers(of: item, lookup: lookup).count,
                 deferElapsed: !parked.parked)))
         })
-        return Self(state: state, config: config, now: now, unmute: unmute, facts: facts)
+        return Self(state: state, config: config, now: now, unmute: unmute, positions: positions, facts: facts)
     }
+
+    package func item(_ handle: String) -> DeskItem? { positions[handle].map { state.items[$0] } }
 
     public var input: JSONValue {
         func seconds(_ date: Date?) -> JSONValue { date.map { .double($0.timeIntervalSince1970) } ?? .null }
@@ -97,7 +100,7 @@ public struct DeskNotificationRead: Sendable {
               (!unmute || proposal.openWindow),
               !proposal.openWindow || unmute || (allowsAutomaticReminders && config.muteHasElapsed(now: now)) else { throw InvalidProposal() }
         for notification in proposal.notifications {
-            guard let item = state.items.first(where: { $0.handle == notification.handle }),
+            guard let item = item(notification.handle),
                   notification.observedUpdatedAt == item.updatedAt,
                   facts[item.handle]?.parking.parked == false,
                   let level = NotifyLevel(rawValue: notification.level), [.direct, .urgent].contains(level),
@@ -111,14 +114,14 @@ public struct DeskNotificationRead: Sendable {
         }
         for nag in proposal.nags {
             guard allowsAutomaticReminders, !config.isMuted(now: now), !proposal.openWindow,
-                  let item = state.items.first(where: { $0.handle == nag.handle }),
+                  let item = item(nag.handle),
                   facts[item.handle]?.parking.parked == false,
                   !item.status.isTerminal, item.project != MyQueue.project, config.scopeEnabled(for: item),
                   config.ledger[item.handle] != config.windowId,
                   proposal.consume.contains(item.handle) else { throw InvalidProposal() }
         }
         for handle in proposal.consume {
-            guard let item = state.items.first(where: { $0.handle == handle }), !item.status.isTerminal,
+            guard let item = item(handle), !item.status.isTerminal,
                   config.scopeEnabled(for: item),
                   unmute || allowsAutomaticReminders && (!config.isMuted(now: now) || proposal.openWindow) else { throw InvalidProposal() }
         }
@@ -130,8 +133,7 @@ public struct DeskNotificationRead: Sendable {
         let store = DeskStore(dataRoot: dataRoot)
         return try await DurableFiles.withFileLock(store.opsPath) {
             try Task.checkCancellation()
-            let feed = try await store.readFeedUnlocked()
-            let currentState = DeskStore.compact(base: feed.base, feed.ops)
+            let currentState = try await store.replayedStateUnlocked(remember: false)
             guard currentState.items == state.items else { throw ChangedRead() }
             if !unmute && (!allowsAutomaticReminders
                 || proposal.openWindow && !proposal.digest.isEmpty && !digestAccepted) {
@@ -180,7 +182,7 @@ public struct DeskNotificationRead: Sendable {
         var parent = item.parent
         var seen: Set<String> = [item.handle]
         while let handle = parent, seen.count <= deskMaxGraphDepth, seen.insert(handle).inserted {
-            guard let ancestor = state.items.first(where: { $0.handle == handle }) else { return nil }
+            guard let ancestor = self.item(handle) else { return nil }
             if [.direct, .urgent].contains(ancestor.notify.level) {
                 return ancestor.notify.isExplicitOnly ? nil : ancestor.notify.level
             }
@@ -189,7 +191,7 @@ public struct DeskNotificationRead: Sendable {
         return nil
     }
 
-    static func parking(_ item: DeskItem, in state: DeskState, now: Date) -> (parked: Bool, until: Date?) {
+    private static func parking(_ item: DeskItem, now: Date, lookup: (String) -> DeskItem?) -> (parked: Bool, until: Date?) {
         var current: DeskItem? = item
         var seen: Set<String> = []
         var until: Date?
@@ -198,7 +200,7 @@ public struct DeskNotificationRead: Sendable {
                 guard let raw = row.deferUntil, let end = DeskSequencing.parseDeferStamp(raw), end > now else { return (true, nil) }
                 until = max(until ?? end, end)
             }
-            current = row.parent.flatMap { parent in state.items.first { $0.handle == parent } }
+            current = row.parent.flatMap(lookup)
         }
         if current != nil { return (true, nil) }
         return (until != nil, until)

@@ -53,6 +53,9 @@ struct PhoneLocalSetting {
     }
 
     static func failure(_ message: String) -> DeviceSyncError { .underlying(message: message) }
+    static func refusal(_ message: String) -> WireFailure {
+        WireFailure(code: "phone_setting_refused", message: message, cause: nil, effects: .none)
+    }
 }
 
 @MainActor

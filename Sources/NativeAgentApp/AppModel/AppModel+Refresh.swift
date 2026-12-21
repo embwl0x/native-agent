@@ -48,7 +48,6 @@ extension AppModel {
             NativeAgentShortcuts.updateAppShortcutParameters()
         }
         _ = await decodeLogged("getPersonalityDocs", { try await engine.persona.loadDocuments() })
-        _ = await decodeLogged("getSkills") { try await engine.tools.refreshSkills() }
         _ = await decodeLogged("getTools") { try await engine.tools.listAuthored() }
         for failure in await engine.trust.refreshCapabilityCatalog() { recordRefreshFailure(failure.label, error: failure.error) }
         _ = await decodeLogged("getApprovals") { try await engine.approvals.list() }

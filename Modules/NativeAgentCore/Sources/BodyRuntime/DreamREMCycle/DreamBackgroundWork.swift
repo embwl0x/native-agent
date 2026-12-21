@@ -16,13 +16,14 @@ public enum DreamBackgroundWork {
         cognitionRuntime: NativeCognitionRuntime,
         trigger: DreamTrigger,
         parent: Turn,
-        beganAt: Date
+        beganAt: Date,
+        night: DreamNightShare? = nil
     ) async throws -> DreamReport {
         let asked = trigger == .manual ? "asked: " : ""
         let report: DreamReport
         do {
             report = try await dream(dataRoot: dataRoot, cycle: cycle, cognitionRuntime: cognitionRuntime,
-                                     trigger: trigger, parent: parent, beganAt: beganAt)
+                                     trigger: trigger, parent: parent, beganAt: beganAt, night: night)
         } catch {
             beatThrown(dreamOrgan, error, note: asked, cadence: dreamCadence)
             throw error
@@ -61,7 +62,8 @@ public enum DreamBackgroundWork {
         cognitionRuntime: NativeCognitionRuntime,
         trigger: DreamTrigger,
         parent: Turn,
-        beganAt: Date
+        beganAt: Date,
+        night: DreamNightShare?
     ) async throws -> DreamReport {
         await AdaptiveMemoryPromoter.shared.drainOwedAtNight(dataRoot: dataRoot)
         return try await cycle.runDream(trigger: trigger, delivery: { delivery in
@@ -72,7 +74,7 @@ public enum DreamBackgroundWork {
                 case .skipped(let reason): return .skipped(reason)
                 }
             case .reflectionIntegration(let receipt):
-                if let reason = try await cognitionRuntime.integrateDreamReflection(receipt) { return .skipped(reason) }
+                if let reason = try await cognitionRuntime.integrateDreamReflection(receipt, weight: delivery.weight) { return .skipped(reason) }
                 return .done
             case .reflectionAcknowledgment(let id):
                 try await cognitionRuntime.substrateForIntegration().acknowledgeDreamReflection(id)
@@ -100,11 +102,11 @@ public enum DreamBackgroundWork {
                 ]
                 if let feltSummary { metadata["feltDaySummary"] = .string(feltSummary) }
                 if let droppedOptionalItems { metadata["droppedOptionalItems"] = .int(Int64(droppedOptionalItems)) }
-                let applied = try await cognitionRuntime.completeDreamSignal(id: delivery.id,
+                let applied = try await cognitionRuntime.completeDreamSignal(id: delivery.night,
                     occurredAt: occurredAt, metadata: metadata, epoch: delivery.mindEpoch, parent: parent)
                 return applied ? .done : .skipped(DreamPendingWork.completionDisabledReason)
             }
-        }, parent: parent, beganAt: beganAt)
+        }, parent: parent, beganAt: beganAt, night: night)
     }
 
     static func passCaresNight(
@@ -331,34 +333,20 @@ public enum DreamBackgroundWork {
             dataRoot: dataRoot,
             alternateRootEmbedder: MockEmbeddingProvider()
         )
-        return { @Sendable cutoff in
-
-            let records = try await memory.listMemory(kind: nil)
-            let sorted = records.sorted { $0.createdAt > $1.createdAt }
-            let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, records.map(\.extras))
-
-            var tagged: [String] = []
-            var general: [String] = []
-            for rec in sorted {
+        return { @Sendable since, through in
+            let window = try await memory.listMemory(kind: nil).filter { rec in
+                guard let made = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(rec.createdAt) else { return false }
+                return made > since && made <= through
+            }.sorted { $0.createdAt > $1.createdAt }
+            let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, window.map(\.extras))
+            return window.compactMap { rec in
                 let text = rec.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.isEmpty { continue }
-                guard let parsed = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(rec.createdAt), parsed >= cutoff else { continue }
-                guard rec.status == "active", MemoryLifecycle.isRecallEligible(rec.lifecycle),
+                guard !text.isEmpty, rec.status == "active", MemoryLifecycle.isRecallEligible(rec.lifecycle),
                       !MemoryStorage.metadataFlag(rec.extras, MemoryStorage.pendingAdmissionKey),
                       MemoryDataProvenance.sources(in: rec.extras, trust: trust).isEmpty
-                else { continue }
-                let tags = rec.tags ?? []
-                let layer = (rec.layer ?? "").lowercased()
-                let line = "\(rec.createdAt) — \(text)"
-                if tags.contains("persona-feedback")
-                    || layer == "persona_feedback"
-                    || layer == "persona-feedback" {
-                    tagged.append(line)
-                } else {
-                    general.append(line)
-                }
+                else { return nil }
+                return "\(rec.createdAt) — \(text)"
             }
-            return tagged.isEmpty ? general : tagged
         }
     }
 
@@ -372,23 +360,14 @@ public enum DreamBackgroundWork {
         }
     }
 
-    public static func makeDreamFeltOriginProvider(
-        cognitionRuntime: NativeCognitionRuntime
-    ) -> DreamFeltOriginProvider {
-        let runtime = cognitionRuntime
-        return { @Sendable in
-            let substrate = await runtime.substrateForIntegration()
-            return await substrate.feltDayOrigins(at: Date())
-        }
-    }
-
     public static func makeDreamCareNightProvider(
         cognitionRuntime: NativeCognitionRuntime
     ) -> DreamCareNightProvider {
         let runtime = cognitionRuntime
-        return { @Sendable replacingSelfReading in
+        return { @Sendable replacingSelfReading, presented in
             try await runtime.warmEmbedderForOwnWork()
-            return try await runtime.substrateForIntegration().careNightMaterial(replacingSelfReading: replacingSelfReading)
+            return try await runtime.substrateForIntegration().careNightMaterial(
+                replacingSelfReading: replacingSelfReading, presented: presented)
         }
     }
 
@@ -427,13 +406,13 @@ public enum DreamBackgroundWork {
         cognitionRuntime: NativeCognitionRuntime
     ) -> DreamDatedMoodSink {
         let runtime = cognitionRuntime
-        return { @Sendable affect, dateKey, id, epoch in
+        return { @Sendable affect, dateKey, id, weight, epoch in
             let substrate = await runtime.substrateForIntegration()
             guard await substrate.configurationSnapshot().enabled else { return .skipped("inner life off") }
             guard try await substrate.integrateDreamDisposition(
                 tone: affect,
                 at: Date(),
-                dreamId: "dream:\(dateKey)#\(id.uuidString)", epoch: epoch
+                dreamId: "dream:\(dateKey)#\(id.uuidString)", weight: weight, epoch: epoch
             ) else {
                 throw PersistenceCoreError.ioFailure("dream mood \(dateKey) did not persist; its judgment remains owed")
             }

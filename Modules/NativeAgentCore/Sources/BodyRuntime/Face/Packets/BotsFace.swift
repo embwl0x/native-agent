@@ -74,11 +74,12 @@ enum BotsFace {
         var detail: [String] = []
         if let issue { detail.append(issue + " Tell me in chat to change this helper.") }
         if let issue = record.runReadIssue { detail.append(issue) }
-        detail += [record.statusWord, bot.modelSelection(currentModel: record.followingModel), record.scheduleLine]
+        detail.append(modelLine(bot, following: record.followingModel))
+        if record.scheduleLine != record.statusWord { detail.append(timingLine(record.scheduleLine)) }
         if let indexProblem { detail.append(indexProblem) }
         else if !conversation { detail.append("No conversation yet — Run once, or tell me in chat.") }
         var rows: [PartFace.Row] = [
-            .init(id: id, title: bot.name, detail: detail.joined(separator: " · "), value: timingKind(bot),
+            .init(id: id, title: bot.name, detail: detail.joined(separator: "\n"), value: record.statusWord,
                 at: record.running ? record.startedAt.map { NativeTimestampFormat.plainZulu($0) } : nil,
                 symbol: bot.eventTrigger != nil ? "bolt" : bot.cadence == .manual ? "wrench.and.screwdriver" : "clock",
                 tone: record.running ? .live : issue != nil || indexProblem != nil ? .attention : tone(record.status),
@@ -86,7 +87,7 @@ enum BotsFace {
                 actions: [.init(id: "bot.run_once", label: "Run once", role: .primary, call: PartFace.Call("bots.check", ["id": .string(id)]))])
         ]
         if bot.canPause {
-            rows.append(.init(id: id + "/paused", title: "Paused", detail: "Scheduled and event work; Run once remains available.",
+            rows.append(.init(id: id + "/paused", title: "Paused", detail: "Holds its scheduled and event runs; Run once still works.",
                 control: .toggle(bot.paused, call: PartFace.Call("bots.paused", ["id": .string(id)]))))
         }
         if let wake = record.wakeLine { rows.append(.init(id: id + "/wake", title: "Wake", detail: wake)) }
@@ -94,16 +95,20 @@ enum BotsFace {
             rows.append(.init(id: id + "/missed", title: "Missed run", detail: missed.words, at: NativeTimestampFormat.plainZulu(missed.dueAt), tone: .attention))
         }
         let runs = record.sortedEntries.prefix(5).map { entry -> PartFace.Row in
-            var words = [entry.runtimeStatus.rawValue, String(format: "%.1fs", entry.spend.seconds), entry.model ?? "Model not recorded"]
+            let incomplete = entry.completedWithIncompleteCoverage
+            var words = ["Took " + String(format: "%.1f", entry.spend.seconds) + " s" + (entry.model.map { " on " + $0 } ?? "; model not recorded") + "."]
             if let cause = entry.statusDetail { words.append(cause) }
-            else if entry.runtimeStatus != .completed {
+            if incomplete {
+                words += entry.uncertainties.filter { $0 != entry.statusDetail }
+            } else if entry.statusDetail == nil, entry.runtimeStatus != .completed {
                 words.append(entry.uncertainties.isEmpty ? "Cause not recorded." : entry.uncertainties.joined(separator: " · "))
             }
             let session = entry.sessionID
             if let indexProblem { words.append(indexProblem) }
             else if session == nil { words.append("Conversation not recorded.") }
-            return .init(id: entry.id.uuidString, title: headline(entry), detail: words.joined(separator: " · "),
-                at: NativeTimestampFormat.plainZulu(entry.runAt), tone: runTone(entry.runtimeStatus),
+            return .init(id: entry.id.uuidString, title: headline(entry), detail: words.joined(separator: "\n"),
+                value: incomplete ? BotsShelfRecord.health(entry.runHealth) : runWord(entry.runtimeStatus),
+                at: NativeTimestampFormat.plainZulu(entry.runAt), tone: incomplete ? .attention : runTone(entry.runtimeStatus),
                 open: session.flatMap { sessions.contains($0) ? "chat:" + $0 : nil })
         }
         return [
@@ -153,10 +158,20 @@ enum BotsFace {
         return id
     }
 
-    private static func timingKind(_ bot: BotDefinition) -> String {
-        if bot.paused { return "Paused" }
-        if bot.eventTrigger != nil { return "On event" }
-        return bot.cadence == .manual ? "Manual" : "Scheduled"
+    private static func modelLine(_ bot: BotDefinition, following: String?) -> String {
+        if bot.modelPinned == true { return bot.model.map { "Uses " + $0 + "." } ?? "Its model can't be read." }
+        return following.flatMap { $0.isEmpty ? nil : "Uses " + $0 + ", as set on Providers." } ?? "Uses the model set on Providers."
+    }
+
+    private static func timingLine(_ schedule: String) -> String {
+        let line = schedule.replacingOccurrences(of: " · Next ", with: ", next ")
+            .replacingOccurrences(of: " · Not scheduled yet", with: ", not scheduled yet")
+            .replacingOccurrences(of: " · ", with: ", ")
+        return line == "Manual" ? "Runs when asked." : line.hasSuffix(".") ? line : line + "."
+    }
+
+    private static func runWord(_ status: BotRunStatus) -> String {
+        status == .completed ? "Done" : status.rawValue.prefix(1).uppercased() + status.rawValue.dropFirst()
     }
 
     private static func tone(_ status: BotsShelfRecord.Status) -> PartFace.Tone {
@@ -180,8 +195,7 @@ enum BotsFace {
 
     private static func headline(_ entry: ShelfEntry) -> String {
         guard !entry.actualReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            if entry.runtimeStatus == .completed { return entry.runHealth == .nothingNew ? "Checked, nothing new" : "No reply saved" }
-            return entry.runtimeStatus.rawValue.capitalized + " — no reply saved"
+            return entry.runtimeStatus == .completed && entry.runHealth == .nothingNew ? "Checked, nothing new" : "No reply saved"
         }
         return BotHeadline.make(from: entry.headline.isEmpty ? entry.actualReply : entry.headline)
     }

@@ -44,7 +44,7 @@ extension NativeCognitionRuntime: InnerStateProviding {
             expectations: await pendingStakeBearingExpectations(at: at),
             personDayTitle: AgentScreen.names(dataRoot).person + "'s day, as I know it",
             personDay: knownRhythm()?.claims.map {
-                $0.words(person: AgentScreen.names(dataRoot).person, day: at)
+                $0.words(person: AgentScreen.names(dataRoot).person)
                     + ($0.confidence >= 0.7 ? " Sure." : " Fairly sure.")
             } ?? []
         )

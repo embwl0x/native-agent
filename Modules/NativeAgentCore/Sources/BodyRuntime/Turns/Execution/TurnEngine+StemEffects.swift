@@ -9,7 +9,7 @@ import PersistenceCore
 import ProviderRouting
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `TurnEngine+StemEffects.swift` | `TurnEngine`: `drive` (the stem's loop: runs the agent's turn part's effects, hands it each event with each result's declared effect (and, for a round's one deed whose call asked for `then_say`, its standing words as `say`), logs at every host-call boundary; the agent's own `app` calls run once as their own dispatch round through the same door and gates, and a turn may act or end before any model call; the turn returns at `reply.end` and `after`, and nothing of the agent's runs after it); after each tool round the familiarity nerve meets the turn's landed hand-work action ids (or one call repeated 3+ rounds) through `FamiliarLines` (`practice: `), and on a later meeting puts `practice` on the round's last result once a turn, traced as `practice.keep`; a `provider_failure` event carries the failure's work state and whether repair is owed |
+// Blueprint: | `TurnEngine+StemEffects.swift` | `TurnEngine`: `drive` (the stem's loop: runs the agent's turn part's effects, hands it each event with each result's declared effect (and, for a round's one deed whose call asked for `then_say` or one script whose returned `say` stands, its standing words as `say`), logs at every host-call boundary; the agent's own `app` calls run once as their own dispatch round through the same door and gates, and a turn may act or end before any model call; the turn returns at `reply.end` and `after`, and nothing of the agent's runs after it); after each tool round a familiar sequence of reads, landed work or a repeated call can put `practice` on the last result once a turn, traced as `practice.keep`; a `provider_failure` event carries the failure's code, work state and whether repair is owed, and an empty completion is counted as its event is recorded. A draft correction carries its size across restart |
 
 extension TurnEngine {
     func drive(_ stem: TurnStem) async throws -> TurnEngineResult? {
@@ -38,7 +38,10 @@ extension TurnEngine {
                 try await runAppEffects(stem, effect)
                 continue
             case .string("model.call"):
-                try await prepareModelCall(stem, effect)
+                defer { stem.wire.startBookkeeping() }
+                try await prepareModelCall(stem, effect, practice: event["practice"]?.objectValue)
+                let subject = effect["purpose"] == .string("tool_round") ? event["close"]?.objectValue?["class"]?.stringValue : nil
+                try await modelRound(stem, effect, closeClass: subject)
             default:
                 if effect["effect"] == .string("reply.end"), let close = event["close"]?.objectValue,
                    close["quiet"] == .bool(true), let subject = close["class"] {
@@ -48,8 +51,6 @@ extension TurnEngine {
                 try await capture(stem, turn: stem.turn, work: stem.work)
                 continue
             }
-            let subject = effect["purpose"] == .string("tool_round") ? event["close"]?.objectValue?["class"]?.stringValue : nil
-            try await modelRound(stem, effect, closeClass: subject)
         }
     }
 
@@ -142,11 +143,16 @@ extension TurnEngine {
             stem.wire.providerTools = ProviderToolNameMap(context.toolSchemas)
         }
         let providerCalls = ran.calls
+        let invocationIDs = batch.compactMap { $0["invocationID"]?.stringValue }
+        guard invocationIDs.count == providerCalls.count else {
+            throw TurnEngineError.turnPartFailed("An app call lost its invocation identity before dispatch.")
+        }
         stem.tally.counters.toolRoundCount += 1
         try await capture(stem, startingCalls: providerCalls.count,turn: stem.turn,work: stem.work)
         let roundStart = stem.tally.dispatches.count
+        let holds = batch.map { $0["held"]?.stringValue }
         let deliveredCleanly = try await runToolDispatchRound(
-            providerCalls: providerCalls,
+            providerCalls: providerCalls, invocationIDs: invocationIDs, holds: holds,
             iterationRawText: ran.raw,
             ctx: stem.wire.ctx, surface: stem.surface, sessionId: stem.toolSessionId ?? stem.sessionId,
             arrivalSessionId: stem.sessionId,
@@ -155,7 +161,7 @@ extension TurnEngine {
             cancelFlagPath: stem.cancelFlagPath,
             toolCallCodec: stem.toolCallCodec, markerCodec: ran.codec,
             toolBoundaryReason: ran.boundary, turn: stem.turn, work: stem.work)
-        stem.tally.previousRoundFailed = stem.tally.dispatches.dropFirst(roundStart).contains {
+        stem.tally.previousRoundFailed = holds.contains { $0 != nil } || stem.tally.dispatches.dropFirst(roundStart).contains {
             ToolLoopTraceObservation.isFailedAttempt($0.result)
         }
         if let reminded = await cameToMind(after: stem.tally.dispatches.dropFirst(roundStart),
@@ -176,7 +182,10 @@ extension TurnEngine {
         let round = stem.tally.dispatches.dropFirst(roundStart)
         var records = round.makeIterator()
         let execution = stem.turn.execution
-        let canEnd = stem.voice.spoken && deliveredCleanly && round.count == ran.calls.count
+        let owesNoWords = try MindStream.boundThoughtID(stem.turn) != nil && stem.turn.replyRoute == nil
+            && stem.part.arrivalIDs().isEmpty
+        let spoken = stem.voice.spoken || owesNoWords
+        let canEnd = spoken && deliveredCleanly && round.count == ran.calls.count
             && ran.calls.allSatisfy { ($0.input["then_say"] ?? .null) == .null }
             && ran.boundary == nil && !stem.tally.providerFailurePending
             && execution?.waitingForApproval != true && execution?.waitingInteraction == nil
@@ -191,7 +200,7 @@ extension TurnEngine {
                 "name": .string(call.name), "ok": .bool(reply.map {
                     ChatToolOutcome.outputLooksSuccessful($0.payload, verdict: $0.outcome)
                 } ?? false)]
-            event["spoken"] = .bool(stem.voice.spoken)
+            event["spoken"] = .bool(spoken)
             event["clean"] = .bool(subject != nil)
             event["index"] = index.map { JSONValue.int(Int64($0)) }
             if let record, AppToolExecutor.isTurnPlanCall(record.name, input: .object(record.input)) {
@@ -200,6 +209,7 @@ extension TurnEngine {
             if index == nil, let reply { event["result"] = .object(["status": .string(reply.outcome.receipt.status)]) }
             event["waiting"] = record.flatMap { Self.waitingOn($0.result) }
             event["effect"] = record.flatMap { Self.landedEffect($0.result) }.map(JSONValue.string)
+            event["did"] = stem.turn[DoorOperations.self]?.take() ?? DoorOperations.empty
             if item.offset == ran.calls.count - 1 { event["practice"] = practice }
             event["say"] = Self.closingWords(for: ran.calls, result: record?.result).map(JSONValue.string)
             return .object(event)
@@ -272,8 +282,8 @@ extension TurnEngine {
 
     nonisolated static func closingWords(for calls: [ParsedToolCall], result: JSONValue?) -> String? {
         guard calls.count == 1, let call = calls.first, ToolNameAliases.canonical(call.name) == "app",
-              case .string? = call.input["then_say"], call.input["actions"]?.arrayValue != nil || call.input["script"]?.trimmedString != nil
-                || (call.input["action"]?.trimmedString != nil && call.input["expect"] != nil),
+              call.input["script"]?.trimmedString != nil || call.input["then_say"]?.stringValue != nil
+                && (call.input["actions"]?.arrayValue != nil || call.input["action"]?.trimmedString != nil && call.input["expect"] != nil),
               let said = result?.objectValue?["then_say"]?.objectValue, said["stands"] == .bool(true) else { return nil }
         return said["words"]?.stringValue
     }
@@ -313,7 +323,7 @@ extension TurnEngine {
         return false
     }
 
-    private func prepareModelCall(_ stem: TurnStem, _ effect: [String: JSONValue]) async throws {
+    private func prepareModelCall(_ stem: TurnStem, _ effect: [String: JSONValue], practice: [String: JSONValue]?) async throws {
         if let system = stem.part.system, !stem.wire.cortexPrepared || system != stem.wire.composed.system || stem.part.offeredTools != stem.wire.composed.tools {
             let first = !stem.wire.cortexPrepared
             await stem.wire.bookkeeping.value
@@ -321,12 +331,8 @@ extension TurnEngine {
             let additional: [LLMMessage]
             if first {
                 additional = stem.wire.conversation
+                _ = try gathered.historyReplaySpec?.heldBoundary?.get()
                 stem.wire.resolvedTurnContext = gathered
-                if stem.work.fit != nil, !(stem.work.prefixTelemetry?.marksRequestShapeUnmeasured == true),
-                   let sessionId = stem.sessionId, let root = remPinsDataRoot {
-                    stem.wire.resolvedTurnContext = try SessionRequestFit.held(gathered, sessionId: sessionId, dataRoot: root).context
-                }
-                stem.owed.agentNow = gathered.agentNow
                 stem.owed.breathActs = gathered.recentLifeActs
             } else {
                 additional = try ConversationPrefixSeeding.additionalMessages(in: stem.wire.conversation, after: stem.wire.prefixSeed)
@@ -337,6 +343,9 @@ extension TurnEngine {
             try stem.wire.reseed(keeping: additional, afterToolRound: stem.tally.counters.toolRoundCount > 0, turn: stem.turn,
                 codec: stem.toolCallCodec, prefixSink: stem.prefixSink, surface: stem.surface, sessionId: stem.sessionId,
                 runId: stem.runId, replacementUserMessageID: stem.replacementUserMessageID, dataRoot: stem.dataRoot)
+            if !first || stem.work.fit == nil || stem.sessionId == nil || stem.prefixSink?.marksRequestShapeUnmeasured == true {
+                stem.wire.startBookkeeping()
+            }
             stem.wire.composed = (.some(system), stem.part.offeredTools)
             if first || stem.owed.contextDeliveryOwed {
                 stem.owed.commitInstructionDelivery = try pendingInstructionDelivery(in: stem.wire.resolvedTurnContext, sessionID: stem.sessionId,
@@ -348,8 +357,18 @@ extension TurnEngine {
             throw ProviderRoutingError.configurationFailed(
                 "The text-marker request requires coherent system segments; its offered tool contract was not assembled.")
         }
-        if case .string(let note)? = effect["note"], !note.isEmpty { Self.appendStructuredUserNudge(note, to: &stem.wire.conversation) }
+        if case .string(var note)? = effect["note"], !note.isEmpty {
+            if let recognition = practice?["recognition"]?.stringValue, let route = practice?["route"]?.stringValue {
+                var paragraphs = note.components(separatedBy: "\n\n")
+                if let held = paragraphs.firstIndex(where: { $0.contains(route) }), recognition.count <= paragraphs[held].count {
+                    paragraphs[held] = recognition
+                    note = paragraphs.joined(separator: "\n\n")
+                }
+            }
+            Self.appendStructuredUserNudge(note, to: &stem.wire.conversation)
+        }
     }
+
 
     func live(_ stem: TurnStem, _ text: String) async {
         guard !text.isEmpty else { return }
@@ -366,7 +385,7 @@ extension TurnEngine {
         guard let sessionId = stem.sessionId, !sessionId.isEmpty else { return [] }
         let offers = try await ChatTurnSteering.shared.drain(sessionId: sessionId, cancelFlagPath: stem.cancelFlagPath)
         if Task.isCancelled || ChatCancelFlag.isRaised(stem.cancelFlagPath) { throw stem.stopCarryingPartial() }
-        if !offers.isEmpty { stem.voice.spoken = false }
+        if !offers.isEmpty { stem.voice.spoken = false; stem.voice.arrivalMark = stem.voice.visibleText.count }
         stem.owed.steeringOffers += offers
         if !offers.isEmpty { stem.wire.keep(prose: prose) }
         for offer in offers {
@@ -377,7 +396,7 @@ extension TurnEngine {
     }
 
     func observe(_ stem: TurnStem, _ kind: TurnObservation.Kind, kept: String = "",
-                 unstarted: (calls: [ParsedToolCall], arrival: ChatTurnSteering.WaitingArrival)? = nil) async throws {
+                 unstarted: (calls: [ParsedToolCall], arrival: WaitingArrival)? = nil) async throws {
         TurnObservation.apply(kind, kept: kept, to: &stem.wire.conversation, surface: stem.surface, turn: stem.turn)
         var text = TurnObservation.text(kind)
         if let unstarted, !unstarted.calls.isEmpty {
@@ -397,7 +416,9 @@ extension TurnEngine {
                 }
             }
         }
-        try await stem.part.deliver([.object(["type": .string("observation"), "text": .string(text)])], turn: stem.turn)
+        var event: [String: JSONValue] = ["type": .string("observation"), "text": .string(text)]
+        if case .draftLimit(let bytes) = kind { event["draft_bytes"] = .int(Int64(bytes)) }
+        try await stem.part.deliver([.object(event)], turn: stem.turn)
     }
 
     func capture(_ stem: TurnStem, startingCalls: Int = 0,turn: Turn,work: ChatTurnWork) async throws {
@@ -443,12 +464,22 @@ extension TurnEngine {
         let reply = ToolResult(ChatToolOutcome.failure(error: failure))
         let remedy = reply.remedy ?? .null
         let landed = stem.tally.dispatches.contains { Self.landedEffect($0.result).map { $0 != "read" } ?? false }
-        let said = (ProviderFailure.classify(error)?.errorDescription ?? failure.message)
+        let cause = ProviderFailure.classify(error)
+        if cause == .emptyCompletion { stem.tally.counters.emptyReplyRoundCount += 1 }
+        let detail: String
+        if provider == "deepseek", cause == .requestRejected || cause == .contextTooLong
+            || ProviderFailure.diagnosticDescription(error).hasPrefix("HTTP 402:") {
+            detail = ProviderFailure.diagnosticDescription(error)
+        } else {
+            detail = cause?.errorDescription ?? failure.message
+        }
+        let said = detail
             + (landed ? " Some steps had already run before it stopped." : "")
         await stem.progress?(.notice(kind: "provider_failure", text: said))
         do {
             try await stem.part.deliver([.object(["type": .string("provider_failure"), "provider": .string(provider),
                 "model": .string(stem.wire.ctx.modelId), "text": .string(said), "detail": .string(failure.message), "remedy": remedy,
+                "code": failure.code.map(JSONValue.string) ?? .null,
                 "work": .string(emitted || landed || ProviderFailure.report(error)?.work == .ranPartly
                     ? ProviderFailure.WorkState.ranPartly.rawValue : ChatTurnFailure.work(for: error)),
                 "owed": .bool(failure.owner != nil && !failure.personDecides),

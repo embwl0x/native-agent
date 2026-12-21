@@ -425,7 +425,7 @@ final class iCloudBridge {
             }
             status = "Received action response from Mac"
         } else if kind == "notification" {
-            guard await NativeAgentBridgeNotificationScheduler.schedule(msg) else { return refuse("its notification could not be scheduled") }
+            guard await NativeAgentBridgeNotificationScheduler.schedule(msg) else { return refuse("its notification receipt was not handed to the Mac") }
             status = "Received notification from Mac"
         } else if kind == NAPairingConfirmation.messageKind {
             guard let pairingStore else { return refuse(Self.missingPairingRefusal) }

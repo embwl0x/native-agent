@@ -1,9 +1,65 @@
 import Foundation
+import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `TurnInspectorGrouping.swift` | Inspector grouping and bounded redacted row preparation from persisted evidence |
+// Blueprint: | `TurnInspectorGrouping.swift` | Mac Inspector usage coverage and bounded redacted rows from persisted evidence |
 
 public enum TurnInspectorGrouping {
+    private struct CallMeasurement {
+        let title: String
+        let errors: [String]
+    }
+
+    private struct TurnMeasurements {
+        private var measuredTokens: Int64? = 0
+        private var hasMeasuredAttempt = false
+        private(set) var unmeasuredAttempts: Int?
+        private(set) var ttftMs: Int?
+
+        var subtotal: Int? {
+            hasMeasuredAttempt ? measuredTokens.flatMap(Int.init(exactly:)) : nil
+        }
+
+        mutating func record(_ payload: [String: JSONValue]) -> CallMeasurement {
+            var errors: [String] = []
+            func checked(_ measurement: @autoclosure () throws -> Int64?) -> Int64? {
+                do { return try measurement() }
+                catch { errors.append(error.localizedDescription); return nil }
+            }
+            func count(_ key: String) -> Int? {
+                checked(try TraceMeasurement.value(payload[key], field: key)).flatMap(Int.init(exactly:))
+            }
+
+            let provider = payload["provider"]?.nonemptyString
+            let additive = payload["additiveInputCounters"]?.boolValue
+                ?? provider.map { LLMUsageAccounting.additiveInputCounters(for: $0) }
+            let input = additive.flatMap { additive in
+                LLMUsageAccounting.logicalInputTokens(
+                    input: count("inputTokens"),
+                    cacheRead: additive ? count("cacheReadInputTokens") : nil,
+                    cacheCreation: additive ? count("cacheCreationInputTokens") : nil,
+                    additive: additive
+                )
+            }
+            let output = count("outputTokens")
+            if ttftMs == nil { ttftMs = count("ttftMs") }
+
+            let gaps = unmeasuredAttempts ?? 0
+            if let input, let output,
+               let attempt = checked(try TraceMeasurement.add(Int64(input), Int64(output), field: "attempt tokens")) {
+                unmeasuredAttempts = gaps
+                hasMeasuredAttempt = true
+                if let subtotal = measuredTokens {
+                    measuredTokens = checked(try TraceMeasurement.add(subtotal, attempt, field: "turn tokens"))
+                }
+            } else {
+                unmeasuredAttempts = gaps + 1
+            }
+            let inputText = input.map { String($0) } ?? "unavailable"
+            let outputText = output.map { String($0) } ?? "unavailable"
+            return CallMeasurement(title: "\(inputText) in · \(outputText) out", errors: errors)
+        }
+    }
 
     public static func group(_ events: [TurnTraceEvent]) -> [InspectorTurnCard] {
         cards(TurnTraceGrouping.group(events))
@@ -11,17 +67,20 @@ public enum TurnInspectorGrouping {
 
     public static func cards(_ groups: [TurnTraceGroup]) -> [InspectorTurnCard] {
         groups.map { group in
-            InspectorTurnCard(
+            var measurements = TurnMeasurements()
+            let rows = Self.rows(group, measuring: &measurements)
+            return InspectorTurnCard(
                 id: group.id, surface: group.surface, sessionId: group.sessionId,
-                rows: rows(group),
+                rows: rows,
                 startedAt: group.startedAt, lastAt: group.lastAt,
                 eventCount: group.eventCount, wallMs: group.wallMs,
-                llmTokens: group.llmTokens, ttftMs: group.ttftMs
+                llmTokens: measurements.subtotal, ttftMs: measurements.ttftMs,
+                unmeasuredAttempts: measurements.unmeasuredAttempts
             )
         }
     }
 
-    private static func rows(_ group: TurnTraceGroup) -> [InspectorEventRow] {
+    private static func rows(_ group: TurnTraceGroup, measuring measurements: inout TurnMeasurements) -> [InspectorEventRow] {
         var begun: Set<String> = []
         var ends: [String: (offset: Int, event: TurnTraceEvent)] = [:]
         for (offset, event) in group.events.enumerated() {
@@ -33,7 +92,8 @@ public enum TurnInspectorGrouping {
             let call = dispatch(event)
             if let call, call.phase == "end", ends[call.receipt]?.offset == offset { return nil }
             let end = call.flatMap { $0.phase == "begin" ? ends[$0.receipt]?.event : nil }
-            return makeRow(event, ended: end, id: "\(group.id)#\(offset)", measurementError: offset == 0 ? group.measurementError : nil)
+            let measurement = event.kind == "llm.call" ? measurements.record(event.payload.objectValue ?? [:]) : nil
+            return makeRow(event, ended: end, id: "\(group.id)#\(offset)", measurement: measurement)
         }
     }
 
@@ -43,24 +103,20 @@ public enum TurnInspectorGrouping {
         return (receipt, phase)
     }
 
-    public static func makeRow(_ ev: TurnTraceEvent, ended end: TurnTraceEvent? = nil, id: String = UUID().uuidString,
-                               measurementError: String? = nil) -> InspectorEventRow {
+    private static func makeRow(_ ev: TurnTraceEvent, ended end: TurnTraceEvent?, id: String,
+                               measurement: CallMeasurement?) -> InspectorEventRow {
         let p = ((end ?? ev).payload.objectValue ?? [:])
-        var measurementError = measurementError
-        let title: String
-        do { title = try rowTitle(kind: ev.kind, payload: p) }
-        catch {
-            title = "Token measurements unavailable"
-            measurementError = error.localizedDescription
-        }
-        let status = measurementError == nil ? rowStatus(kind: ev.kind, payload: p) : .failed
+        let title = measurement?.title ?? rowTitle(kind: ev.kind, payload: p)
+        let status = rowStatus(kind: ev.kind, payload: p)
         let duration = p["durationMs"]?.integerValue.flatMap(Int.init(exactly:))
         var details = detailLines(kind: ev.kind, payload: p)
         if let end {
             details.insert(contentsOf: [.init(label: "started", value: ev.ts.formatted(.iso8601)),
                                         .init(label: "ended", value: end.ts.formatted(.iso8601))], at: 0)
         }
-        if let measurementError { details.append(.init(label: "Measurement error", value: measurementError)) }
+        if let errors = measurement?.errors, !errors.isEmpty {
+            details.append(.init(label: "Measurement error", value: errors.joined(separator: "\n")))
+        }
         let expandable = !details.isEmpty
         let timestampRole: InspectorEventRow.TimestampRole =
             end == nil && (ev.kind == "llm.call" || (ev.kind == "tool.dispatch" && p["phase"] == .string("end"))) ? .end : .start
@@ -96,7 +152,7 @@ public enum TurnInspectorGrouping {
         }
     }
 
-    private static func rowTitle(kind: String, payload p: [String: JSONValue]) throws -> String {
+    private static func rowTitle(kind: String, payload p: [String: JSONValue]) -> String {
         switch kind {
         case "tool.dispatch":
             return ToolActivityPresentation.progress(p["shown"]?.stringValue ?? p["name"]?.stringValue ?? p["tool"]?.stringValue ?? "tool")
@@ -105,11 +161,6 @@ public enum TurnInspectorGrouping {
             let mode = p["mode"]?.stringValue.map { " · \($0)" } ?? ""
             let count = p["pathCount"]?.integerValue.flatMap(Int.init(exactly:)).map { " · \($0) path\($0 == 1 ? "" : "s")" } ?? ""
             return tool + mode + count
-        case "llm.call":
-            let tokens = try TraceMeasurement.tokens(p)
-            let input = tokens.input.map { String($0) } ?? "unavailable"
-            let output = tokens.output.map { String($0) } ?? "unavailable"
-            return "\(input) in · \(output) out"
         case "assembly.stage":
             let recalled = p["recalledCount"]?.integerValue.flatMap(Int.init(exactly:)) ?? 0
             return Self.systemChars(p) + " · \(recalled) recalled"
@@ -203,8 +254,15 @@ public enum TurnInspectorGrouping {
         case "llm.call":
             add("model", "model")
             add("purpose", "purpose")
+            add("inputTokens", "inputTokens")
+            add("outputTokens", "outputTokens")
             add("cacheRead", "cacheReadInputTokens")
             add("cacheCreation", "cacheCreationInputTokens")
+            add("cacheWrite", "cacheWriteInputTokens")
+            add("cacheWrite30m", "cacheWrite30mInputTokens")
+            add("cacheWrite12h", "cacheWrite12hInputTokens")
+            add("cacheWrite5m", "cacheWrite5mInputTokens")
+            add("cacheWrite1h", "cacheWrite1hInputTokens")
             add("ttftMs", "ttftMs")
         case "thinking.delta":
             add("text", "text")

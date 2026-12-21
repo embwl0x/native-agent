@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `DeskStep.swift` | Check step provenance, occurrence and stored identity |
+// Blueprint: | `DeskStep.swift` | Keep a promise's quoted evidence, origin, watch reporting, occurrence and stored identity distinct |
 
 public struct DeskStep: Sendable, Equatable {
     public var lifeID: String?
@@ -15,10 +15,22 @@ public struct DeskStep: Sendable, Equatable {
     public var scheduledJobID: String?
     public var until: String?
     public var say: String?
+    public var quietReport = false
     public var card: String?
     public var action: JSONValue?
     public private(set) var habitRevision: String?
-    public var source: String?
+    struct Evidence: Sendable, Equatable {
+        let quote: String?
+        let session: String?
+        let turn: String?
+    }
+    var evidence: Evidence
+    public var source: String? { evidence.quote }
+    public var turn: String? { evidence.turn }
+    package var heardIn: (session: String, turn: String)? {
+        guard source != nil, let session = evidence.session, !session.isEmpty, let turn, !turn.isEmpty else { return nil }
+        return (session, turn)
+    }
     public var promiseCaptures: [String]
     public var peers: [String]
     public var elevated: [String]
@@ -152,10 +164,10 @@ public struct DeskStep: Sendable, Equatable {
                 peers: [String] = [], elevated: [String] = [], session: String? = nil, origin: String? = nil, filedAt: String? = nil,
                 replyRoute: JSONValue? = nil, rhythm: JSONValue? = nil, until: String? = nil, say: String? = nil,
                 clockStart: String? = nil, scheduledJobID: String? = nil, promiseCaptures: [String] = [],
-                fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling? = nil) {
+                fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling? = nil, turn: String? = nil, sourceSession: String? = nil) {
         self.words = words; self.when = when; self.card = card
         self.action = action.flatMap { $0 == .null ? nil : Self.plannedAction($0) ?? $0 }
-        self.source = source
+        evidence = Evidence(quote: source, session: sourceSession, turn: turn)
         self.promiseCaptures = promiseCaptures
         self.rhythm = rhythm; self.until = until; self.say = say
         self.clockStart = clockStart; self.scheduledJobID = scheduledJobID
@@ -170,15 +182,16 @@ public struct DeskStep: Sendable, Equatable {
         guard let words = obj["words"]?.stringValue, let when = obj["when"]?.stringValue,
               !when.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let condition = MyQueue.When(when, card: obj["card"]?.stringValue),
-              DeskJSON.optionalStringsAreValid(obj, keys: ["card", "source", "session", "origin", "filedAt", "lifeID", "reason", "until", "say",
+              DeskJSON.optionalStringsAreValid(obj, keys: ["card", "source", "sourceSession", "session", "turn", "origin", "filedAt", "lifeID", "reason", "until", "say",
                   "clockStart", "scheduledJobID", "habitRevision"]),
               let peers = DeskJSON.strings(obj["peers"]),
               let promiseCaptures = DeskJSON.strings(obj["promiseCaptures"]),
               let elevated = DeskJSON.strings(obj["elevated"]) else { return nil }
+        if let report = obj["report"], report != .string("quiet") || obj["say"] != nil || obj["origin"] != .string("person") { return nil }
         if let value = obj["replyRoute"] {
             guard case .object(let route) = value,
                   let surface = route["surface"]?.stringValue, !surface.isEmpty,
-                  route.allSatisfy({ $0.key == "declaredRemote" ? $0.value.boolValue != nil : $0.value.stringValue != nil }) else { return nil }
+                  route.allSatisfy({ ["declaredRemote", "senderIsNotOwner"].contains($0.key) ? $0.value.boolValue != nil : $0.value.stringValue != nil }) else { return nil }
         }
         if let filed = obj["filedAt"]?.stringValue, DeskClock.parseISO(filed) == nil { return nil }
         if let value = obj["rhythm"], value.objectValue == nil { return nil }
@@ -199,20 +212,23 @@ public struct DeskStep: Sendable, Equatable {
                   origin: obj["origin"]?.stringValue, filedAt: obj["filedAt"]?.stringValue, replyRoute: obj["replyRoute"],
                   rhythm: obj["rhythm"], until: obj["until"]?.stringValue, say: obj["say"]?.stringValue,
                   clockStart: obj["clockStart"]?.stringValue, scheduledJobID: obj["scheduledJobID"]?.stringValue,
-                  promiseCaptures: promiseCaptures, fileAccessCeiling: ceiling)
+                  promiseCaptures: promiseCaptures, fileAccessCeiling: ceiling, turn: obj["turn"]?.stringValue,
+                  sourceSession: obj["sourceSession"]?.stringValue)
         lifeID = obj["lifeID"]?.stringValue
         if let value = obj["status"] {
             guard let decoded = Status(value, condition: condition) else { return nil }
             status = decoded
         }
         reason = obj["reason"]?.stringValue
+        quietReport = obj["report"] == .string("quiet")
         habitRevision = obj["habitRevision"]?.stringValue
         causalWait = obj["causalWait"].flatMap(CausalWait.init)
     }
 
     var fields: [String: JSONValue] {
         var obj: [String: JSONValue] = ["words": .string(words), "when": .string(when)]
-        DeskJSON.put(("card", card), ("source", source), ("session", session), ("origin", origin), ("filedAt", filedAt),
+        DeskJSON.put(("card", card), ("source", source), ("sourceSession", evidence.session), ("turn", turn),
+                     ("session", session), ("origin", origin), ("filedAt", filedAt),
                      ("lifeID", lifeID), ("reason", reason), ("until", until), ("say", say),
                      ("clockStart", clockStart), ("scheduledJobID", scheduledJobID), ("habitRevision", habitRevision), in: &obj)
         if let status { obj["status"] = .string(status.stored) }
@@ -220,6 +236,7 @@ public struct DeskStep: Sendable, Equatable {
         if !promiseCaptures.isEmpty { obj["promiseCaptures"] = .array(promiseCaptures.map(JSONValue.string)) }
         if !elevated.isEmpty { obj["elevated"] = .array(elevated.map(JSONValue.string)) }
         if let fileAccessCeiling { obj["fileAccessCeiling"] = .array(fileAccessCeiling.modes.map(JSONValue.string)) }
+        if quietReport { obj["report"] = .string("quiet") }
         if let replyRoute { obj["replyRoute"] = replyRoute }
         if let rhythm { obj["rhythm"] = rhythm }
         if let action { obj["action"] = action }
@@ -251,8 +268,13 @@ public struct DeskStep: Sendable, Equatable {
     }
     public var withheldTitle: String { "A step from \((peers + elevated).joined(separator: ", "))'s turn" }
 
-    mutating func preserveOrigin(of previous: DeskStep) {
+    mutating func preservePromises(of previous: DeskStep) {
         promiseCaptures = previous.promiseCaptures + promiseCaptures.filter { !previous.promiseCaptures.contains($0) }
+        if source == nil || source == previous.source { evidence = previous.evidence }
+    }
+
+    mutating func preserveOrigin(of previous: DeskStep) {
+        preservePromises(of: previous)
         peers = previous.peers + peers.filter { !previous.peers.contains($0) }
         elevated = previous.elevated + elevated.filter { !previous.elevated.contains($0) }
         if let ceiling = previous.fileAccessCeiling {
@@ -268,4 +290,5 @@ public struct DeskStep: Sendable, Equatable {
     }
 
     public var owedToPerson: Bool { origin == "person" }
+    public var report: String? { owedToPerson ? (quietReport ? "quiet" : "reply") : nil }
 }

@@ -171,6 +171,7 @@ extension NativeCognitionRuntime {
 
     private func finishRhythmRefresh() async {
         await senseNight()
+        await senseHour()
         rhythm.refresh = nil
         await rescheduleResidualRepairDeadline()
     }

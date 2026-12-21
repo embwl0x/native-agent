@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `PartFace.swift` | Shared page values, documents, typed forms, charts, canvases, compositions, views, columns and installed-phone notes; feed keys and catalog |
+// Blueprint: | `PartFace.swift` | Shared page values, documents, typed forms, charts, canvases, compositions, views, columns and installed-phone notes; feed keys and catalog; a call's `plain`, the body's mark that its catalog finds no authority in it, which call equality ignores |
 
 public enum PartCallResult<Value: Codable & Sendable>: Codable, Sendable {
     case success(Value)
@@ -111,7 +111,9 @@ public struct PartFace: Codable, Sendable, Equatable {
     public struct Call: Codable, Sendable, Equatable {
         public let action: String
         public let args: [String: Value]
+        public var plain: Bool?
         public init(_ action: String, _ args: [String: Value] = [:]) { self.action = action; self.args = args }
+        public static func == (lhs: Self, rhs: Self) -> Bool { lhs.action == rhs.action && lhs.args == rhs.args }
         public func setting(_ value: Value) -> Self {
             Self(action, args.merging(["value": value]) { _, new in new })
         }
@@ -415,7 +417,12 @@ public struct PartFace: Codable, Sendable, Equatable {
             return issues
         }
         public static let inlineByteLimit = 16 * 1024
-        public static let updateNote = "Update NativeAgent on this iPhone to see this."
+        public static let phoneUpdateNote = "Update NativeAgent on this iPhone to see this."
+        #if os(macOS)
+        public static let updateNote = "Update NativeAgent on this Mac to see this."
+        #else
+        public static let updateNote = phoneUpdateNote
+        #endif
     }
 
     public struct More: Codable, Sendable, Equatable {
@@ -503,7 +510,7 @@ public struct PartFace: Codable, Sendable, Equatable {
             try fields.encodeIfPresent(more, forKey: .more)
             try fields.encodeIfPresent(filter, forKey: .filter)
             try fields.encodeIfPresent(revision, forKey: .revision)
-            let wireRows = block == nil ? rows : [.init(id: "document-note", title: Block.updateNote, tone: .quiet)]
+            let wireRows = block == nil ? rows : [.init(id: "document-note", title: Block.phoneUpdateNote, tone: .quiet)]
             try fields.encode(wireRows, forKey: .rows)
         }
 
@@ -622,6 +629,29 @@ public struct PartFaceSnapshot: FaceValue {
         return Array(Set(keys.flatMap { readingSources[$0] ?? [] })).sorted()
     }
 
+    public func changes(since held: PartFaceSnapshot?) -> String {
+        guard let held else { return part + ":new" }
+        var names: [String] = []
+        if held.status != status { names.append("status") }
+        if held.face != face {
+            let before = held.face?.allRows ?? [], now = face?.allRows ?? []
+            let earlier = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let moved = now.filter { earlier[$0.id] != $0 }.count + max(0, before.count - now.count)
+            names.append("face(\(moved)/\(now.count))")
+        }
+        if held.levers != levers { names.append("levers") }
+        if held.keyLevers != keyLevers { names.append("keyLevers") }
+        if held.owed != owed { names.append("owed") }
+        if held.error != error { names.append("error") }
+        if held.readingSources != readingSources { names.append("sources") }
+        if held.presentingTurn != presentingTurn { names.append("turn") }
+        if held.glass != glass { names.append("glass") }
+        if held.leaving != leaving { names.append("leaving") }
+        if held.version != version { names.append("version") }
+        if held.sourceEpoch != sourceEpoch { names.append("epoch") }
+        return part + ":" + (names.isEmpty ? "revision" : names.joined(separator: ","))
+    }
+
     public var drawnLevers: [PartFace.Section] {
         guard let pageRevision else { return levers ?? [] }
         return (levers ?? []).map { $0.stampingPageRevision(pageRevision) }
@@ -632,9 +662,8 @@ public struct PartFaceSnapshot: FaceValue {
         return (keyLevers ?? []).map { $0.stampingPageRevision(pageRevision) }
     }
 
-    public func copyWords(readyOnly: Bool = false) -> String? {
+    public func copyWords() -> String? {
         if status == .ready { return face?.sections.first?.rows.first?.title }
-        if readyOnly { return nil }
         return "Readout " + status.rawValue + ": " + (error?.message ?? status.rawValue)
     }
 

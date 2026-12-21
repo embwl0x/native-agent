@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ModelCompensationsCheck.swift` | Bounded Doctor-only `shim.fired` counts since this build first launched; no judgment or repair |
 
-public struct ModelCompensationsCheck: DoctorCheck {
+public struct ModelCompensationsCheck: TurnEvidenceDoctorCheck {
     public let id: String = "model.shims"
     public let title: String = "Model compensations"
 
@@ -22,8 +22,8 @@ public struct ModelCompensationsCheck: DoctorCheck {
         self.cache = DoctorScanCache(ttl: cacheTTL)
     }
 
-    public func run() async -> CheckResult {
-        await cache.read { await measure(now: $0) }
+    public func run(fresh: Bool) async -> CheckResult {
+        await cache.read(fresh: fresh) { await measure(now: $0) }
     }
 
     private func measure(now: Date) async -> CheckResult {

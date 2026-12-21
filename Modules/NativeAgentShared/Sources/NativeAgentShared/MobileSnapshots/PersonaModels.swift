@@ -40,6 +40,16 @@ public enum NativeAgentIdentity {
         return nil
     }
 
+    public static func userNameValidationMessage(_ rawValue: String) -> String? {
+        let name = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "Enter your name before saving." }
+        if name.count > 80 { return "Use at most 80 characters for your name." }
+        if name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            return "Use a name without control characters."
+        }
+        return nil
+    }
+
     public static func displayName(
         _ rawValue: String?,
         fallback: String = "NativeAgent"

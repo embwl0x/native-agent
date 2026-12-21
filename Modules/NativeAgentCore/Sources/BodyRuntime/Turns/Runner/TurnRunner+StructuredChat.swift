@@ -9,7 +9,7 @@ import MindCore
 import ProviderRouting
 import MacNerves
 import NativeAgentShared
-// Blueprint: | `TurnRunner+StructuredChat.swift` | Execute and settle the structured chat transaction |
+// Blueprint: | `TurnRunner+StructuredChat.swift` | Execute and settle structured chat with current helper notebook access |
 
 extension TurnRunner {
     func executeStructuredChatStreaming(
@@ -124,6 +124,9 @@ extension TurnRunner {
             admitted.admission = try engine.router.requireAdmittedRoute(savedRoute)
         }
         let (attachmentInput, imageBlocks, modelMessage, ask) = try await openStructuredTurn(structured, turn: admitted, work: work)
+        if structured.missingUserRow != nil || admitted[HiddenInputWithoutRow.self] != nil {
+            admitted[HiddenInputWithoutRow.self] = structured.missingUserRow
+        }
         if savedRoute == nil {
             guard let route = admitted.admission else {
                 throw ProviderRoutingError.configurationFailed("The turn's admitted provider route is unavailable.")
@@ -132,7 +135,7 @@ extension TurnRunner {
         }
         let turn = admitted
         let gated = makeTracedGatedDispatcher(fileAccess: structured.fileAccess, verifiedSessionId: structured.resolvedSession, work: work)
-        let (opening, trace) = try await admitContext(structured, imageBlocks: imageBlocks, modelMessage: modelMessage, turn: turn)
+        let (opening, trace) = try await admitContext(structured, imageBlocks: imageBlocks, modelMessage: modelMessage, answer: ask.answer, turn: turn)
         try await MindStream.admitThought(turn)
         let fromUser = Self.isUsersTurn(surface: structured.surface, sessionId: structured.resolvedSession, dataRoot: dataRoot, turn: turn)
         if fromUser { UserTurnStamp.record(dataRoot: dataRoot, key: structured.runId, door: structured.surface) }
@@ -169,33 +172,43 @@ extension TurnRunner {
         let imageBlocks = attachmentInput.imageBlocks
         var modelMessage = attachmentInput.userMessage
         if let budget = turn.tokenBudget {
-            let helperInstructions = try turn.workingHelper.map { try BotChatContract.standingInstructions(for: $0) }
+            let helperInstructions = try turn.workingHelper.map {
+                try BotChatContract.standingInstructions(for: $0, canLearn: botNotebookWritable(turn: turn, surface: surface))
+            }
             if let helperInstructions {
                 modelMessage = try [helperInstructions, BotChatContract.runInstructions(budget), "Message for this turn:\n" + modelMessage]
                     .joined(separator: "\n\n")
             }
         }
 
+        let transcriptStart = DispatchTime.now().uptimeNanoseconds
         if !suppressUserAppend {
             structured.origin = try await appendArrivalRow(
                 message: message, sessionId: resolvedSession, surface: surface,
                 runId: runId, attachments: attachments, persona: persona, turn: turn)
+            structured.arrivalPath = "appendOrVerify"
         } else {
-            structured.origin = try await consumeEnqueuedMessage(sessionId: resolvedSession, runId: runId)
+            let rows = turn.rows
+            let consumed = try await consumeEnqueuedMessage(sessionId: resolvedSession, runId: runId,
+                hidden: rows.hiddenInput != nil && rows.replacementUserMessageID == nil
+                    && rows.replacementAssistantMessageID == nil && rows.questionRunID == nil
+                    && rows.pinnedUserMessageID == nil && turn.resumingCheckpoint == nil)
+            structured.origin = consumed.origin
+            structured.missingUserRow = consumed.missing
+            structured.arrivalPath = consumed.cleared ? "queued" : "lookup"
         }
-        let speaker = if let recorded = turn[HeardSpeaker.self], recorded.turnID == boundTurnId {
-            recorded.principal
-        } else {
-            turn.originPrincipal
-        }
+        structured.arrivalUs = Int64(clamping: (DispatchTime.now().uptimeNanoseconds &- transcriptStart) / 1_000)
+        let attribution = structured.origin?.attribution ?? turn.messageAttribution
+        let speaker = attribution?.heardFrom ?? turn.originPrincipal
         var evidence = (structured.origin.map { [Self.transcriptRef(resolvedSession, $0.messageId)] } ?? [])
             + [.init(source: "door", id: turn.arrivalSurface(authorizing: surface))]
         if speaker == "self", turn.origin?.authored == .agent, turn.origin?.replyTo == nil {
             evidence.append(.init(source: "speaker", id: speaker))
         }
-        let heard = Experience(id: heardID, kind: .heard, evidence: evidence,
+        var heard = Experience(id: heardID, kind: .heard, evidence: evidence,
             addressedTo: ["self"], owes: ["answer": .init(to: "conversation:" + resolvedSession)],
             steeredBy: turn.steeringStamp())
+        heard.attribution = attribution
         let correlation = turn.replyRoute?.correlationId
         var heardWrites: [ExperienceStore.Write] = []
         if heardID == boundTurnId {
@@ -207,7 +220,8 @@ extension TurnRunner {
             heardWrites.append(.append([.evidence(.init(source: "correlation", id: correlation))], to: heardID))
         }
         ExperienceStore.record(dataRoot, heardID, heardWrites)
-        let ask = TurnAsk(heard: heardID, continuing: heardID != boundTurnId, run: runId)
+        let ask = TurnAsk(heard: heardID, continuing: heardID != boundTurnId, run: runId,
+                          answer: heardID == boundTurnId ? heard.owes["answer"] : nil)
         let steeringPersister: ChatTurnSteering.Persister = { [weak self] sid, offer in
             guard let self else { return false }
             let arrival = offer.arrival, enqueueRunID = offer.turn.run
@@ -228,7 +242,7 @@ extension TurnRunner {
             return await holding(offer.turn) { turn in
             do {
                 let steeringOrigin: AfterTurnOrigin?
-                if arrival.row == .saved { steeringOrigin = try await self.consumeEnqueuedMessage(sessionId: sid, runId: turn.run) }
+                if arrival.row == .saved { steeringOrigin = try await self.consumeEnqueuedMessage(sessionId: sid, runId: turn.run).origin }
                 else {
                     steeringOrigin = try await self.enqueueSteeringMessage(message: arrival.words, sessionId: sid, surface: arrival.surface,
                         attachments: arrival.attachments, turn: turn)
@@ -238,7 +252,7 @@ extension TurnRunner {
                         await TurnTraceContext.$turnId.withValue(enqueueRunID) {
                             let afterReply = await self.engine.deferMemoryPromotion(
                                 userMessage: arrival.words, assistantMessage: "", toolDispatches: [],
-                                sessionId: sid, surface: arrival.surface, turn: turn, work: work)
+                                sessionId: sid, surface: arrival.surface, replied: false, turn: turn, work: work)
                             await afterReply.start()
                         }
                     }
@@ -267,7 +281,7 @@ extension TurnRunner {
     }
 
     private func admitContext(_ structured: StructuredTurnCall, imageBlocks: [LLMContentBlock], modelMessage: String,
-                              turn: Turn) async throws -> (TurnContext, ContextStageTrace) {
+                              answer: Experience.Obligation?, turn: Turn) async throws -> (TurnContext, ContextStageTrace) {
         let (message, surface, fileAccess) = (structured.message, structured.surface, structured.fileAccess)
         let (resolvedSession, runId, boundTurnId) = (structured.resolvedSession, structured.runId, structured.boundTurnId)
         let workTitle = String(TurnTraceRedactor.redactText(message)
@@ -288,6 +302,8 @@ extension TurnRunner {
             turn: turn
         )
         var preparationTrace = ContextStageTrace(turn: turn)
+        preparationTrace.setLabel("arrival.path", structured.arrivalPath)
+        preparationTrace.setCount("arrival.transcriptUs", structured.arrivalUs)
         let checkpointStart = DispatchTime.now().uptimeNanoseconds
         if turn.resumingCheckpoint == nil {
             try await retainOpeningCheckpoint(message: message, session: resolvedSession, surface: surface, fileAccess: fileAccess, turn: turn)
@@ -296,9 +312,11 @@ extension TurnRunner {
         guard let admission = turn.admission, let effort = admission.reasoningEffort else {
             throw ProviderRoutingError.configurationFailed("The turn's admitted Think level is unavailable.")
         }
-        return (TurnContext(surface: surface, personaDocs: [:], personaFingerprint: "", recalled: [],
+        var opening = TurnContext(surface: surface, personaDocs: [:], personaFingerprint: "", recalled: [],
             modelId: admission.model, reasoningEffort: effort, providerId: admission.provider, serviceTier: admission.serviceTier,
-            toolsAvailable: [], userMessage: modelMessage, imageBlocks: imageBlocks, turnReach: TurnReach()), preparationTrace)
+            toolsAvailable: [], userMessage: modelMessage, imageBlocks: imageBlocks, turnReach: TurnReach())
+        opening.answerObligation = answer
+        return (opening, preparationTrace)
     }
 
     private func retainOpeningCheckpoint(message: String, session: String, surface: String, fileAccess: String, turn: Turn) async throws {
@@ -411,9 +429,8 @@ extension TurnRunner {
             )
             if case .delta(let text) = redactedEvent {
                 self.liveTurns?.emit(sessionId: resolvedSession, surface: surface, runId: runId, .delta(text))
-            }
-            if case .writing(let writing) = redactedEvent, let writing {
-                self.liveTurns?.emit(sessionId: resolvedSession, surface: surface, runId: runId, .writing(writing.line))
+            } else {
+                self.liveTurns?.emit(sessionId: resolvedSession, surface: surface, runId: runId, .progress(redactedEvent))
             }
             await progress(redactedEvent)
         }
@@ -475,6 +492,9 @@ extension TurnRunner {
         let persona: String?
         let surface: String
         let suppressUserAppend: Bool
+        var arrivalPath = ""
+        var missingUserRow: HiddenInputWithoutRow?
+        var arrivalUs: Int64 = 0
         let fileAccess: String
         let resolvedSession: String
         let runId: String

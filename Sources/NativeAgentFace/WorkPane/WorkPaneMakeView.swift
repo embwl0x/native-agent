@@ -41,12 +41,15 @@ struct WorkPaneMakeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            MakeReadStatus(state: readState, reading: "Reading my Make shelf…", observed: observed)
-            if ref == nil, let shelf, shelf.newest != nil, let incomplete = shelf.incomplete {
-                ForEach(incomplete.keys.sorted(), id: \.self) { ref in
-                    if let issue = incomplete[ref] { FaceReadStatus(state: .unavailable(issue)) }
+            Group {
+                MakeReadStatus(state: readState, reading: "Reading my Make shelf…", observed: observed)
+                if ref == nil, let shelf, shelf.newest != nil, let incomplete = shelf.incomplete {
+                    ForEach(incomplete.keys.sorted(), id: \.self) { ref in
+                        if let issue = incomplete[ref] { FaceReadStatus(state: .unavailable(issue)) }
+                    }
                 }
             }
+            .padding(.horizontal, WorkPane.inset.leading)
             if let version {
                 MakeVersionPage(version: version, versions: versions,
                     selectedVersion: Binding(get: { selectedVersion }, set: { selectedVersion = $0 }),
@@ -54,9 +57,9 @@ struct WorkPaneMakeView: View {
                     .id(version.kind == BoardDocument.type ? version.reference : version.reference + "/" + version.version)
             } else if let shelf, readState == .ready {
                 if ref == nil && shelf.versions.isEmpty {
-                    NativeEmptyState(title: "Nothing made yet", detail: "When I make something, it shows up here.")
+                    NativeEmptyState(title: "Nothing made yet", detail: "When I make something, it shows up here.", inset: WorkPane.inset.leading)
                 } else {
-                    NativeEmptyState(title: "I can't find that", detail: "The piece or version you picked isn't on my Make shelf.")
+                    NativeEmptyState(title: "I can't find that", detail: "The piece or version you picked isn't on my Make shelf.", inset: WorkPane.inset.leading)
                 }
             }
         }
@@ -108,7 +111,8 @@ private struct MakeVersionPage: View {
                         .font(ShellType.label).foregroundStyle(NativeAgentShell.trouble))
                 })
                 if version.kind == BoardDocument.type { PageMakeBoard(reference: version.reference, version: version.version) }
-            }.padding(NativeAgentSpacing.md)
+            }
+            .padding(WorkPane.inset)
         }
         .scrollIndicators(.never)
         .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
@@ -431,7 +435,7 @@ struct MakeQuickLookView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         guard let preview = QLPreviewView(frame: .zero, style: .normal) else {
             return NSHostingView(rootView: Text("I can't show this file with Quick Look.").font(ShellType.label)
-                .foregroundStyle(NativeAgentShell.secondary))
+                .foregroundStyle(ShellInk.quiet))
         }
         return preview
     }

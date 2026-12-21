@@ -50,6 +50,7 @@ private final class ProviderHTTPTransfer: NSObject, URLSessionDataDelegate, Send
         var observedFirstBodyBytes = false
         var task: URLSessionDataTask?
         var path: Task<Void, Never>?
+        var redirected = false
     }
     private let state: Mutex<State>
     private let body: AsyncThrowingStream<Data, Error>.Continuation
@@ -144,8 +145,16 @@ private final class ProviderHTTPTransfer: NSObject, URLSessionDataDelegate, Send
         TurnTraceBus.fireFromContext(kind: kind, surface: call.surface, payload: .object(payload), turn: call.turn)
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        state.withLock { $0.redirected = true }
+        completionHandler(request)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        finish(error: error, cancel: false)
+        let answered = state.withLock { $0.redirected }
+        finish(error: answered && error.map(ProviderFailure.unreached) == true
+            ? ProviderFailure.Diagnostic(cause: .network, detail: ProviderFailure.diagnosticDescription(error!)) : error, cancel: false)
     }
 
     func finish(error: Error?, cancel: Bool) {

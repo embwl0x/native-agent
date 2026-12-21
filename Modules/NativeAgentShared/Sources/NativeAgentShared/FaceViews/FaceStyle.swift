@@ -6,12 +6,14 @@ import UIKit
 #else
 import AppKit
 #endif
-// Blueprint: | `FaceStyle.swift` | Door-supplied card and group surfaces, the look of a quiet action button (`lever`; the face's own filled button when nil), the folded-run gap, the one gap between a face's sections the door may set (`gap`, the space seen between them at every boundary, folded runs included: the stack and its columns take off what each section's edges carry in the insets, a section that opens on its heading or closes on its words padding them by the same insets, and a heading sits a small step over its content; unset, the window's section spacing and the folded-run gap), how far a section's heading steps in to meet its content where the card draws no plate, row density, insets, type (a composition's leading figure and caption among it), the status inks, the glide a composition's value eases by, the well that keeps status words legible, the Reduce Motion animation gate, and the quiet ink a door may name for a drawing's secondary words (`faceSecondaryInk`, the HUD's glass ink there, so a chart's or canvas's captions never fall to a dimmer system level) |
+// Blueprint: | `FaceStyle.swift` | Door-supplied card and group surfaces, the look of a quiet action button (`lever`; the face's own filled button when nil), the folded-run gap, the one gap between a face's sections the door may set (`gap`, the space seen between them at every boundary, folded runs included: the stack and its columns take off what each section's edges carry in the insets, a section that opens on its heading or closes on its words padding them by the same insets, and a heading sits a small step over its content; unset, the window's section spacing and the folded-run gap), how far a section's heading steps in to meet its content where the card draws no plate, row density, insets, type (a composition's leading figure and caption among it, and the page title and the line under it a face draws itself, the system's large title and title 3 until the door names its own), the inks a drawing wears (`Inks`: calm, trouble and needsYou, a `bad` red at 4.5:1 or more on the light and dark card and the phone, the ink the house look says an act's outcome in (`outcome`: `bad` when its effects are known, else trouble), the track a switch shows when on (`on`, by default a green that keeps 3:1 or more against the system's white knob and against the light and dark row ground), `glass` the status inks pale enough to read 4.5:1 on clear glass's worst ground by `GlassLook`'s contrast model, its label plate the default glass look's shade (#121D22 at 94% in dark) unless the door builds it with its live look's own shade, the `lead` ink a lone series and a gauge's value draw in, the door's own `live` ink or none so live wears the foreground's full level, the near-opaque `plate` a label over marks sits on, and `series`, the public twelve-colour `palette` by default: blue, wheat, orchid, lilac, violet and rose, then each again at the other lightness, a dark and a light variant apiece, alternating light and deep so neighbours part in greyscale and for colour-blind readers, none on a status hue or the teal), the glide a composition's value eases by, the well that keeps status words legible, the Reduce Motion animation gate, the one hover wash a row or fold fades by, and the quiet ink a door may name for a drawing's secondary words (`faceSecondaryInk`, the HUD's glass ink there, so a chart's or canvas's captions never fall to a dimmer system level), and `facePageKit`, the house look, set by a page `FaceFence.keepsMain` does not keep and narrowed again by each section and row it keeps (those are drawn exactly as before): on the Mac a row's name and status on one line with its detail full width beneath, a typed field on its own line, actions never over its words, switches, choices and fields in the house look, a status in one type with colour only for trouble, a glyph every row of a named group shares, carrying no state, left out, and the page's summary, headings and unplated rows on the heading inset; what may also be rearranged (the detail folded to two lines behind a chevron, actions in the status slot, one lead and the rest quiet, a destructive action or a flow's overflow in More) is only a row `FaceFence.staysPut` does not hold; `faceStaysPut`, set by such a row on its own controls, so a choice it sends at once keeps the system's segments; `facePageName`, the page a face is drawn for, which the fence reads; `facePageStage` and `chatStage`, the one `FaceStage` a kept page or a chat holds (`faceStage`, set once and never replaced, so showing or hiding it changes no environment value; elsewhere the standing one, always shown) saying whether the page or chat a view sits in is shown, which its readers, self-running motion and presentations follow, a face's confirmation never presented while its page is hidden and closed when the page is left, and a text input or shortcut under a hidden one disabled at the input (`faceInput`); and `faceAsksMarkWaiting`, set by a page whose face marks what waits on the user with an ask, so only an ask wears the door's answer ink there, every other page keeping the answer ink on an attention row's lead |
 
 public extension Animation {
     static func respecting(_ animation: Animation?, reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : animation
     }
+
+    static let faceHover = Animation.easeOut(duration: 0.12)
 }
 
 public struct FaceStyle: Sendable {
@@ -19,12 +21,51 @@ public struct FaceStyle: Sendable {
         public let calm: Color
         public let trouble: Color
         public let needsYou: Color
+        public let bad: Color
+        public let lead: Color
+        public let live: Color?
+        public let plate: Color
+        public let series: [Color]
+        public let on: Color
 
-        public init(calm: Color, trouble: Color, needsYou: Color) {
+        public init(calm: Color, trouble: Color, needsYou: Color, bad: Color? = nil, lead: Color? = nil, live: Color? = nil,
+                    plate: Color? = nil, series: [Color]? = nil, on: Color? = nil) {
             self.calm = calm; self.trouble = trouble; self.needsYou = needsYou
+            self.on = on ?? Self.switchOn
+            self.bad = bad ?? Self.failure
+            self.lead = lead ?? .primary
+            self.live = live
+            self.plate = plate ?? Self.labelPlate
+            self.series = series.flatMap { $0.isEmpty ? nil : $0 } ?? Self.palette
         }
 
-        public static let system = Inks(calm: .green, trouble: .orange, needsYou: .teal)
+        public static let system = Inks(calm: .adaptive(dark: 0x34C759, light: 0x136224), trouble: .adaptive(dark: 0xFF9F0A, light: 0x864800),
+                                        needsYou: .adaptive(dark: 0x65CCD2, light: 0x006B73))
+
+        public static let glass = Inks(calm: .adaptive(dark: 0xCCFFCC, light: 0x136224), trouble: .adaptive(dark: 0xFFF0DF, light: 0x864800),
+                                       needsYou: .adaptive(dark: 0xD6F9FF, light: 0x006B73), bad: .adaptive(dark: 0xFFEEED, light: 0xB32322),
+                                       plate: Color.adaptive(dark: 0x121D22, light: 0xFFFFFF).opacity(0.94))
+
+        public static let failure = Color.adaptive(dark: 0xFF7E77, light: 0xB32322)
+
+        public static let switchOn = Color.adaptive(dark: 0x248A3D, light: 0x136224)
+
+        public static let labelPlate = Color.adaptive(dark: 0x1D1E21, light: 0xFFFFFF).opacity(0.94)
+
+        public static let palette: [Color] = [
+            .adaptive(dark: 0x73B1FF, light: 0x2460B7),
+            .adaptive(dark: 0xEFDB8D, light: 0x8D792A),
+            .adaptive(dark: 0xE66DB6, light: 0xA12D79),
+            .adaptive(dark: 0xD3CEFA, light: 0x818AB1),
+            .adaptive(dark: 0x9887E8, light: 0x553494),
+            .adaptive(dark: 0xE0AEB8, light: 0x74424A),
+            .adaptive(dark: 0xAFD5FE, light: 0x114081),
+            .adaptive(dark: 0xBEAA5E, light: 0x605214),
+            .adaptive(dark: 0xF6B3D8, light: 0xBF6D9D),
+            .adaptive(dark: 0x9BABCB, light: 0x535B80),
+            .adaptive(dark: 0xD2ACEE, light: 0x906EB5),
+            .adaptive(dark: 0xBA8990, light: 0xAB7580)
+        ]
 
         public func ink(_ status: PartFace.StatusTable.Status) -> Color {
             switch status {
@@ -33,6 +74,8 @@ public struct FaceStyle: Sendable {
             case .needsYou: needsYou
             }
         }
+
+        func outcome(_ effects: FaceEffects) -> Color { effects == .known ? bad : trouble }
     }
 
     public var insets: EdgeInsets
@@ -52,6 +95,8 @@ public struct FaceStyle: Sendable {
     public let glide: Double
     public var lever: (@MainActor @Sendable (ButtonStyleConfiguration) -> AnyView)? = nil
     public var gap: CGFloat? = nil
+    public var pageTitle: Font = .largeTitle.weight(.semibold)
+    public var pageLine: Font = .title3
     let card: @MainActor @Sendable (AnyView) -> AnyView
     let well: @MainActor @Sendable (AnyView) -> AnyView
 
@@ -96,7 +141,77 @@ public extension EnvironmentValues {
     @Entry var faceStyle: FaceStyle = .inherited
     @Entry var faceListColumnWidth: CGFloat? = nil
     @Entry var faceHoldsDocuments = true
+    @Entry var faceDrawnOnce = false
     @Entry var faceSecondaryInk: Color? = nil
+    @Entry var facePageKit = false
+    @Entry var faceAsksMarkWaiting = false
+    @Entry var facePageName: String? = nil
+    @Entry var facePageStage: FaceStage = .standing
+    @Entry var chatStage: FaceStage = .standing
+    @Entry var faceStaysPut = false
+}
+
+@Observable public final class FaceStage: @unchecked Sendable {
+    public var shown: Bool
+    public var reached = false
+    public init(shown: Bool = true) { self.shown = shown }
+    public static let standing = FaceStage()
+}
+
+public extension View {
+    func faceStage(_ key: WritableKeyPath<EnvironmentValues, FaceStage>, shown: Bool, reached: Bool = false) -> some View {
+        modifier(FaceStageHolder(key: key, shown: shown, reached: reached))
+    }
+
+    func faceInput() -> some View {
+        modifier(FaceInput())
+    }
+}
+
+struct FaceStageHolder: ViewModifier {
+    let key: WritableKeyPath<EnvironmentValues, FaceStage>
+    let shown: Bool
+    let reached: Bool
+    @State private var stage: FaceStage
+
+    init(key: WritableKeyPath<EnvironmentValues, FaceStage>, shown: Bool, reached: Bool) {
+        self.key = key
+        self.shown = shown
+        self.reached = reached
+        let stage = FaceStage(shown: shown)
+        stage.reached = reached
+        _stage = State(initialValue: stage)
+    }
+
+    @Environment(\.facePageStage) private var pageStage
+    @Environment(\.chatStage) private var chatStage
+
+    func body(content: Content) -> some View {
+        content.environment(key, stage)
+            .focusedValue(\.faceStages, [stage, pageStage, chatStage])
+            .onChange(of: shown) { stage.shown = $1 }
+            .onChange(of: reached) { stage.reached = $1 }
+    }
+}
+
+public struct FaceStagesInFocus: FocusedValueKey {
+    public typealias Value = [FaceStage]
+}
+
+public extension FocusedValues {
+    var faceStages: [FaceStage]? {
+        get { self[FaceStagesInFocus.self] }
+        set { self[FaceStagesInFocus.self] = newValue }
+    }
+}
+
+struct FaceInput: ViewModifier {
+    @Environment(\.facePageStage) private var pageStage
+    @Environment(\.chatStage) private var chatStage
+
+    func body(content: Content) -> some View {
+        content.disabled(!(pageStage.shown && chatStage.shown))
+    }
 }
 
 struct FaceCard: ViewModifier {
@@ -152,23 +267,32 @@ struct FaceDialogs: ViewModifier {
 
 struct FaceConfirmationDialog: ViewModifier {
     @Binding var pending: FaceConfirmations.Request?
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
 
     func body(content: Content) -> some View {
         content.confirmationDialog(pending?.title ?? "", isPresented: Binding(
-            get: { pending != nil }, set: { if !$0 { pending = nil } }),
+            get: { pending != nil && pageShown }, set: { if !$0 { pending = nil } }),
             titleVisibility: .visible, presenting: pending) { request in
             Button(request.label, role: request.role) { request.perform() }
             Button("Cancel", role: .cancel) {}
         }
+        .onChange(of: pageShown) { _, shown in if !shown { pending = nil } }
     }
 }
 
 struct FaceWidth: ViewModifier {
-    @State private var width: CGFloat = 0
+    @State private var width: CGFloat
+    private let held: FacePageSession?
+
+    init(held: FacePageSession? = nil) {
+        self.held = held
+        _width = State(initialValue: held?.width ?? 0)
+    }
 
     func body(content: Content) -> some View {
         content.environment(\.faceContainerWidth, width)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0; held?.width = $0 }
     }
 }
 

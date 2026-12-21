@@ -293,7 +293,7 @@ extension MacControl {
         let plan = ledger.verb == .hover ? MacHandRepertoire.hover(at: centre, dwellMs: 300)
             : MacHandRepertoire.click(button: ledger.verb == .rightClick ? .right : .left,
                 at: centre, count: ledger.verb == .doubleClick ? 2 : 1)
-        let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn, context: context) { _ in
+        let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn, context: context, target: ledger.target) { _ in
             if let refusal = self.refuseInput(ledger.verb.rawValue, ledger: ledger, turn: turn, context: context) {
                 return self.injectionRefusal(action: "act", error: refusal.error ?? "focus_moved")
             }
@@ -379,7 +379,12 @@ extension MacControl {
         }
         let plan = MacHandRepertoire.move(to: centre)
             + MacHandRepertoire.scroll(dx: deltaX, dy: deltaY, unit: .line)
-        let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn, context: context)
+        let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn, context: context, target: ledger.target) { _ in
+            if let refusal = self.refuseInput("scroll", ledger: ledger, turn: turn, context: context) {
+                return self.injectionRefusal(action: "act", error: refusal.error ?? "focus_moved")
+            }
+            return nil
+        }
         return MacActPerformed(
             ok: emission.refusal == nil,
             method: "cgevent_scroll",

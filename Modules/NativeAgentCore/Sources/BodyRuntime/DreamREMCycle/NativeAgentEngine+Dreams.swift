@@ -72,7 +72,6 @@ extension NativeAgentEngine {
                 dataRoot: root, cognitionRuntime: cognition, capture: evidence
             ),
             dreamFeltSummaryProvider: DreamBackgroundWork.makeDreamFeltSummaryProvider(cognitionRuntime: cognition),
-            dreamFeltOriginProvider: DreamBackgroundWork.makeDreamFeltOriginProvider(cognitionRuntime: cognition),
             dreamCareNightProvider: DreamBackgroundWork.makeDreamCareNightProvider(cognitionRuntime: cognition),
             dreamReceiptSink: preview ? nil : DreamBackgroundWork.makeDreamReceiptSink(cognitionRuntime: cognition),
             dreamMoodSink: preview ? nil : DreamBackgroundWork.makeDreamMoodSink(cognitionRuntime: cognition),
@@ -113,7 +112,8 @@ extension NativeAgentEngine {
         parent: Turn? = nil,
         beganAt: Date = Date(),
         surface: Bool = true,
-        evidence: SurpriseReading.Capture?
+        evidence: SurpriseReading.Capture?,
+        night: DreamNightShare? = nil
     ) async throws -> [String: Any] {
         let cause: Turn
         if let parent { cause = parent } else { cause = Turn(dataRoot: root, session: "dream") }
@@ -121,16 +121,19 @@ extension NativeAgentEngine {
         let impl = try await dreamCycle(dataRoot: root, evidence: evidence)
         let report = try await DreamBackgroundWork.runDream(
             dataRoot: root, cycle: impl, cognitionRuntime: cognition,
-            trigger: trigger, parent: cause, beganAt: beganAt
+            trigger: trigger, parent: cause, beganAt: beganAt, night: night
         )
         var response: [String: Any] = [
             "ok": report.errors.isEmpty || report.stopped, "backend": "swift", "force": false,
             "trigger": report.trigger.rawValue, "sessionsProcessed": report.sessionsProcessed,
             "entriesWritten": report.entriesWritten, "disabled": report.disabled, "errors": report.errors,
             "moreMessagesRemain": report.moreMessagesRemain,
+            "dreamt": report.dreamt.map { ["title": $0.title, "summary": $0.summary, "mood": $0.mood] },
         ]
         response["entryDate"] = DreamREMSchedule.todayKey(now: beganAt)
         if let skipReason = report.skipReason { response["skipReason"] = skipReason }
+        if let nightTotal = report.nightTotal { response["nightTotal"] = nightTotal }
+        if let nightCovered = report.nightCovered { response["nightCovered"] = nightCovered }
         if !report.busy.isEmpty { response["busy"] = report.busy }
         if report.stopped {
             response["status"] = "stopped"

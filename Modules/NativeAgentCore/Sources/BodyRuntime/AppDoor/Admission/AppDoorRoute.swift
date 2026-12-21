@@ -6,7 +6,7 @@ import NativeAgentCore
 final class AppDoorRoute {
     var input: [String: JSONValue]
     let action: String
-    let resolvedAction: (action: AppAction, discovery: [String: JSONValue])?
+    let resolvedAction: AppActions.Resolution?
     let workspace: WorkspaceOperation
     let root: URL
     let scope: String
@@ -14,7 +14,7 @@ final class AppDoorRoute {
     let inProcess: Bool
     let turn: Turn
     let execution: AppActionExecution
-    init(input: [String: JSONValue], action: String, resolvedAction: (action: AppAction, discovery: [String: JSONValue])?,
+    init(input: [String: JSONValue], action: String, resolvedAction: AppActions.Resolution?,
          workspace: WorkspaceOperation, root: URL, scope: String, surface: String, inProcess: Bool, turn: Turn, execution: AppActionExecution) {
         self.input = input
         self.action = action

@@ -192,16 +192,17 @@ extension NativeAgentEngine {
               !transcripts.displayedTranscript(for: sessionId).messages.contains(where: { $0.id == id }) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var bubble = ChatMessage(id: id, sessionId: sessionId, role: "user", content: Self.macChatUserContent(trimmed, attachments: attachments))
+        var metadata = ChatMessageMetadata()
+        metadata.attribution = turn.messageAttribution
         if let origin = turn.origin {
             var recorded = ChatMessageOriginMetadata(surface: origin.surface, agent: origin.agent)
             recorded.authored = origin.authored?.rawValue
             recorded.peerSources = turn.peerSteering?.checkpointSources ?? []
             recorded.elevatedPeerSources = turn.peerSteering?.elevatedSources ?? []
-            var metadata = ChatMessageMetadata()
             metadata.origin = recorded
             metadata.envelope = ChatMessageOriginMetadata(surface: origin.surface, agent: origin.agent)
-            bubble.metadata = metadata
         }
+        bubble.metadata = metadata
         port.animateMacChatMutation { transcripts.appendMessage(bubble, to: sessionId, leads: leads) }
     }
 
@@ -409,9 +410,10 @@ public extension NativeAgentEngine {
             let steering = PeerDataTaint.carried(turn: turn, surface: "chat")
             return turn.with(\.peerSteering, PeerDataTaint(dataRoot: turn.dataRoot, restoring: steering.sources, elevated: steering.elevated))
         }
+        var priorAttribution = completeMessages.last { $0.role == "user" && $0.id == retrySnapshot.priorUserMessageId }?.retryAttribution
         var retryTurn = TurnRequest(message: priorText, sessionID: sessionId, surface: "chat",
             envelope: .some(envelope), origin: .some(retrySnapshot.priorUserOrigin),
-            pinnedRunID: UUID().uuidString,
+            attribution: priorAttribution ?? .unknown, pinnedRunID: UUID().uuidString,
             replacementAssistantMessageID: .some(isSyntheticNotice ? nil : target.id))
             .turn(dataRoot: dataRoot, id: TurnTraceContext.mintTurnId(), parent: currentAsk)
         if let renderer { retryTurn[FacePresentationPart.self] = renderer }
@@ -419,7 +421,8 @@ public extension NativeAgentEngine {
         if retrySnapshot.userRowPersisted {
             retryTurn.rows.hiddenInput = TurnCheckpoint.HiddenInput(
                 origin: retrySnapshot.priorUserOrigin.flatMap { try? JSONValue.fromEncodable($0) }, attachments: [], completion: nil,
-                queryUserMessage: nil, threadKind: nil, ownedSessionID: nil, questionRunID: nil, verifiedSessionID: nil)
+                queryUserMessage: nil, threadKind: nil, ownedSessionID: nil, questionRunID: nil, verifiedSessionID: nil,
+                attribution: priorAttribution)
         }
         retryTurn.rows.pinnedUserMessageID = retrySnapshot.userRowPersisted ? nil : retrySnapshot.priorUserMessageId
         guard let admission = await port.admitMacChatRetry(
@@ -427,6 +430,9 @@ public extension NativeAgentEngine {
             turn: retryTurn,
             matchesCanonical: {
                 let messages = try? await self.transcripts.loadMessages(sessionId: sessionId, cached: true)
+                if retrySnapshot.userRowPersisted {
+                    priorAttribution = messages?.last { $0.role == "user" && $0.id == retrySnapshot.priorUserMessageId }?.retryAttribution
+                }
                 return messages.map { retrySnapshot.matchesCanonical($0) } == true
             },
             stillMatchesLocal: {
@@ -434,7 +440,11 @@ public extension NativeAgentEngine {
             }
         ) else { return .refused("The retry was not admitted; inspect the conversation's current state before retrying.") }
         let lifecycleIdentity = admission.identity
-        await port.runAdmittedMacChatRetry(admission, operation: { [self] retryTurn in
+        await port.runAdmittedMacChatRetry(admission, operation: { [self, priorAttribution] admitted in
+            var replay = admitted
+            replay.messageAttribution = priorAttribution
+            replay.rows.hiddenInput?.attribution = priorAttribution
+            let retryTurn = replay
             turns.runtime.busySessions.insert(sessionId)
             defer { turns.runtime.busySessions.remove(sessionId) }
             let result: Result<ChatResponse, any Error>

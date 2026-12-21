@@ -36,10 +36,16 @@ extension AppActions {
             "action": string, "status": string, "effects": string, "id": string, "kind": string, "layer": string,
             "since": ToolSchema.nullable(string), "since_note": string,
             "provenance": ToolSchema.strSchema("The provenance as stored."), "roots": memoryRootsResultSchema,
-            "correction": resultObject(["corrected_id": string, "applied": ToolSchema.nullable(ToolSchema.boolSchema()),
-                "pending_admission": ToolSchema.boolSchema(), "read_error": string, "note": string]),
-            "superseded": resultArray(string), "supersedes_once_admitted": resultArray(string),
-            "comes_to_mind_for": resultArray(string), "scope_note": string, "kind_note": string,
+            "correction": resultObject(["corrected_id": string, "applied": ToolSchema.boolSchema(),
+                "pending_admission": ToolSchema.boolSchema(), "note": string]),
+            "superseded": resultArray(string),
+            "supersedes_once_admitted": resultArray(ToolSchema.strSchema("A replacement target that must still match when the saved memory is admitted.")),
+            MemoryStore.vectorPendingKey: ToolSchema.strSchema("Saved, with recall pending vector admission."),
+            "archived": ToolSchema.boolSchema("The saved memory is archived and does not await admission."),
+            "comes_to_mind_for": resultArray(ToolSchema.strSchema("A supplied topic present on the saved agreement.")),
+            "unsaved_context_topics": resultArray(ToolSchema.strSchema("A supplied topic absent from the saved agreement.")),
+            "unsaved_context_topic_count": ToolSchema.intSchema("How many supplied topics are absent from a saved record that is not an agreement."),
+            "scope_note": string, "kind_note": string,
         ])
     }()
 
@@ -65,7 +71,8 @@ extension AppActions {
         try [
         .fold("recall_memory", "memories", "Recall saved facts, decisions and preferences; use studio.recall for journal entries",
               subject: ["memory_id"], read: true, advisory: true),
-        .fold("commit_memory", "memories", versionExempt: true, resultSchema: memoryCommitResultSchema),
+        .fold("commit_memory", "memories", versionExempt: true, resultSchema: memoryCommitResultSchema, answer: ["id"],
+              whole: ["id": [:]]),
         .fold("memory_proposals_pending", "memories", read: true),
         .fold("memory_proposal_review", "memories"),
         .fold("forget_memory", "memories", irreversible: true),

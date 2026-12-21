@@ -2,11 +2,21 @@ import NativeAgentCore
 import MindCore
 import DeskCore
 import SenseCore
+import Dispatch
 import Foundation
 import NativeAgentShared
-// Blueprint: | `TurnEngine+Intentions.swift` | `TurnEngine`; The carried step that woke the bound thought, whole within its byte budget, and bounded live intentions from their owner |
+// Blueprint: | `TurnEngine+Intentions.swift` | Check the audience once, then read Desk for waking steps and the queue visible to this turn |
 
 extension TurnEngine {
+    struct IntentionsContext: Sendable {
+        let subject: String?
+        let queue: String
+        let focusedAtomIDs: Set<ContextAtomID>
+        var activeWork: [String] = []
+
+        static let empty = Self(subject: nil, queue: "", focusedAtomIDs: [])
+    }
+
     struct IntentionsContextUnavailable: Error, LocalizedError {
         let underlying: any Error
         let operation: String
@@ -14,20 +24,38 @@ extension TurnEngine {
         var errorDescription: String? { underlying.localizedDescription }
     }
 
-    func intentionsContext(now: Date, sessionID: String?, surface: String, turn: Turn, rehearsing: Bool) async throws
-        -> (subject: String?, queue: String) {
-        guard let dataRoot = remPinsDataRoot else { return (nil, "") }
-        let store = DeskStore(dataRoot: dataRoot)
-        if rehearsing {
-            _ = try await store.replayedStateUnlocked(remember: true)
-            return (nil, "")
+    func readIntentions(_ gathering: ContextGathering, sessionID: String?, surface: String, turn: Turn) async throws -> IntentionsContext {
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { gathering.trace.record(.intentions, since: start, of: .contextBase) }
+        do {
+            return try await intentionsContext(gathering, sessionID: sessionID, surface: surface, turn: turn)
+        } catch let unavailable as IntentionsContextUnavailable {
+            try Task.checkCancellation()
+            if (unavailable.underlying as? DeskError)?.needsJournalRepair == true {
+                gathering.noteRecallUnavailable(unavailable, input: "intentions", operation: unavailable.operation, owner: unavailable.owner,
+                    repairCall: DeskRepairAction.nextCall, repairLever: DeskError.repairAction)
+            } else {
+                gathering.noteRecallUnavailable(unavailable, input: "intentions", operation: unavailable.operation, owner: unavailable.owner)
+            }
+            return .init(subject: nil, queue: "MY QUEUE is unavailable; no queued step was admitted this turn.", focusedAtomIDs: [])
         }
+    }
+
+    func intentionsContext(_ gathering: ContextGathering, sessionID: String?, surface: String, turn: Turn) async throws -> IntentionsContext {
+        guard let dataRoot = remPinsDataRoot else { return .empty }
+        let store = DeskStore(dataRoot: dataRoot)
+        if gathering.rehearsing {
+            _ = try await store.replayedStateUnlocked(remember: true)
+            return .empty
+        }
+        let now = gathering.currentTurnClock
+        let audienceStart = DispatchTime.now().uptimeNanoseconds
         let rawSteering = turn.peerSteering?.checkpointSources ?? []
         let agent = [turn.origin?.agent, turn.envelope?.agent]
             .compactMap { $0 }.first { $0 != "self" }
         let another = agent != nil || !rawSteering.isEmpty || turn.originPrincipal.hasPrefix("agent:")
             || SessionConversation.kind(sessionID, dataRoot: dataRoot)?.isPeerConversation == true
-        let peerTurn = turn.untrustedSteering || another && !PeerDataTaint.trustedTurn(turn)
+        let peerTurn = turn.hasUntrustedSteering(requiringTrustedCaller: another)
         let contacts: [AgentPeerContact]?
         if peerTurn {
             do { contacts = try AgentPeerStore(dataRoot: turn.dataRoot).list() }
@@ -47,6 +75,9 @@ extension TurnEngine {
         } else {
             peers = []
         }
+        if another || peerTurn {
+            gathering.trace.record(.intentionsAudience, since: audienceStart, of: .intentions)
+        }
         let state: DeskState
         do {
             state = try await store.liveState()
@@ -57,15 +88,6 @@ extension TurnEngine {
         }
         RepairOwed.settle(dataRoot, operation: "desk.intentions",
             evidence: .init(source: store.opsPath.path, id: "liveState"))
-        let due: Set<String>
-        if let sessionID, turn.execution?.transcriptRowKind == nil {
-            due = Set(MyQueueReady.forTurn(items: state.items, session: sessionID, door: surface,
-                personTurn: turn.originPrincipal == "person",
-                verifiedUser: TurnRunner.isUsersTurn(surface: surface, sessionId: sessionID, dataRoot: dataRoot, turn: turn), at: now)
-                .filter { $0.itemWaits.isEmpty && turn.envelope?.workIdentity != "carry." + $0.item.handle }.map { $0.item.handle })
-        } else {
-            due = []
-        }
         let held = MyQueue.entries(state).filter { entry in
             guard entry.step.causalWait == nil else { return false }
             if peerTurn {
@@ -74,17 +96,53 @@ extension TurnEngine {
             }
             return entry.step.origin == "self" || entry.owedToPerson
         }
-        var subject: String?
-        if MindStream.boundThoughtID(turn) != nil, let work = turn.envelope?.workIdentity,
-           let item = state.items.first(where: { "carry." + $0.handle == work }),
-           ResidentWorkContext.surfaces.contains(ContextSurface(rawValue: surface)),
-           !peerTurn || held.contains(where: { $0.item.handle == item.handle }) {
-            subject = Self.waking(item, in: state, at: now, withPursuit: !peerTurn)
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "'next' EEE HH:mm"
+        let focused: [(handle: String, text: String)]
+        if ResidentWorkContext.surfaces.contains(ContextSurface(rawValue: surface)) {
+            let cause = turn[MindStream.CausalThoughtAdmission.self]?.happening.happening
+            let returning = cause.map(MyQueue.isPursuitReturn) == true
+            let items = MindStream.wakingStepHandles(turn).compactMap { handle -> (item: DeskItem, condition: String?)? in
+                let entry = held.first { $0.item.handle == handle }
+                guard let item = state.items.first(where: { $0.handle == handle }),
+                      !peerTurn || entry != nil || returning && item.isPursuit else { return nil }
+                let condition = entry.map {
+                    Self.intentionLine(Self.intentionCondition($0, at: now, person: "the user", format: format).words)
+                }
+                return (item, condition)
+            }
+            focused = Self.wakingSections(items, in: state, withPursuit: !peerTurn, cause: cause)
+        } else {
+            focused = []
         }
-        let entries = subject == nil ? held : held.filter { "carry." + $0.item.handle != turn.envelope?.workIdentity }
-        let waitsOnPerson = entries.contains { entry in
+        let subject = focused.isEmpty ? nil : focused.map(\.text).joined(separator: "\n\n")
+        let focusedHandles = Set(focused.map(\.handle))
+        let personTurn = !peerTurn && turn.originPrincipal == "person"
+        lazy var verifiedUser = sessionID.map {
+            TurnRunner.isUsersTurn(surface: surface, sessionId: $0, dataRoot: dataRoot, turn: turn)
+        } == true
+        let review: [DeskItem]
+        if personTurn, !another, turn.execution?.transcriptRowKind == nil, verifiedUser {
+            review = state.items.filter { DeskNextMove.party($0, dataRoot: dataRoot) == .owner }
+                .sorted { $0.updatedAt > $1.updatedAt }
+        } else {
+            review = []
+        }
+        let reviewing = Set(review.map(\.handle))
+        let entries = held.filter { !focusedHandles.contains($0.item.handle) && !reviewing.contains($0.item.handle) }
+        let due: Set<String>
+        if let sessionID, turn.execution?.transcriptRowKind == nil {
+            due = MyQueueReady.dueForTurn(entries, in: state, session: sessionID, door: surface,
+                personTurn: turn.originPrincipal == "person",
+                verifiedUser: verifiedUser,
+                carrying: turn.envelope?.workIdentity, at: now)
+        } else {
+            due = []
+        }
+        let waitsOnPerson = !personTurn && entries.contains { entry in
             guard entry.itemWaits.isEmpty else { return false }
-            switch MyQueue.when(entry) {
+            switch entry.item.nextMove.when {
             case .userWrites?, .userHere?, .userAway?: return true
             default: return false
             }
@@ -102,9 +160,6 @@ extension TurnEngine {
             try Task.checkCancellation()
             throw IntentionsContextUnavailable(underlying: error, operation: "desk.intentions.person_name", owner: profile)
         }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.dateFormat = "'next' EEE HH:mm"
         let moments = entries.map { entry -> (entry: MyQueue.Entry, moment: String, at: Date?) in
             if entry.step.statusIsUnreadable { return (entry, "saved step status unreadable", nil) }
             if due.contains(entry.item.handle) { return (entry, "due now", nil) }
@@ -113,22 +168,8 @@ extension TurnEngine {
             if entry.step.status == .stopped {
                 return (entry, "stopped: " + (entry.step.reason ?? "reconcile before acting"), nil)
             }
-            guard let condition = MyQueue.when(entry) else { return (entry, "condition unavailable; repair the saved condition", nil) }
-            switch condition {
-            case .every:
-                let next = IntentionClock.next(entry.step, after: now)
-                return (entry, next.map { format.string(from: $0) } ?? "no next clock moment", next)
-            case .at(let date): return (entry, MyQueue.shown(date), date)
-            case .afterCard(let card): return (entry, "after card " + card, nil)
-            case .userWrites(let door): return (entry, "when \(person) writes" + (door.map { " on " + $0.rawValue } ?? ""), nil)
-            case .nextTurn: return (entry, "next turn", nil)
-            case .ownTurn: return (entry, "my own turn", nil)
-            case .quiet: return (entry, "when it is quiet", nil)
-            case .userHere: return (entry, "when \(person) is here", nil)
-            case .userAway: return (entry, "when \(person) steps away", nil)
-            case .news(let words): return (entry, "on news about " + words, nil)
-            case .signal(let name): return (entry, "on " + name, nil)
-            }
+            let condition = Self.intentionCondition(entry, at: now, person: person, format: format)
+            return (entry, condition.words, condition.at)
         }.sorted {
             let leftDue = due.contains($0.entry.item.handle), rightDue = due.contains($1.entry.item.handle)
             if leftDue != rightDue { return leftDue }
@@ -143,13 +184,15 @@ extension TurnEngine {
                 return $0.entry.item.handle < $1.entry.item.handle
             }
         }
-        let personTurn = !peerTurn && turn.originPrincipal == "person"
         let shown = personTurn ? moments.filter { due.contains($0.entry.item.handle) } : moments
         let later = moments.count - min(shown.count, 6)
+        var activeWork = [subject].compactMap { $0 }
         let lines = shown.prefix(6).map { row in
             if due.contains(row.entry.item.handle) {
                 let line = MyQueueReady.line(row.entry.item, at: now, dataRoot: dataRoot)
-                return "- " + row.entry.name + " · due now · " + line.head + " " + line.rest
+                let rendered = "- " + row.entry.name + " · due now · " + line.head + " " + line.rest
+                activeWork.append(rendered)
+                return rendered
             }
             let line = "- " + row.entry.name + " · " + Self.intentionLine(row.entry.step.words) + " · " + Self.intentionLine(row.moment)
             if !row.entry.itemWaits.isEmpty { return line }
@@ -159,23 +202,102 @@ extension TurnEngine {
         let visible = Set(shown.prefix(6).map(\.entry.item.handle))
         let dueLater = moments.filter { !visible.contains($0.entry.item.handle) && due.contains($0.entry.item.handle) }.count
         let rest = later > 0 ? ["+\(later) more" + (dueLater > 0 ? " (\(dueLater) due now)" : "") + "; queue.list reads them when I need to."] : []
-        return (subject, lines.isEmpty && rest.isEmpty ? "" : ([heading] + lines + rest).joined(separator: "\n"))
+        var queue = lines.isEmpty && rest.isEmpty ? [] : [heading] + lines + rest
+        if !review.isEmpty {
+            var waits = ["# Waiting on the user · Check this message against these waits. For an answer or handback, desk.wait {handle,on:\"agent\"}. Otherwise leave it waiting."]
+            for item in review.prefix(6) {
+                let question = item.blockedReason.trimmedNonEmpty ?? item.summary.trimmedNonEmpty
+                let words = String(item.plainTitle.prefix(72)) + (question.map { " · " + $0 } ?? "")
+                waits.append("- desk." + item.alias + " · " + Self.intentionLine(NativeContextProjectionText.clean(words)))
+            }
+            if review.count > 6 { waits.append("+\(review.count - 6) more · desk.read {waiting_on_user:true}") }
+            queue = waits + queue
+        }
+        return .init(subject: subject, queue: queue.joined(separator: "\n"),
+            focusedAtomIDs: Set(focusedHandles.map { ResidentWorkContext.atomID(handle: $0) }), activeWork: activeWork)
     }
 
-    private static func waking(_ item: DeskItem, in state: DeskState, at now: Date, withPursuit: Bool) -> String? {
-        let plan = DeskSequencing.compute(state, now: now)
-        guard let truth = ResidentWorkContext.truth(item, outstanding: ResidentWorkContext.outstanding(item, in: state, plan: plan)) else {
-            return nil
+    private static func intentionCondition(_ entry: MyQueue.Entry, at now: Date, person: String, format: DateFormatter)
+        -> (words: String, at: Date?) {
+        let move = entry.item.nextMove
+        guard let condition = move.when else { return (move.condition, nil) }
+        switch condition {
+        case .every:
+            let next = IntentionClock.next(entry.step, after: now)
+            return (next.map { format.string(from: $0) } ?? "no next clock moment", next)
+        case .at(let date): return (MyQueue.shown(date), date)
+        case .afterCard(let card): return ("after card " + card, nil)
+        case .userWrites(let door): return ("when \(person) writes" + (door.map { " on " + $0.rawValue } ?? ""), nil)
+        case .nextTurn: return ("next turn", nil)
+        case .ownTurn: return ("my own turn", nil)
+        case .quiet: return ("when it is quiet", nil)
+        case .userHere: return ("when \(person) is here", nil)
+        case .userAway: return ("when \(person) steps away", nil)
+        case .news(let words): return ("on news about " + words, nil)
+        case .signal(let name): return ("on " + name, nil)
         }
+    }
+
+    private static func wakingSections(_ items: [(item: DeskItem, condition: String?)], in state: DeskState, withPursuit: Bool, cause: Happening?)
+        -> [(handle: String, text: String)] {
+        guard !items.isEmpty else { return [] }
+        let separatorBytes = 2
+        var room = ResidentWorkContext.maximumBytes + separatorBytes
+        var sections: [(handle: String, lines: [ResidentWorkContext.Line], text: String, minimum: Int)] = []
+        for (item, condition) in items {
+            guard let lines = waking(item, condition: condition, in: state, withPursuit: withPursuit, cause: cause) else { continue }
+            let minimum = ResidentWorkContext.minimumBytes(lines)
+            guard minimum + separatorBytes <= room, let text = ResidentWorkContext.fitted(lines) else { continue }
+            room -= minimum + separatorBytes
+            sections.append((item.handle, lines, text, minimum))
+        }
+        let byExtraBytes = sections.indices.sorted {
+            sections[$0].text.utf8.count - sections[$0].minimum < sections[$1].text.utf8.count - sections[$1].minimum
+        }
+        var rendered: [Int: String] = [:]
+        for (offset, index) in byExtraBytes.enumerated() {
+            let section = sections[index]
+            let limit = section.minimum + room / (sections.count - offset)
+            let text = section.text.utf8.count <= limit ? section.text : ResidentWorkContext.fitted(section.lines, byteLimit: limit)
+            guard let text else {
+                room += section.minimum + separatorBytes
+                continue
+            }
+            room += section.minimum - text.utf8.count
+            rendered[index] = text
+        }
+        return sections.enumerated().compactMap { index, section in
+            rendered[index].map { (section.handle, $0) }
+        }
+    }
+
+    private static func waking(_ item: DeskItem, condition: String?, in state: DeskState, withPursuit: Bool, cause: Happening?)
+        -> [ResidentWorkContext.Line]? {
+        let decision: MyQueue.PursuitReturn?
+        if withPursuit || item.isPursuit, let cause, MyQueue.isPursuitReturn(cause) {
+            guard let current = MyQueue.PursuitReturn(item, in: state.items), current.once == cause.once else { return nil }
+            decision = current
+        } else { decision = nil }
+        guard let truth = ResidentWorkContext.truth(item, in: state, decision: decision == nil ? nil : .review) else { return nil }
         var lines: [ResidentWorkContext.Line] = [("# What woke me: desk." + item.alias, "")]
-        if let step = item.step {
+        if decision == nil, let step = item.step {
             lines.append(("The step: ", NativeContextProjectionText.clean(step.words.trimmedNonEmpty ?? item.title)))
+            if let condition { lines.append(("When: ", NativeContextProjectionText.clean(condition))) }
             lines.append(("Until: ", untilWords(MyQueue.Until(step.until))))
-            if step.status == .stopped {
+            if step.statusIsUnreadable {
+                lines.append(("Saved step status unreadable; repair before acting.", ""))
+            } else if step.status == .stopped {
                 lines.append(("Stopped: ", NativeContextProjectionText.clean(step.reason ?? "no reason was recorded")))
             }
         }
-        lines += truth
+        lines += truth.lines
+        if let decision, let pursuit = item.pursuit {
+            let ended = decision.lane
+            lines.append(("Abandon when: ", NativeContextProjectionText.clean(pursuit.abandonCondition)))
+            lines.append(("Last step desk." + ended.alias + " (" + ended.status.rawValue + "): ",
+                          NativeContextProjectionText.clean(ended.step?.words.trimmedNonEmpty ?? ended.title)))
+            lines.append(("Recorded outcome: ", NativeContextProjectionText.clean(decision.outcome.trimmedNonEmpty ?? ended.status.rawValue)))
+        }
         if withPursuit, let lane = item.laneOf, let pursuit = state.items.first(where: { $0.handle == lane }), let held = pursuit.pursuit {
             lines.append(("Part of pursuit: ", "desk." + pursuit.alias + " — " + NativeContextProjectionText.clean(pursuit.title)
                 + " (" + pursuit.status.rawValue + ")"))
@@ -184,8 +306,9 @@ extension TurnEngine {
             }
             lines.append(("Pursuit why: ", NativeContextProjectionText.clean(held.why)))
             lines.append(("Pursuit done when: ", NativeContextProjectionText.clean(held.doneLooksLike)))
+            lines.append(("Pursuit abandon when: ", NativeContextProjectionText.clean(held.abandonCondition)))
         }
-        return ResidentWorkContext.fitted(lines)
+        return lines
     }
 
     private static func untilWords(_ until: MyQueue.Until) -> String {

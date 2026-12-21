@@ -79,8 +79,8 @@ extension Parts {
                 execution.wake = nil
                 let selected: (id: String, version: String)
                 do {
-                    guard let row = try row(id), let selectedID = Self.string(row, "id") else { throw Self.missing(id) }
-                    guard let version = Self.string(row, "codeFingerprint") else {
+                    guard let (selectedID, fingerprint) = try callIdentity(id) else { throw Self.missing(id) }
+                    guard let version = fingerprint else {
                         throw Self.revisionFailure("state_changed", "Ability \(selectedID) has no selected code fingerprint; its body did not run.",
                             id: selectedID)
                     }
@@ -316,9 +316,9 @@ extension Parts {
         invocation.execution.valueReach = nil
         let dependencyRev: [String]
         if let scriptHost = host as? AppScriptRunner.Host {
-            dependencyRev = try scriptHost.dependencyRevision(candidate.program.dependencies, snapshot: part)
+            dependencyRev = try scriptHost.dependencyRevision(snapshot: part)
         } else {
-            dependencyRev = try host.dependencyRevision(candidate.program.dependencies)
+            dependencyRev = try host.dependencyRevision()
         }
         let revision = part.revision + dependencyRev
         try await checkAdmission(selection, row: row)
@@ -413,7 +413,7 @@ extension Parts {
             projection: projection, preview: preview,
             readOnly: invocation.execution.turn?[ToolHost.ChildRead.self] == true || ToolHost.readOnly(candidate, input: input),
             admission: {
-                try await binding.check(self.abilities.revision() + host.dependencyRevision(candidate.program.dependencies)) {
+                try await binding.check(self.abilities.revision() + host.dependencyRevision()) {
                     _ = try await self.checkSelected(candidate, pinned: digest, invocation: invocation)
                 }
             })

@@ -22,7 +22,7 @@ extension AppToolExecutor {
                 return AppToolExecutor.failure("doctor_unavailable", "Doctor did not run: \(reason)")
             }
         }
-        return try await appModel.engine.doctor.toolStatusEnvelope(repair: repair == true, turn: turn)
+        return try await appModel.engine.doctor.toolStatusEnvelope(repair: repair == true, reading: repair == nil ? checkID : nil, turn: turn)
     }
 
     convenience init(

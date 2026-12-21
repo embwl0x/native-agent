@@ -34,7 +34,7 @@ public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
     }
 
     public func nextMeaningfulDeadline(after now: Date) async -> Date? {
-        guard (try? isComplete(at: now)) == true else {
+        guard (try? todaysRun(at: now)) != nil else {
             return now.addingTimeInterval(60 * 60)
         }
         let calendar = Calendar.current
@@ -46,7 +46,11 @@ public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
             return try await DurableFiles.withFileLock(marker) { () async throws -> LoopTickOutcome in
                 try Task.checkCancellation()
                 let now = Date()
-                guard try !isComplete(at: now) else { return .notNeeded("disk hygiene already ran today") }
+                switch try todaysRun(at: now) {
+                case "partial"?: return .notNeeded("disk accounting already ran today, partially: a scan bound was reached and the rest went uncounted")
+                case .some: return .notNeeded("disk hygiene already ran today")
+                case nil: break
+                }
                 let report = DataRootDiskHygiene.scan(dataRoot: dataRoot)
                 guard !report.readFailed else {
                     return .failed(error: "Disk accounting incomplete; prior notice preserved and day still owed. "
@@ -78,9 +82,11 @@ public struct DataRootDiskHygieneCheck: EventDeadlineLoopRunner {
         }
     }
 
-    private func isComplete(at date: Date) throws -> Bool {
-        do { return try ["completed:", "partial:"].map { $0 + day(date) }.contains(String(contentsOf: marker, encoding: .utf8)) }
-        catch CocoaError.fileReadNoSuchFile { return false }
+    private func todaysRun(at date: Date) throws -> String? {
+        let mark: String
+        do { mark = try String(contentsOf: marker, encoding: .utf8) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        return ["completed", "partial"].first { mark == $0 + ":" + day(date) }
     }
 
     private func day(_ date: Date) -> String { NativeTimestampFormat.calendarDay(date) }

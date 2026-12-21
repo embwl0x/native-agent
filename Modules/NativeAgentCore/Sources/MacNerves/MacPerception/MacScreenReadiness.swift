@@ -168,6 +168,7 @@ public enum MacScreenLock {
         keyTap: Bool, turn: Turn, context: MacOperationContext,
             beforeInput: @Sendable () async throws -> Void) async throws -> (before: MacSessionState, after: MacSessionState, mouseEvents: Int,
             keyEvents: Int) {
+        let context = context.actBegan == nil ? context.with(\.actBegan, ProcessInfo.processInfo.systemUptime) : context
         let before = before ?? source.currentState()
         if let reason = MacWakeGuard.nudgeRefusalReason(for: before) {
             throw Covered(detail: reason)
@@ -198,7 +199,11 @@ public enum MacScreenLock {
         let driver: MacDriverBinding
         if let binding = context.driver { driver = binding }
         else { driver = try await MacAttentionSessionStore.shared.bindDriver() }
-        let personActive = Covered(detail: MacAttentionSessionStore.driverRefusal(context: context), code: "human_takeover")
+        let takeover = Covered(detail: MacAttentionSessionStore.driverRefusal(context: context), code: "human_takeover")
+        func personActive() -> Covered {
+            Covered(detail: (mouseEvents + keyEvents == 0 ? "I held off waking the screen; no input was sent." : "I stopped waking the screen partway.")
+                + " " + (driver.personActive ?? "The user is using the Mac; wait for them to stop."), code: MacControl.personActive)
+        }
         let inputUnavailable = Covered(detail: "I couldn't create the safe screensaver wake input.")
         for attempt in 0..<2 {
             if attempt > 0 {
@@ -207,7 +212,7 @@ public enum MacScreenLock {
                 if try !covered() { return (before, after, mouseEvents, keyEvents) }
             }
             try Task.checkCancellation()
-            guard MacPersonInput.activeSecondsAgo() == nil else { throw personActive }
+            guard !driver.yieldsToPerson(context: context) else { throw personActive() }
             guard let x = after.cursorX, let y = after.cursorY else { throw inputUnavailable }
             let origin = CGPoint(x: x, y: y)
             guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x + 1, y: y), mouseButton: .left),
@@ -239,7 +244,8 @@ public enum MacScreenLock {
                 for move in [move, back] {
                     try await beforeInput()
                     try Task.checkCancellation()
-                    guard driver.allowsEmission(context: context), MacPersonInput.activeSecondsAgo() == nil else { throw personActive }
+                    guard driver.allowsEmission(context: context) else { throw takeover }
+                    guard !driver.yieldsToPerson(context: context) else { throw personActive() }
                     MacPersonInput.notePostedHIDEvent()
                     move.post(tap: .cghidEventTap)
                     driver.notePostedEvent(turn: turn)
@@ -248,7 +254,8 @@ public enum MacScreenLock {
                 if keyTap {
                     try await beforeInput()
                     try Task.checkCancellation()
-                    guard driver.allowsEmission(context: context), MacPersonInput.activeSecondsAgo() == nil else { throw personActive }
+                    guard driver.allowsEmission(context: context) else { throw takeover }
+                    guard !driver.yieldsToPerson(context: context) else { throw personActive() }
                     for (key, down) in [(shiftDown, true), (shiftUp, false)] {
                         key.flags = down ? .maskShift : []
                         MacPersonInput.notePostedHIDEvent()

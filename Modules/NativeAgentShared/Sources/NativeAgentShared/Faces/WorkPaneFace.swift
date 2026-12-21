@@ -52,14 +52,10 @@ public enum WorkPaneFace {
     }
 
     public static func steps(_ steps: [TurnFace.Step]) -> PartFace {
-        let rows = steps.map { step in
-            let symbol: String?
-            switch step.outcome {
-            case .ok?: symbol = "checkmark"
-            case .failed?, .refused?: symbol = "xmark"
-            case nil: symbol = nil
-            }
-            return PartFace.Row(id: step.id, title: step.text, symbol: symbol,
+        let said = PartFace.turnSteps(steps).sections.first?.rows ?? []
+        let rows = zip(steps, said).map { step, words in
+            let settled = !step.isRunning && (step.outcome != nil || step.disposition != nil)
+            return PartFace.Row(id: step.id, title: step.text, detail: settled ? words.value : nil,
                                 tone: step.outcome == .ok ? .quiet : step.outcome == nil ? .plain : .failed,
                                 running: step.isRunning ? true : nil)
         }

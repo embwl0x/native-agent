@@ -15,8 +15,8 @@ struct DeskReadArgs: DoorArgs {
         archives.
         """), required: false)
     static let handleField = DoorFieldDescriptor.string("handle", """
-        Optional exact live Desk handle or visible alias; returns that item's full record (notes, refs, dependencies) as well \
-        as the board. Mutually exclusive with query.
+        Exact live Desk handle or visible alias. Read the item in record, with children, notes and linked_evidence alongside. \
+        Omit handle to list items. Mutually exclusive with query.
         """, subject: true)
     static let queryField = DoorFieldDescriptor.string("query", """
         Optional case-insensitive text search across the full live Desk, including a queued step's words (query \"my queue\" \

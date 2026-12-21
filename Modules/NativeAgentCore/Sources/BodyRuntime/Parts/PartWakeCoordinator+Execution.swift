@@ -6,7 +6,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `PartWakeCoordinator+Execution.swift` | Admit and run parts and habits, retain receipts and classify outcomes |
+// Blueprint: | `PartWakeCoordinator+Execution.swift` | Admit and run parts and habits, retain receipts and pass on requests for judgment from held wakes |
 
 extension PartWakeCoordinator {
     static func run(_ file: AbilityStore.File, input: [String: JSONValue], dataRoot: URL, origin: AbilityStore.WakeOrigin,
@@ -70,6 +70,21 @@ extension PartWakeCoordinator {
         }
         if file.kind == .part {
             _ = await receipt(result, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
+            if file.metadata["resident"] == .bool(true), input["signal"] == .string("held"),
+               let request = PersistedToolReceipt.judgmentRequest(result) {
+                let part = "part:" + file.id
+                let key = part + ":held:" + delivery.uuidString.lowercased()
+                let shown = try? ProviderToolResultPage.redactedText(request.serialize(pretty: false))
+                let evidence = shown?.replacingOccurrences(of: "``", with: "`\\`", options: .literal)
+                let happening = Happening(.body, subject: part, door: part, who: "self",
+                    words: "\(file.id) needs your judgment on held delivery \(delivery.uuidString.lowercased()). The request grants no permission.",
+                    once: key, peers: turn.peerSteering?.checkpointSources, elevated: turn.peerSteering?.elevatedSources,
+                    shows: evidence.map { String($0.prefix(2_600)) })
+                await settle {
+                    do { try await Attention.postChecked(happening, dataRoot: dataRoot) }
+                    catch { nativeLog("[wake] %@ judgment handoff failed: %@", key, error.localizedDescription) }
+                }
+            }
         }
         TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake",
             sessionId: Self.session, surface: "chat",

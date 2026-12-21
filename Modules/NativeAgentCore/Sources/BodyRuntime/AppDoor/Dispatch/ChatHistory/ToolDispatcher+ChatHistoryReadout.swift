@@ -3,6 +3,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
+import SenseCore
 // Blueprint: | `ToolDispatcher+ChatHistoryReadout.swift` | Page transcript hits with trust and coverage |
 
 extension ToolDispatcher {
@@ -84,9 +85,10 @@ extension ToolDispatcher {
         return PeerTrust.read(peers, dataRoot: dataRoot)
     }
 
-    func chatHistoryBasis(for page: [ChatHistorySearchHit]) async throws -> [URL: [String: JSONValue]] {
+    func chatHistoryBasis(for page: [ChatHistorySearchHit], searchHits: SessionHistoryReader.SearchHits?) async throws -> [URL: [String: JSONValue]] {
         let reader = SessionHistoryReader(dataRoot: dataRoot)
         var byFile: [URL: [String: JSONValue]] = [:]
+        var held: [String: SessionHistoryReader.SearchHits.File] = [:]
         for (file, hits) in Dictionary(grouping: page, by: \.file) {
             try Task.checkCancellation()
             guard let session = hits.first?.sessionId else { continue }
@@ -96,21 +98,31 @@ extension ToolDispatcher {
             guard !ids.isEmpty else { continue }
             var basis = Dictionary(uniqueKeysWithValues: ids.map { ($0, JSONValue.null) })
             do {
+                let revision = searchHits == nil ? nil : ContactThread.regularFileRevision(at: file)
                 let read = try await reader.messagesWithStats(forSessionId: session, strictEvidence: true, transcriptURL: file)
-                for message in read.messages where message.role.lowercased() == "assistant" {
-                    guard let row = message.extras?.objectValue, let id = row["id"]?.stringValue, ids.contains(id) else { continue }
+                let wanted: Set<String> = revision == nil ? [] : Set(hits.compactMap(\.messageId))
+                var rows: [String: (index: Int, message: HistoryChatMessage)] = [:]
+                for (index, message) in read.messages.enumerated() {
+                    guard let row = message.extras?.objectValue, let id = row["id"]?.stringValue else { continue }
+                    if wanted.contains(id), rows[id] == nil { rows[id] = (index, message) }
+                    guard ids.contains(id), message.role.lowercased() == "assistant" else { continue }
                     basis[id] = ConversationReader.basedOn(row["metadata"]?.objectValue, dataRoot: dataRoot)
+                }
+                if let revision, !rows.isEmpty, read.stats.mode == "full", !read.stats.truncated,
+                   ContactThread.regularFileRevision(at: file) == revision {
+                    held[file.path] = .init(session: session, revision: revision, stats: read.stats, rows: rows)
                 }
             } catch is CancellationError { throw CancellationError() }
             catch { }
             byFile[file] = basis
         }
+        searchHits?.replace(with: held)
         return byFile
     }
 
     func chatHistoryHit(_ call: ChatHistorySearchCall, _ hit: ChatHistorySearchHit,
-                        digestSessions: [String: [ChatHistorySearchHit]], trust: PeerDataTaint.TrustRead, basis: [String: JSONValue])
-        -> JSONValue {
+                        digestSessions: [String: [ChatHistorySearchHit]], trust: PeerDataTaint.TrustRead, basis: [String: JSONValue],
+                        names: @autoclosure () -> [String: String]) throws -> JSONValue {
         let query = call.query, tokens = call.tokens, dayDigest = call.dayDigest, currentSessionId = call.currentSessionId
         let workContextQuery = call.workContextQuery, continuityMode = call.continuityMode, roleFilter = call.roleFilter
         let authorFilter = call.authorFilter, excludingRunID = call.excludingRunID
@@ -126,12 +138,13 @@ extension ToolDispatcher {
             }
             let ownMessages = messages.filter { $0.role == "user" && $0.author == Self.ownerAuthor }
             let own = ownMessages.prefix(6).map { message -> JSONValue in
+                let words = preview(message)
                 var row: [String: JSONValue] = [
                     "timestamp": .string(message.timestamp),
-                    "preview": .string(String(preview(message).prefix(160))),
+                    "preview": .string(String(words.prefix(160))),
                 ]
                 if let id = message.messageId { row["message_id"] = .string(id) }
-                row.merge(Self.historyEvidence(message.peer, words: preview(message), dataRoot: dataRoot, trust: trust)) { _, new in new }
+                row.merge(Self.historyEvidence(message.peer, words: words, dataRoot: dataRoot, trust: trust)) { _, new in new }
                 return JSONValue.object(row)
             }
             let digest: JSONValue = .object([
@@ -145,12 +158,13 @@ extension ToolDispatcher {
             ])
             return digest
         }
+        let words = preview(hit)
         var obj: [String: JSONValue] = [
             "session_id": .string(hit.sessionId),
             "role": .string(hit.role),
             "timestamp": .string(hit.timestamp),
             "message_index": .int(Int64(hit.messageIndex)),
-            "preview": .string(preview(hit)),
+            "preview": .string(words),
             "score": .double(hit.score),
         ]
         if let currentSessionId, !currentSessionId.isEmpty {
@@ -161,7 +175,11 @@ extension ToolDispatcher {
             obj["author"] = .string(author)
             obj["author_route"] = .string(hit.authorRoute ?? "unknown")
         }
-        obj.merge(Self.historyEvidence(hit.peer, words: preview(hit), dataRoot: dataRoot, trust: trust)) { _, new in new }
+        obj.merge(Self.historyEvidence(hit.peer, words: words, dataRoot: dataRoot, trust: trust)) { _, new in new }
+        if workContextQuery == nil, !words.isEmpty, let attribution = hit.row.attribution {
+            obj["attribution"] = try JSONValue.fromEncodable(attribution)
+            ChatTranscriptEvidenceRendering.resolveAttributionNames(in: &obj, names: names())
+        }
         if workContextQuery != nil {
             obj["ranking_basis"] = .string([
                 "same_turn_tool_activity_without_history_lookup",
@@ -182,7 +200,7 @@ extension ToolDispatcher {
         }
         if continuityMode { obj["surrounding_messages"] = .array(Self.continuityNeighbors(
             rows: hit.neighbors, startIndex: max(0, hit.messageIndex - 2), index: hit.messageIndex,
-            roleFilter: roleFilter, authorFilter: authorFilter, sessionId: hit.sessionId,
+            roleFilter: roleFilter, authorFilter: authorFilter, attributionFilter: call.attributionFilter, sessionId: hit.sessionId,
             excludingRunID: excludingRunID, dataRoot: dataRoot, trust: trust, basis: basis)) }
         return .object(obj)
     }
@@ -218,7 +236,7 @@ extension ToolDispatcher {
             "returned_count": .int(Int64(out.count)),
             "offset": .int(Int64(offset)),
             "has_more": .bool(offset + out.count < selectableCount),
-            dayDigest ? "sessions" : "hits": .array(Array(out)),
+            "hits": .array(out),
         ]
         if roleFilter == "tool" {
             response["evidence_type"] = .string("persisted_tool_receipt")
@@ -235,7 +253,7 @@ extension ToolDispatcher {
         if after != nil { response["after"] = input["after"] }
         if before == nil, after == nil, let days = Self.chatHistoryQueryDays(query) {
             response["date_query_note"] = .string("""
-                Dates in query text do not filter results. Use after/before with no query to read a local-day digest. A month/day without a year \
+                Dates in query text do not filter results. Use after and before to search a local day. A month/day without a year \
                 uses the current local year.
                 """)
             if days.count == 1, let day = days.first,
@@ -245,7 +263,9 @@ extension ToolDispatcher {
                 formatter.locale = Locale(identifier: "en_US_POSIX")
                 formatter.timeZone = .current
                 formatter.dateFormat = "yyyy-MM-dd"
-                var args = input.filter { ["scope", "session_id", "current_session_id", "role", "author", "limit"].contains($0.key) }
+                var args = input.filter {
+                    ["scope", "session_id", "current_session_id", "role", "author", "speaker", "relay", "attribution", "limit"].contains($0.key)
+                }
                 args["after"] = .string(formatter.string(from: day))
                 args["before"] = .string(formatter.string(from: nextDay))
                 response["next_call"] = .object(["tool": .string("app"), "input": .object([

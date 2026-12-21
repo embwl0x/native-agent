@@ -18,7 +18,7 @@ public enum DeskOpBody: Sendable, Equatable {
     )
     case updateTitle(title: String?, summary: String?, refs: [DeskRef]? = nil)
     case addRef(ref: DeskRef)
-    case appendNote(text: String, author: String? = "system", releaseCondition: String? = nil, carriedOccurrence: String? = nil)
+    case appendNote(text: String, author: String? = "system", releaseCondition: String? = nil, carriedOccurrence: String? = nil, review: DeskReview? = nil)
     case vetoPursuit(note: String)
     case setCadence(cadence: Cadence)
     case setNotify(policy: NotifyPolicy)
@@ -63,6 +63,7 @@ public struct DeskOp: Sendable, Equatable {
     public var ts: String
     public var handle: String
     public var body: DeskOpBody
+    var endingSources: [String]?
     public var workAttempts: [DeskWorkAttempt] = []
 
     public init(opId: String = DeskClock.newOpId(), ts: String? = nil, handle: String, body: DeskOpBody) {
@@ -81,6 +82,7 @@ public struct DeskOp: Sendable, Equatable {
             "op": .string(body.token),
             "handle": .string(handle),
         ]
+        if let endingSources { obj["endingSources"] = .array(endingSources.map(JSONValue.string)) }
         if !workAttempts.isEmpty { obj["workAttempts"] = .array(workAttempts.map { $0.toJSON() }) }
         switch body {
         case let .createItem(alias, kind, project, title, parent, summary, assignee, laneOf, origin, pursuit, findingKey):
@@ -109,11 +111,12 @@ public struct DeskOp: Sendable, Equatable {
             if let refs { obj["refs"] = .array(refs.map { $0.toJSON() }) }
         case let .addRef(ref):
             obj["ref"] = ref.toJSON()
-        case let .appendNote(text, author, releaseCondition, carriedOccurrence):
+        case let .appendNote(text, author, releaseCondition, carriedOccurrence, review):
             obj["text"] = .string(text)
             DeskJSON.put(("author", author), in: &obj)
             if let releaseCondition { obj["releaseCondition"] = .string(releaseCondition) }
             if let carriedOccurrence { obj["carriedOccurrence"] = .string(carriedOccurrence) }
+            obj["review"] = review?.json
         case let .vetoPursuit(note):
             obj["note"] = .string(note)
         case let .setCadence(cadence):
@@ -225,7 +228,7 @@ public struct DeskOp: Sendable, Equatable {
         case "append_note":
             guard let note = DeskNote.fromJSON(value) else { return nil }
             body = .appendNote(text: note.text, author: note.author, releaseCondition: note.releaseCondition,
-                               carriedOccurrence: note.carriedOccurrence)
+                               carriedOccurrence: note.carriedOccurrence, review: note.review)
         case "veto_pursuit":
             guard let note = obj["note"]?.stringValue, !note.isEmpty else { return nil }
             body = .vetoPursuit(note: note)
@@ -282,6 +285,7 @@ public struct DeskOp: Sendable, Equatable {
            pursuit.retiredSessions.addingReportingOverflow(attempts.count).overflow { return nil }
         var op = DeskOp(opId: opId, ts: ts, handle: handle, body: body)
         op.workAttempts = attempts
+        op.endingSources = DeskJSON.strings(obj["endingSources"], defaultWhenAbsent: false)
         guard op.toJSON() == value else { return nil }
         return op
     }

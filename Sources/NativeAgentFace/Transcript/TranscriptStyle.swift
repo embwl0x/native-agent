@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `TranscriptStyle.swift` | Layout tokens, the transcript's text zoom and its one scale and font, and `transcriptFont`, the same font for composers and transcript-hosted views |
+// Blueprint: | `TranscriptStyle.swift` | Layout tokens, the transcript's text zoom and its one scale and font, and `transcriptFont`, the same font for composers and transcript-hosted views; `TranscriptInk`, its AppKit inks, its cards' fill and rim `QuietCard`'s |
 
 enum TranscriptMetrics {
     static let column = NativeAgentShellLayout.roomColumn
@@ -22,9 +22,12 @@ enum TranscriptMetrics {
 
 enum TranscriptInk {
     static var userBubble: NSColor { NSColor(NativeAgentShell.softFill) }
-    static var codeFill: NSColor { NSColor(NativeAgentShell.quietFill) }
-    static var trouble: NSColor { NSColor(NativeAgentShell.trouble) }
+    static var codeFill: NSColor { QuietCard.nsFill }
+    static var trouble: NSColor { TranscriptLook.Mac.troubleInk }
     static var hairline: NSColor { NSColor(NativeAgentShell.hairline) }
+    private static var increasedContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
+    static var contrastRim: NSColor? { increasedContrast ? rim : nil }
+    static var rim: NSColor { QuietCard.nsRim(increasedContrast: increasedContrast) }
 }
 
 @MainActor

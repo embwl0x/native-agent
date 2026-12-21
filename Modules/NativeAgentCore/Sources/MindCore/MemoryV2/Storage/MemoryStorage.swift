@@ -33,6 +33,9 @@ public actor MemoryStorage {
     var userMDProjectionID: UUID?
     var projectionsClosed = false
 
+    let presentationRead = LatestRead()
+    var publishPresentation: (@Sendable (SettingsFace.Window) -> Void)?
+    var presentationConnection: UUID?
     let tombstoneRead = LatestRead()
     var tombstoneIndex: TombstoneIndex?
     var recallCache: RecallCache?
@@ -87,9 +90,11 @@ public actor MemoryStorage {
             try Self.requireSemanticIntegrity(in: db)
         }
         let boundedLimit = max(1, memoryLimit)
-        let startupEvictions = try pool.write { db in
+        let startupEvictions = try pool.write { db -> [StoredMemory] in
             let evicted = try Self.pruneMemoriesToBound(in: db, limit: boundedLimit)
             try Self.pruneTerminalProposals(in: db)
+            try Self.arriveDreams(in: db, dataRoot: dataRoot)
+            try Self.arriveEarlierForm(in: db, dataRoot: dataRoot)
             return evicted
         }
         self.dbPool = pool
@@ -104,10 +109,11 @@ public actor MemoryStorage {
     public func insertMemory(
         _ memory: StoredMemory,
         superseding: [SupersedingAcceptance] = []
-    ) async throws -> StoredMemory {
+    ) async throws -> (memory: StoredMemory, superseded: [String]) {
         _ = try MemoryRoot.roots(in: memory.metadata)
         let tombstones = memory.embedding == nil ? tombstoneIndex : try await readTombstoneIndex()
         let (saved, demoted, evicted) = try await dbPool.write { db -> (StoredMemory, [StoredMemory], [StoredMemory]) in
+            var memory = memory
             try Self.requireNotTombstoned(memory, in: db, cached: tombstones)
             try Self.validateTemporalEvidence(memory)
             try Self.requireWritableEpoch(
@@ -115,10 +121,17 @@ public actor MemoryStorage {
                 vector: memory.embedding,
                 epoch: memory.embeddingEpoch
             )
+            let pending = Self.metadataFlag(memory.metadata, Self.pendingAdmissionKey)
+            if pending, !superseding.isEmpty {
+                for review in superseding {
+                    _ = try Self.reviewedSupersessionTarget(review, replacing: memory.id, in: db)
+                }
+                memory.metadata = Self.owingAdmission(memory.metadata, preservingID: true, superseding: superseding)
+            }
             try Self.executeMemoryInsert(memory, in: db)
             var replacement = memory
             let named = Self.namesScope(memory)
-            let demoted = try superseding.map {
+            let demoted = try (pending ? [] : superseding).map {
                 try Self.demoteSuperseded(dataRoot: self.dataRoot, $0, by: &replacement, in: db, namedScope: named)
             }
             let evicted = try Self.pruneMemoriesToBound(
@@ -132,7 +145,7 @@ public actor MemoryStorage {
             return (saved, demoted, evicted)
         }
         await pokeProjectionHooks([saved] + demoted + evicted)
-        return saved
+        return (saved, demoted.map(\.id))
     }
 
     static func executeMemoryInsert(_ memory: StoredMemory, in db: Database, recordCorrection: Bool = true) throws {
@@ -204,6 +217,20 @@ public actor MemoryStorage {
             if let onlyIf, !onlyIf(existing) { return (nil, false, [], []) }
             let prior = existing
             let priorMetadata = existing.metadata
+            if let value = patch.contextTopics {
+                var metadata = priorMetadata?.objectValue ?? [:]
+                let topics = try MemoryCommitArguments.restatedContextTopics(value, kind: metadata["kind"]?.stringValue)
+                let heldTopics = metadata["context_topics"] ?? .array([])
+                let held = try? (MemoryCommitArguments.contextTopics(heldTopics, kind: nil) ?? [])
+                let heldKeys = held.map { Set($0.compactMap { $0.stringValue?.lowercased() }) }
+                if heldKeys != Set(topics.map { $0.lowercased() }) {
+                    if metadata["kind"] == .string("correction"), metadata["lesson"]?.stringValue == nil {
+                        metadata["lesson"] = .string(MemoryRecoveryReadout.lesson(metadata: priorMetadata, text: prior.content))
+                    }
+                    metadata["context_topics"] = topics.isEmpty ? nil : .array(topics.map(JSONValue.string))
+                    existing.metadata = .object(metadata)
+                }
+            }
             let contentChanged = patch.content.map { $0 != existing.content } == true
             if contentChanged, let content = patch.content, let reason = MemoryCandidateQuality.rejectionReason(text: content) {
                 throw MemoryV2Error.rejectedCandidate(reason)
@@ -243,12 +270,14 @@ public actor MemoryStorage {
                 existing.metadata = .object(metadata)
             }
             existing.metadata = try MemorySenseProvenance.preserving(existing: priorMetadata, incoming: existing.metadata)
-            let priorRoots = try MemoryRoot.roots(in: priorMetadata)
-            let roots = try Self.rewrittenRoots(dataRoot: self.dataRoot, prior: priorRoots, patch: patch, contentChanged: contentChanged, context: context)
-            existing.metadata = MemoryRoot.setting(roots, in: existing.metadata)
-            if patch.restating != nil, roots != priorRoots, let first = MemoryRoot.firstKnown(roots)?.at {
-                if !Self.metadataFlag(priorMetadata, Self.explicitValidityKey) { existing.validFrom = first }
-                existing.observedAt = first
+            if patch.contextTopics == nil || patch.restating != nil || contentChanged {
+                let priorRoots = try MemoryRoot.roots(in: priorMetadata)
+                let roots = try Self.rewrittenRoots(dataRoot: self.dataRoot, prior: priorRoots, patch: patch, contentChanged: contentChanged, context: context)
+                existing.metadata = MemoryRoot.setting(roots, in: existing.metadata)
+                if patch.restating != nil, roots != priorRoots, let first = MemoryRoot.firstKnown(roots)?.at {
+                    if !Self.metadataFlag(priorMetadata, Self.explicitValidityKey) { existing.validFrom = first }
+                    existing.observedAt = first
+                }
             }
             let provenance = MemorySenseProvenance.merging(existing: existing.metadata, incoming: turnProvenance)
             if !provenance.isEmpty {
@@ -390,6 +419,7 @@ public actor MemoryStorage {
 
     @discardableResult
     public func deleteMemory(id: String) async throws -> Bool {
+        if PresentationChoice.isMemory(id) { return try forgetPresentation(id: id) }
         let result: (deleted: Bool, rows: [StoredMemory]) = try await dbPool.write { db in
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
                 return (false, [])

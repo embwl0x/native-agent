@@ -7,15 +7,23 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `TurnEngine+EpisodicContext.swift` | Turn-bound continuity for the user; recent acts from records and receipts, an act already delivered here unchanged giving its place; private choices from scratch |
+// Blueprint: | `TurnEngine+EpisodicContext.swift` | Person continuity, lived recall, private choices and recent acts with verified standalone bridge inspections kept out of conversation |
 
 extension TurnEngine {
-    func episodicContext(sessionID: String?, crossSessionRecall: Bool, now: Date,
-                         turn: Turn, rehearsing: Bool) async throws -> (life: String, working: String, acts: Set<String>, shown: [JSONValue]) {
-        guard let root = remPinsDataRoot, let sessionID else {
-            return ("My recent life has no conversation boundary on this turn; no private choice was read.", "", [], [])
-        }
+    typealias EpisodicContext = (life: String, working: String, acts: Set<String>, shown: [JSONValue], through: Date?)
+    typealias EpisodicScope = (root: URL, sessionID: String)
+
+    func episodicScope(_ sessionID: String?) throws -> EpisodicScope? {
+        guard let root = remPinsDataRoot, let sessionID else { return nil }
         guard NativeAgentChatSessionID.isSafePathComponent(sessionID) else { throw CocoaError(.fileReadInvalidFileName) }
+        return (root, sessionID)
+    }
+
+    func episodicContext(scope: EpisodicScope?, crossSessionRecall: Bool, now: Date,
+                         turn: Turn, rehearsing: Bool) async throws -> EpisodicContext {
+        guard let (root, sessionID) = scope else {
+            return ("My recent life has no conversation boundary on this turn; no private choice was read.", "", [], [], nil)
+        }
         let working: String, heldCharacters: Int?
         do {
             let held = try await ChatSessionScratch.workingMemory(dataRoot: root, sessionID: sessionID)
@@ -35,17 +43,17 @@ extension TurnEngine {
         do {
             let life = try await recentLifeContext(root: root, sessionID: sessionID,
                 crossSessionRecall: crossSessionRecall, now: now, heldCharacters: heldCharacters, turn: turn, rehearsing: rehearsing)
-            if rehearsing { return (life.text, working, life.acts, []) }
+            if rehearsing { return (life.text, working, life.acts, [], nil) }
             RepairOwed.settle(root, operation: "context.episodic:" + sessionID,
                 evidence: .init(source: "experiences/experiences.sqlite", id: turn.id))
-            return (life.text, working, life.acts, life.shown)
+            return (life.text, working, life.acts, life.shown, life.through)
         } catch {
             if rehearsing || error is CancellationError { throw error }
             let life = Self.lifeUnavailable(error, root: root, owner: "experiences/experiences.sqlite",
                 operation: "context.episodic:" + sessionID) + " This says nothing about what I did."
             TurnTraceBus.fireFromContext(kind: "context.episodic", sessionId: sessionID,
                 payload: .object(["status": .string("unavailable"), "cause": .string(error.localizedDescription)]), turn: turn)
-            return (life, working, [], [])
+            return (life, working, [], [], nil)
         }
     }
 
@@ -56,24 +64,42 @@ extension TurnEngine {
     }
 
     static func personContinuityAllowed(root: URL, sessionID: String, turn: Turn) throws -> Bool {
-        guard !peerContinuityTurn(turn), let envelope = turn.envelope else { return false }
-        if turn.originPrincipal.hasPrefix("agent:") { return PeerDataTaint.trustedTurn(turn) }
-        switch turn.originPrincipal {
+        if let decided = turn[PersonContinuity.self] { return decided }
+        return try elsewhereAudience(root: root, sessionID: sessionID, turn: turn) == .personContinuity
+    }
+
+    enum ElsewhereAudience { case restrictedPeer, personContinuity, neither }
+
+    static func elsewhereAudience(root: URL, sessionID: String, turn: Turn) throws -> ElsewhereAudience {
+        let principal = turn.originPrincipal
+        let agent = principal.hasPrefix("agent:")
+        if turn.hasUntrustedSteering(requiringTrustedCaller: agent) { return .restrictedPeer }
+        if let decided = turn[PersonContinuity.self] { return decided ? .personContinuity : .neither }
+        guard let envelope = turn.envelope else { return .neither }
+        if agent { return .personContinuity }
+        switch principal {
         case "person":
             if let origin = turn.origin {
-                guard origin.authored != .agent, origin.agent == nil, ["chat", "ios"].contains(origin.surface) else { return false }
+                guard origin.authored != .agent, origin.agent == nil, ["chat", "ios"].contains(origin.surface) else { return .neither }
             }
-            guard envelope.agent == nil else { return false }
-            return ["chat", "ios"].contains(envelope.surface) || TurnRunner.isUsersTurn(
+            guard envelope.agent == nil else { return .neither }
+            let user = ["chat", "ios"].contains(envelope.surface) || TurnRunner.isUsersTurn(
                 surface: envelope.surface, sessionId: sessionID, dataRoot: root, turn: turn)
+            return user ? .personContinuity : .neither
         case "self":
-            if !turn.steeringStamp().isEmpty { return true }
+            if !turn.steeringStamp().isEmpty || sessionID == Attention.stream { return .personContinuity }
             guard let row = try SessionConversation.checkedRow(sessionID, dataRoot: root),
                   SessionConversation(rows: [row]).kind(sessionID)?.isPersonConversation == true,
-                  let source = row["source"]?.stringValue else { return false }
-            return ["app", "ios"].contains(source)
-        default: return false
+                  let source = row["source"]?.stringValue else { return .neither }
+            return ["app", "ios"].contains(source) ? .personContinuity : .neither
+        default: return .neither
         }
+    }
+
+    static func livedRecallAllowed(root: URL, sessionID: String?, turn: Turn) throws -> Bool {
+        guard let sessionID, !turn.originPrincipal.hasPrefix("agent:"), turn.workingHelper == nil,
+              try !SessionConversation.checkedIsHelper(sessionID, dataRoot: root) else { return false }
+        return try personContinuityAllowed(root: root, sessionID: sessionID, turn: turn)
     }
 
     static func peerContinuityTurn(_ turn: Turn) -> Bool {
@@ -84,19 +110,20 @@ extension TurnEngine {
 
     private func recentLifeContext(root: URL, sessionID: String,
                            crossSessionRecall: Bool, now: Date, heldCharacters: Int?, turn: Turn, rehearsing: Bool) async throws
-        -> (text: String, acts: Set<String>, shown: [JSONValue]) {
+        -> (text: String, acts: Set<String>, shown: [JSONValue], through: Date?) {
         let across = try crossSessionRecall && Self.personContinuityAllowed(root: root, sessionID: sessionID, turn: turn)
         let ownMind = sessionID == Attention.stream && turn.originPrincipal == "self" && !Self.peerContinuityTurn(turn)
+        let standalone = across && (turn.originPrincipal == "person" || ownMind)
         let store = ExperienceStore.at(root)
         let started = DispatchTime.now().uptimeNanoseconds
         func elapsedMs() -> Int64 { Int64((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000) }
-        let since = try await store.lastSpoken(in: sessionID, through: now, readOnly: rehearsing)
+        let since = try await store.lastSpoken(in: sessionID, through: now, readOnly: rehearsing, forRecentActs: true)
         let sinceMs = elapsedMs()
         let recent = try await store.recentLife(after: since, through: now, limit: 96, readOnly: rehearsing)
-        if rehearsing { return ("", [], []) }
+        if rehearsing { return ("", [], [], nil) }
         let recentMs = elapsedMs()
         let acted = recent.filter { experience in
-            guard let outcome = experience.outcome else { return false }
+            guard let outcome = experience.outcome, !experience.cause.contains(where: turn[SessionStrand.Taken.self].contains) else { return false }
             return !(outcome.status == "ok" && outcome.effects == .some(.none))
         }
         let subjects = Array(Set(acted.prefix(lifeCandidates).flatMap(\.cause)))
@@ -122,13 +149,13 @@ extension TurnEngine {
             let event = receipts[experience.id]
             do {
                 let scope = try await Self.lifeScope(experience, event: event, sessionID: sessionID,
-                    includePersonActs: across, includeMindActs: ownMind, store: store)
+                    includePersonActs: across, includeMindActs: ownMind, includeStandalone: standalone, store: store)
                 guard scope.included else { continue }
                 let disclose = scope.local || experience.kind != .act || AgentScreen.disclosesRecentLifeWords(experience)
                 var standing: (words: String, represented: Set<String>)?
                 do {
                     standing = try await Self.standingChanges(experience, children: children, recent: byID, receipts: receipts,
-                        sessionID: sessionID, includePersonActs: across, includeMindActs: ownMind, store: store)
+                        sessionID: sessionID, includePersonActs: across, includeMindActs: ownMind, includeStandalone: standalone, store: store)
                 } catch {
                     if error is CancellationError { throw error }
                     gaps.append("what still stands inside " + experience.id + " is unreadable: " + error.localizedDescription)
@@ -153,8 +180,8 @@ extension TurnEngine {
                 gaps.append(error.localizedDescription)
             }
         }
-        let heading = since.map { "Since my last reply (\(local($0))), newest first:" }
-            ?? "My newest recorded acts (no earlier delivered reply is established here):"
+        let heading = since.map { "My acts since \(local($0)), newest first:" }
+            ?? "My newest recorded acts:"
         var parts = lines.isEmpty ? [] : [heading] + lines
         if recent.count == 96 {
             parts.append("This is the newest bounded slice of the record; earlier acts may remain outside it.")
@@ -168,7 +195,7 @@ extension TurnEngine {
             "unavailable_count": .int(Int64(gaps.count)), "working_memory_characters": heldCharacters.map { .int(Int64($0)) } ?? .null,
             "since_ms": .int(sinceMs), "recent_ms": .int(recentMs), "total_ms": .int(elapsedMs())
         ]), turn: turn)
-        return (parts.joined(separator: "\n"), Set(ids).union(represented), shown)
+        return (parts.joined(separator: "\n"), Set(ids).union(represented), shown, gaps.isEmpty ? now : since)
     }
 
     static func lifeDelivered(in prior: [HistoryChatMessage], sessionID: String) -> Set<String> {
@@ -185,8 +212,24 @@ extension TurnEngine {
 
     private static func lifeDelivery(id: String, digest: String) -> String { digest + " " + id }
 
+    private static func bridgeInspection(_ act: Experience, event: TurnTraceEvent?) -> Bool {
+        guard act.kind == .act, act.claims.isEmpty, act.owes.isEmpty, act.addressedTo.isEmpty,
+              let outcome = act.outcome, let event, event.sessionId == nil, event.threadId == nil,
+              event.destinationId?.isEmpty == false, act.cause == [event.turnId],
+              act.evidence.contains(.init(source: "detail", id: act.id)),
+              let fields = event.payload.objectValue, fields["parentId"] == nil,
+              let receipt = fields["receipt"]?.objectValue, receipt["id"] == .string(act.id),
+              receipt["action"] == .string(outcome.domain), receipt["status"] == .string(outcome.status),
+              let result = receipt["resultReceipt"]?.objectValue else { return false }
+        if outcome.effects == .some(.none) {
+            return outcome.status == "failed" && receipt["resultClass"] == .string("refused") && result["effects"] == .string("none")
+        }
+        return outcome.status == "ok" && outcome.effects == nil && result["effects"] == nil && receipt["resultClass"] == .string("succeeded")
+            && result["read_only"] == .bool(true) && AppActionBinding.declaredBinding(outcome.domain)?.read == true
+    }
+
     static func lifeScope(_ experience: Experience, event: TurnTraceEvent?, sessionID: String,
-                          includePersonActs: Bool, includeMindActs: Bool, store: ExperienceStore) async throws
+                          includePersonActs: Bool, includeMindActs: Bool, includeStandalone: Bool, store: ExperienceStore) async throws
         -> (included: Bool, local: Bool) {
         var conversations: Set<String> = []
         if let source = event?.sessionId {
@@ -211,6 +254,8 @@ extension TurnEngine {
                 visiting.insert(current.id)
                 pending.append(.leave(current.id))
                 forPerson = forPerson || current.addressedTo.contains(ForPerson.person)
+                if includeStandalone, current.kind == .heard, current.evidence.contains(.init(source: "bridge.tool", id: current.id)),
+                   !bridgeInspection(experience, event: event) { forPerson = true }
                 for destination in current.addressedTo where destination.hasPrefix("conversation:") {
                     conversations.insert(String(destination.dropFirst("conversation:".count)))
                 }
@@ -223,6 +268,8 @@ extension TurnEngine {
                 guard includePersonActs || conversations.allSatisfy({ $0 == sessionID }) else { return (false, false) }
                 for cause in current.cause {
                     guard let parent = try await store.experience(cause) else {
+                        if current.id == experience.id, event?.surface == AgentBridgeSurface.id,
+                           bridgeInspection(experience, event: event) { continue }
                         throw ToolFailureError("The life record has not recorded cause \(cause).", effects: .none)
                     }
                     pending.append(.enter(parent))
@@ -244,7 +291,7 @@ extension TurnEngine {
                 || receipt?["resultClass"] == .string("preview") { return (nil, []) }
             let result = receipt?["resultReceipt"]?.objectValue
             let readOnly = AppActionBinding.declaredBinding(outcome.domain)?.read == true || result?["read_only"] == .bool(true)
-            if readOnly, receipt?["resultClass"] == .string("succeeded") { return (nil, []) }
+            if readOnly, receipt?["resultClass"] == .string("succeeded"), outcome.effects != .occurred, outcome.effects != .unknown { return (nil, []) }
         }
         let effects = ([outcome.effects.map { "effects \($0.rawValue)" } ?? "effects unrecorded"] + [standing].compactMap { $0 }).joined(separator: "; ")
         guard disclose else { return ("\(lifeLine(outcome.domain)) — \(lifeLine(outcome.status)); \(effects)", []) }
@@ -308,3 +355,4 @@ extension TurnEngine {
 }
 
 package enum LifeDeliveredHere: NativeAgentCore.TurnPart { package static let unset: Set<String>? = nil }
+package enum PersonContinuity: NativeAgentCore.TurnPart { package static let unset: Bool? = nil }

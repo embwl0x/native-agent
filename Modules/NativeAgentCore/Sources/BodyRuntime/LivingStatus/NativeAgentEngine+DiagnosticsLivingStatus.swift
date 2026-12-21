@@ -1,5 +1,4 @@
-import SenseCore
-// Blueprint: | `NativeAgentEngine+DiagnosticsLivingStatus.swift` | Attach diagnostics and face observations to living status |
+// Blueprint: | `NativeAgentEngine+DiagnosticsLivingStatus.swift` | Refresh diagnostics from published Desk revisions, cognition and file changes |
 
 extension NativeAgentEngine {
     public func refreshDiagnosticsLivingStatus() async {
@@ -10,7 +9,9 @@ extension NativeAgentEngine {
         async let files: Void = LivingStatusFileWatch.observe(dataRoot: dataRoot, availabilityDidChange: { [self] in
             await cognitionView.livingStatus.watchAvailability($0)
         }, refresh: { [self] in await refreshDiagnosticsLivingStatus() })
-        async let matters: Void = observeLivingStatusMatters()
+        async let board: Void = EngineFaceProjection.watch(read: { [desk] in (desk.page.id, desk.liveUpdateError) }) { [self] _ in
+            await cognitionView.livingStatus.refresh(view: cognitionView, desk: desk, deskOnly: true)
+        }
         async let faces: Void = observeLivingStatusFace()
         let changes = await cognitionView.changes()
         await refreshDiagnosticsLivingStatus()
@@ -20,7 +21,7 @@ extension NativeAgentEngine {
             await refreshDiagnosticsLivingStatus()
         }
         await files
-        await matters
+        await board
         await faces
     }
 
@@ -28,13 +29,6 @@ extension NativeAgentEngine {
         for await _ in await cognitionView.livingStatus.changes() {
             guard !Task.isCancelled else { return }
             await pages.refresh(page: "diagnostics")
-        }
-    }
-
-    private func observeLivingStatusMatters() async {
-        for await _ in await ForPerson.at(dataRoot).changes() {
-            guard !Task.isCancelled else { return }
-            await refreshDiagnosticsLivingStatus()
         }
     }
 }

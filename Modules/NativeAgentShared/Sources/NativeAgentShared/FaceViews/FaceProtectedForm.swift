@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
-// Blueprint: | `FaceProtectedForm.swift` | Transient secret fields use named native receivers outside page edits and retained operations |
+// Blueprint: | `FaceProtectedForm.swift` | Transient secret fields use named native receivers outside page edits and retained operations; a host may draw the form's actions and its close through a `FaceProtectedFormHandle` while the secret still travels only through the form, and that close waits while a write is in flight or unconfirmed |
 
 public struct FaceProtectedSubmission {
     public let submission: FaceActSubmission
@@ -98,11 +98,24 @@ public enum FaceSecretReceiver: Equatable, Sendable {
     func clear() { values.removeAll(); revisions.removeAll(); reads.removeAll(); generation = UUID(); lifetime = UUID() }
 }
 
+@MainActor @Observable public final class FaceProtectedFormHandle {
+    public internal(set) var holdsEntry = false
+    @ObservationIgnored var submit: (@MainActor (String) -> Void)?
+    @ObservationIgnored var close: (@MainActor () -> Void)?
+
+    public init() {}
+
+    public var attached: Bool { submit != nil }
+    public func run(_ action: String) { submit?(action) }
+    public func requestClose() { close?() }
+}
+
 @MainActor struct FaceSecretFormContext {
     let receiver: FaceSecretReceiver
     let entry: FaceSecretEntry
     let perform: (FaceProtectedSubmission) async -> FaceActOutcome
     let validationFree: Set<String>
+    var hostsActions = false
 
     func admits(_ block: PartFace.Block) -> Bool {
         block.protected == true && block.receiver == receiver.name && block.doors == ["mac"]
@@ -201,42 +214,69 @@ public struct FaceProtectedForm: View {
     private let validationFree: Set<String>
     private let opening: (String) -> Void
     private let closing: (() -> Void)?
+    private let handle: FaceProtectedFormHandle?
     @State private var entry = FaceSecretEntry()
     @State private var discarding = false
 
     public init(face: PartFace, receiver: FaceSecretReceiver, session: FacePageSession,
                 validationFree: Set<String> = [], close: (() -> Void)? = nil, open: @escaping (String) -> Void = { _ in },
+                handle: FaceProtectedFormHandle? = nil,
                 perform: @escaping (FaceProtectedSubmission) async -> FaceActOutcome) {
         self.face = face; self.receiver = receiver; self.session = session; self.validationFree = validationFree; self.perform = perform
         opening = open
         closing = close
+        self.handle = handle
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             FaceView(face: face, door: readingDoor, session: session)
-            if let closing {
+            if let closing, handle == nil {
                 Button("Done") {
                     if hasSecret { discarding = true } else { closing() }
                 }.disabled(pending)
             }
         }
-            .environment(\.faceSecretForm, FaceSecretFormContext(receiver: receiver, entry: entry, perform: perform, validationFree: validationFree))
+            .environment(\.faceSecretForm, context)
             .interactiveDismissDisabled(closing != nil && (hasSecret || pending))
             .confirmationDialog("Close without saving the entry?", isPresented: $discarding, titleVisibility: .visible) {
-                Button("Discard entry", role: .destructive) { closing?() }
+                Button("Discard entry", role: .destructive) { closing?() }.disabled(handle != nil && pending)
                 Button("Keep editing", role: .cancel) {}
             }
-            .onAppear { entry.mounted = true }
+            .onAppear { entry.mounted = true; attach() }
             .onDisappear {
                 for block in face.sections.compactMap(\.block) { session.cancel(.init(section: "face:" + block.key, row: block.key, block: true)) }
                 entry.mounted = false; entry.clear()
+                handle?.submit = nil; handle?.close = nil; handle?.holdsEntry = false
             }
+            .onChange(of: face) { attach() }
+            .onChange(of: entry.values) { handle?.holdsEntry = hasSecret }
             .onChange(of: face.sections.compactMap { $0.block?.key }) { old, _ in
                 for key in old { session.cancel(.init(section: "face:" + key, row: key, block: true)) }
                 entry.clear()
             }
             .onChange(of: face.sections.flatMap { ($0.block?.fields ?? []).filter { $0.kind == "secret" }.map(\.id) }) { entry.clear() }
+    }
+    private var context: FaceSecretFormContext {
+        FaceSecretFormContext(receiver: receiver, entry: entry, perform: perform, validationFree: validationFree, hostsActions: handle != nil)
+    }
+    private func attach() {
+        guard let handle else { return }
+        let context = self.context, face = self.face, session = self.session, closing = self.closing, entry = self.entry
+        let discarding = $discarding
+        handle.holdsEntry = hasSecret
+        handle.submit = { id in
+            for section in face.sections {
+                guard let block = section.block, let action = block.submit?.first(where: { $0.id == id }) else { continue }
+                guard FaceView.door == "mac", context.admits(block) else { return }
+                context.submit(block, section: FaceView.drawnID(section, scope: "face"), action: action, session: session)
+                return
+            }
+        }
+        handle.close = {
+            guard !session.operations.values.contains(where: { $0.outcome == nil || $0.checking || $0.outcome?.unresolved == true }) else { return }
+            if entry.values.values.contains(where: { !$0.isEmpty }) { discarding.wrappedValue = true } else { closing?() }
+        }
     }
     private var hasSecret: Bool { entry.values.values.contains { !$0.isEmpty } }
     private var pending: Bool { session.operations.values.contains { $0.outcome == nil || $0.checking } }

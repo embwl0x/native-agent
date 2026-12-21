@@ -6,11 +6,11 @@ import DeskCore
 import PersistenceCore
 import NativeAgentShared
 import Synchronization
-// Blueprint: | `AgentScreen+WorldChanges.swift` | Mark, compare and acknowledge seen world evidence |
+// Blueprint: | `AgentScreen+WorldChanges.swift` | Mark, compare and acknowledge world evidence, excluding Desk and full Home marks from both sides of the automatic glance |
 
 extension AgentScreen {
 
-    struct Mark: Codable, Equatable {
+    struct Mark: Codable, Equatable, Sendable {
         var fp: String
         var line: String
         var new: String = ""
@@ -21,7 +21,7 @@ extension AgentScreen {
         private enum CodingKeys: String, CodingKey { case fp, line, new, gone, at }
     }
 
-    struct Seen: Codable {
+    struct Seen: Codable, Sendable {
         static let form = 1
         var at: Double
         var marks: [String: Mark]
@@ -30,8 +30,15 @@ extension AgentScreen {
         private enum CodingKeys: String, CodingKey { case at, marks, form }
     }
 
+    static func glanceChanges(workspace: WorkspaceOperation, _ world: AgentWorld, dataRoot: URL, person: String, now: Date,
+                              since seen: Seen?, excluding scope: String?) throws -> [Change] {
+        var marks = try worldMarks(workspace: workspace, world, dataRoot: dataRoot, person: person, now: now, includeDesk: false)
+        try preserveUnreadMarks(&marks, seen: seen, world: world, workspace: workspace, dataRoot: dataRoot, includeDesk: false)
+        return changes(since: seen, now: marks, excluding: scope, includeClosures: false)
+    }
+
     static func worldMarks(workspace: WorkspaceOperation, _ world: AgentWorld, dataRoot: URL, person: String, now: Date,
-        currentOnly: Bool = false) throws -> [String: Mark] {
+        currentOnly: Bool = false, includeDesk: Bool = true) throws -> [String: Mark] {
         var marks: [String: Mark] = [:]
         func current(_ parts: String...) -> Bool { !currentOnly || parts.allSatisfy { !world.pending.contains($0) && !world.unread.contains($0) } }
         try withNames(workspace: workspace, dataRoot) { book in
@@ -82,7 +89,7 @@ extension AgentScreen {
                                    at: (running ? now : entry?.runAt ?? .distantPast).timeIntervalSince1970, waits: waits, what: what)
             }
         }
-        if let desk = world.desk, current("desk") {
+        if includeDesk, let desk = world.desk, current("desk") {
             for item in desk.items where item.parent == nil || OwnerAttentionPolicy.waitsOnOwner(item) {
                 let name = "desk." + item.alias
                 let waits = OwnerAttentionPolicy.waitsOnOwner(item)
@@ -135,7 +142,7 @@ extension AgentScreen {
         var what: String
     }
 
-    static func changes(since seen: Seen?, now marks: [String: Mark], excluding scope: String?) -> [Change] {
+    static func changes(since seen: Seen?, now marks: [String: Mark], excluding scope: String?, includeClosures: Bool = true) -> [Change] {
         guard let seen, seen.problem == nil, seen.form == Seen.form else { return [] }
         var found: [String: Change] = [:]
         func add(_ name: String, _ line: String, _ at: Double, waits: Bool, what: String) {
@@ -150,7 +157,9 @@ extension AgentScreen {
             }
             if old.fp != mark.fp { add(name, mark.line, mark.at, waits: mark.waits, what: mark.what) }
         }
-        for (name, old) in seen.marks where marks[name] == nil { add(name, old.gone, seen.at, waits: false, what: "closed") }
+        if includeClosures {
+            for (name, old) in seen.marks where marks[name] == nil { add(name, old.gone, seen.at, waits: false, what: "closed") }
+        }
         return found.values.sorted { ($0.waits ? 1 : 0, $0.at, $0.line) > ($1.waits ? 1 : 0, $1.at, $1.line) }
     }
 
@@ -189,14 +198,19 @@ extension AgentScreen {
     }
 
     static func preserveUnreadMarks(_ marks: inout [String: Mark], seen: Seen?, world: AgentWorld,
-                                    workspace: WorkspaceOperation, dataRoot: URL) throws {
+                                    workspace: WorkspaceOperation, dataRoot: URL, includeDesk: Bool = true) throws {
         guard !world.unread.isEmpty, let seen else { return }
-        let helpers = world.unread.contains("running helpers")
-            ? try withNames(workspace: workspace, dataRoot) { book in
+        if world.unread.contains("running helpers") {
+            let helpers = try withNames(workspace: workspace, dataRoot) { book in
                 Set(world.bots.map { book.slug(id: "bot:" + $0.id.uuidString, name: $0.name) })
-            } : []
-        for (name, mark) in seen.marks where helpers.contains(name)
-            || marks[name] == nil && world.unread.contains("desk") && name.hasPrefix("desk.") { marks[name] = mark }
+            }
+            for name in helpers {
+                if let mark = seen.marks[name] { marks[name] = mark }
+            }
+        }
+        if includeDesk, world.unread.contains("desk") {
+            for (name, mark) in seen.marks where name.hasPrefix("desk.") && marks[name] == nil { marks[name] = mark }
+        }
     }
 
     private static func seenURL(_ dataRoot: URL) -> URL { dataRoot.appendingPathComponent("her_screen/last_seen.json") }
@@ -235,13 +249,15 @@ extension AgentScreen {
         AgentMemo.shared.seenLock.withLock { _ in
             let previous = readSeen(url)
             guard previous?.problem == nil else { return }
+            let workOnly = names?.isEmpty == false && names?.allSatisfy { $0.hasPrefix("work:") } == true
+            if workOnly, let previous, previous.form != Seen.form { return }
             var seen: Seen
             if let names, previous == nil || previous?.form == Seen.form {
                 var saved = previous ?? Seen(at: now.timeIntervalSince1970, marks: [:])
                 for name in names where (saved.marks[name]?.at ?? -.infinity) <= (marks[name]?.at ?? now.timeIntervalSince1970) {
                     saved.marks[name] = marks[name]
                 }
-                saved.at = max(saved.at, now.timeIntervalSince1970)
+                if !workOnly { saved.at = max(saved.at, now.timeIntervalSince1970) }
                 seen = saved
             } else { seen = Seen(at: now.timeIntervalSince1970, marks: marks) }
             do { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(seen), to: url) }
@@ -269,9 +285,11 @@ extension AgentScreen {
         }
     }
 
-    static func markRoomSeen(workspace: WorkspaceOperation, _ location: AgentWorkspaceLocation, dataRoot: URL, shown: String,
+    static func markRoomSeen(workspace: WorkspaceOperation, _ location: AgentWorkspaceLocation, dataRoot: URL, scope: String, shown: String,
                              observation: (world: AgentWorld, at: Date, health: Set<String>)? = nil) async {
         do {
+            if case .area("ongoing") = location { return }
+            if WorkAudience(workspace, scope: scope, root: dataRoot).limited { return }
             if observation == nil, case .record("agent_read", let input, _) = location,
                case .string(let agent)? = input["agent"] {
                 guard agent.lowercased().hasPrefix("bot:"),
@@ -302,7 +320,6 @@ extension AgentScreen {
             case .record("chat_conversations", let input, _):
                 guard case .string(let id)? = input["conversation_session_id"] else { return }
                 names.insert("chat:" + id)
-            case .area("ongoing"): names = Set(marks.keys.filter { $0.hasPrefix("desk.") })
             case .area("helpers"):
                 names = try withNames(workspace: workspace, dataRoot) { book in Set(world.bots.map { book.slug(id: "bot:" + $0.id.uuidString,
                     name: $0.name) }) }

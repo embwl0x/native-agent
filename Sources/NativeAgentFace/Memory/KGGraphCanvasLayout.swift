@@ -1,12 +1,21 @@
 import CoreGraphics
 import Foundation
 import NativeAgentShared
-// Blueprint: | `KGGraphCanvasLayout.swift` | Checked graph admission, label placement and geometry |
+// Blueprint: | `KGGraphCanvasLayout.swift` | Checked graph admission, labels past 18 characters cut at the last word break 8 or more characters in, else at 18, the kinds drawn in catalog order, label placement and geometry |
 
 enum KGGraphCanvasLayout {
     static func compactLabel(_ name: String) -> String {
         let normalized = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return normalized.count > 18 ? String(normalized.prefix(18)) + "…" : normalized
+        guard normalized.count > 18 else { return normalized }
+        let cut = normalized.prefix(18)
+        let words = cut.lastIndex(of: " ").map { cut[..<$0] } ?? cut
+        return String(words.count >= 8 ? words : cut) + "…"
+    }
+
+    static func kinds(_ entities: [FaceGraphEntity]) -> [String] {
+        let present = Set(entities.map(\.kind))
+        let known = KnowledgeGraphFilterCatalog.selectableKinds.filter(present.contains)
+        return known + present.subtracting(known).sorted()
     }
 
     static func labelFrames(

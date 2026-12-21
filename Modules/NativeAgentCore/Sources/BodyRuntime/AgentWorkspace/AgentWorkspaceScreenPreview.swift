@@ -29,7 +29,7 @@ package enum AgentWorkspaceScreenPreview {
         catch { return "Conversation ownership unavailable: \(error.localizedDescription). Repair the saved session index before reading this room." }
         let workspace = workspace.preview()
         let now = Date()
-        async let parts = AppActions.parts("", pages: pages, dataRoot: dataRoot, turn: workspace.turn)
+        async let parts = AppActions.parts(nil, pages: pages, dataRoot: dataRoot, turn: workspace.turn)
         let home = await AgentScreen.renderGlance(workspace: workspace, dataRoot: dataRoot, scope: scope.isEmpty ? nil : scope, now: now)
         return await [home, parts.text].compactMap { $0 }.joined(separator: "\n")
     }

@@ -439,7 +439,7 @@ public struct DesktopChatRoute: Sendable {
                     return await uncertain(covered.detail + " Return was posted; submission is unconfirmed. Nothing was resent.",
                         send: send, confirmed: confirmed)
                 }
-                if covered.code == "human_takeover", !pressedReturn, !stopped { return await heldForMac(covered.detail, send: send, turn: turn) }
+                if covered.code == "human_takeover" || covered.code == "user_active", !pressedReturn, !stopped { return await heldForMac(covered.detail, send: send, turn: turn) }
                 return .object(["status": .string("unavailable"), "sent": .bool(false), "completed": .bool(false), "detail": .string(
                     covered.detail + " Nothing was sent.")])
             }

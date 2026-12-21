@@ -33,7 +33,7 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
         }
     }
 
-    public var heightChanged: (_ blockID: String) -> Void = { _ in }
+    public var sizesChanged: (_ blockIDs: Set<String>) -> Void = { _ in }
     public private(set) var columnWidth: CGFloat = 0
     private var entries: [String: Entry] = [:]
     private var pending: Set<String> = []
@@ -104,7 +104,7 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
         pending.subtract(blockIDs)
     }
 
-    public func place(_ frames: [String: CGRect], in textView: TranscriptPlatformView) {
+    public func place(_ frames: [String: CGRect], in textView: TranscriptPlatformView, below top: TranscriptPlatformView? = nil) {
         for (blockID, entry) in entries {
 #if canImport(AppKit)
             let view = entry.host.view
@@ -117,7 +117,8 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
             }
             if view.superview !== textView {
 #if canImport(AppKit)
-                textView.addSubview(view)
+                if let top, top.superview === textView { textView.addSubview(view, positioned: .below, relativeTo: top) }
+                else { textView.addSubview(view) }
 #else
                 if let parent = Self.viewController(of: textView), entry.host.parent !== parent {
                     entry.host.willMove(toParent: nil)
@@ -158,10 +159,11 @@ open class TranscriptAttachmentHosts<Box: AnyObject, Root: View> {
         measureScheduled = false
         let blockIDs = pending
         pending = []
-        for blockID in blockIDs {
-            guard let entry = entries[blockID], measure(entry) else { continue }
-            heightChanged(blockID)
+        let changed = blockIDs.filter { blockID in
+            guard let entry = entries[blockID] else { return false }
+            return measure(entry)
         }
+        if !changed.isEmpty { sizesChanged(changed) }
     }
 
     @discardableResult

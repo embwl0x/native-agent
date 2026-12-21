@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import ImageIO
 import CoreMedia
 import SenseCore
 import NativeAgentCore
@@ -8,20 +7,6 @@ import PersistenceCore
 import ScreenCaptureKit
 import Synchronization
 // Blueprint: | `VisionImageGeometry.swift` | Owned bitmaps and geometry-preserving crops; failed requested crops remain unavailable |
-
-public enum VisionImageDecoder {
-    public static func decode(_ data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let lazy = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        guard let context = CGContext(
-            data: nil, width: lazy.width, height: lazy.height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        context.draw(lazy, in: CGRect(x: 0, y: 0, width: lazy.width, height: lazy.height))
-        return context.makeImage()
-    }
-}
 
 public struct VisionImageCrop {
     public let image: CGImage

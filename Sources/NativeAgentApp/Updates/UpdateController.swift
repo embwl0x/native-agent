@@ -148,7 +148,18 @@ final class UpdateController: NSObject {
                 ? "NativeAgent checks the signed release feed automatically. You can also check manually."
                 : "Automatic update checks are off. You can still check the signed release feed manually."
         }
-        return unavailability.detail
+        return pageWords(for: unavailability)
+    }
+
+    static func pageWords(for unavailability: Unavailability) -> String {
+        switch unavailability {
+        case .feedNotPublished:
+            "This copy has nowhere to look for new versions, so I can't update myself. "
+                + "To get a newer version, download the latest release and drag it to Applications."
+        case .notConfigured:
+            "This copy of me was built from source, so I can't update myself. "
+                + "To get a newer version, download the latest release and drag it to Applications."
+        }
     }
 
     func checkForUpdates() {
@@ -256,7 +267,7 @@ final class UpdateController: NSObject {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = reason.message
-        alert.informativeText = "NativeAgent \(version)\n\n\(reason.detail)"
+        alert.informativeText = "NativeAgent \(version)\n\n\(Self.pageWords(for: reason))"
         alert.addButton(withTitle: "OK")
         if releaseURL != nil { alert.addButton(withTitle: "Open Releases") }
 

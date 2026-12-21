@@ -25,7 +25,7 @@ extension MindMemoryJudgment {
 
     static func parseInterpretation(_ fields: [String: JSONValue], request: MemoryManagerRequest,
                                             context: AfterTurnContext?, evidence: DigestEvidence, personWords: String,
-                                            acts: [MemoryManagerAct], factsEnabled: Bool, route: JudgmentRoute) throws -> AfterTurnInterpretation {
+                                            factsEnabled: Bool, route: JudgmentRoute) throws -> AfterTurnInterpretation {
         func failed(_ reason: AfterTurnMemoryFailure.Reason, _ complaint: String) -> AfterTurnMemoryFailure {
             route.failed(reason, recovery: complaint)
         }
@@ -106,11 +106,17 @@ extension MindMemoryJudgment {
                         throw failed(.invalidMemories, "A care wake or settlement-only digest must leave promises empty.")
                     }
                     var promises: [MemoryManagerPromise] = []
+                    var manners: [String] = []
                     if allowsPromises {
-                        do { promises = try MemoryManagerPromise.parse(object["promises"], reply: reply) }
-                        catch { throw route.failed(.invalidMemories, recovery: "Invalid promises section: \(error)") }
+                        do {
+                            let parsed = try MemoryManagerPromise.parse(object["promises"], reply: reply, request: request,
+                                partial: evidence.partial)
+                            promises = parsed.promises
+                            manners = parsed.manners
+                        } catch { throw route.failed(.invalidMemories, recovery: "Invalid promises section: \(error)") }
                     }
                     judgment.promises = promises
+                    judgment.manners = manners.isEmpty ? nil : manners
                 case .settled:
                     guard let rows = object["settled"] as? [[String: Any]] else {
                         throw route.failed(.missingSections, recovery: "settled must be an array of evidence-backed outcomes.")
@@ -127,28 +133,21 @@ extension MindMemoryJudgment {
                             careFaults.append("a settlement lacked a shown open moment id, done or let_go, a reason or its evidence and was left out")
                             continue
                         }
-                        let evidence: MemoryManagerSettlement.Evidence
+                        let proof: MemoryManagerSettlement.Evidence
                         switch row["basis"] as? String {
                         case "person_words":
                             guard personWords.contains(source), row["act_id"] == nil else {
                                 careFaults.append("a settlement by the user's words did not quote them exactly and was left out")
                                 continue
                             }
-                            evidence = .personWords(source)
+                            proof = .personWords(source)
                         case "act":
                             guard outcome == .done, let actID = row["act_id"] as? String,
-                                  let act = acts.first(where: { $0.id == actID }), act.contains(source) else {
+                                  MemoryManagerAct.quoted(source, by: actID, in: request.completedActs, reply: reply) else {
                                 careFaults.append("a settlement by an act did not quote a shown completed act and was left out")
                                 continue
                             }
-                            evidence = .act(id: actID, source: source)
-                            let result = act.record.objectValue?["result"]?.stringValue ?? ""
-                            TurnTraceBus.fire(TurnTraceEvent(turnId: TurnTraceContext.turnId ?? "unknown", kind: "memory.settled.act",
-                                sessionId: nil, surface: route.surface, payload: .object([
-                                "action": act.record.objectValue?["action"] ?? .null, "acts": .int(Int64(acts.count)),
-                                "resultCharacters": .int(Int64(result.count)), "quoteCharacters": .int(Int64(source.count)),
-                                "quoteAt": result.range(of: source).map { .int(Int64(result.distance(from: result.startIndex, to: $0.lowerBound))) } ?? .null,
-                            ]), turn: nil))
+                            proof = .act(id: actID, source: source)
                         case "reply":
                             guard outcome == .done, request.replyDelivered, row["act_id"] == nil,
                                   MemoryManagerPromise.quoted(source, in: reply),
@@ -156,12 +155,12 @@ extension MindMemoryJudgment {
                                 careFaults.append("a settlement by the reply did not quote a delivered reply for a moment that ends once and was left out")
                                 continue
                             }
-                            evidence = .reply(source)
+                            proof = .reply(source)
                         default:
                             careFaults.append("a settlement named no known basis and was left out")
                             continue
                         }
-                        settled.append(MemoryManagerSettlement(id: id, updatedAt: item.updatedAt, outcome: outcome, evidence: evidence, reason: reason))
+                        settled.append(MemoryManagerSettlement(id: id, updatedAt: item.updatedAt, outcome: outcome, evidence: proof, reason: reason))
                     }
                     judgment.settled = settled
                 case .memories:
@@ -177,7 +176,8 @@ extension MindMemoryJudgment {
                         catch { throw route.failed(.invalidMemories, recovery: String(describing: error)) }
                         memories = memories.filter { memory in
                             guard memory.action != .skip else { return true }
-                            if memory.action == .update, memory.updatesId.map(evidence.shownMemoryIDs.contains) != true {
+                            if memory.action == .update || memory.action == .extend,
+                               memory.updatesId.map(evidence.shownMemoryIDs.contains) != true {
                                 memoryFaults.append("a memory update named no shown memory and was left out")
                                 return false
                             }

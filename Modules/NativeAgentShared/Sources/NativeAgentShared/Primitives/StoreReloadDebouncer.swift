@@ -7,7 +7,6 @@ public actor StoreReloadDebouncer {
         private var generation: UInt64 = 0
         private var pending: Task<Void, Never>?
         public init() {}
-        public var isPending: Bool { pending != nil }
 
         public mutating func schedule(delay: Duration, fire: @escaping @Sendable (UInt64) async -> Void) {
             cancel()
@@ -24,13 +23,10 @@ public actor StoreReloadDebouncer {
             return true
         }
 
-        @discardableResult
-        public mutating func cancel() -> Task<Void, Never>? {
+        public mutating func cancel() {
             generation &+= 1
-            let task = pending
+            pending?.cancel()
             pending = nil
-            task?.cancel()
-            return task
         }
     }
 

@@ -95,11 +95,8 @@ extension AppToolExecutor {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let defaultRoot = PersistenceCore.defaultDataRoot()
         let isDefaultRoot = root == defaultRoot
-        func candidate(in dataRoot: URL) throws -> AppAction? {
-            try AppActions.action(key, dataRoot: dataRoot, turn: turn) ?? AppActions.pagePrefixedAction(key, dataRoot: dataRoot, turn: turn)
-        }
-        guard let action = try candidate(in: root) else {
-            guard !isDefaultRoot, try candidate(in: defaultRoot) != nil else { return nil }
+        guard let action = try AppActions.namedAction(key, dataRoot: root, turn: turn) else {
+            guard !isDefaultRoot, try AppActions.namedAction(key, dataRoot: defaultRoot, turn: turn) != nil else { return nil }
             return doorRefusal("action_route", "That action name is unavailable in this data root. Nothing ran.",
                 remedy: "find", "Use find to read the active action catalog.")
         }
@@ -208,7 +205,7 @@ extension AppToolExecutor {
         return .object(receipt)
     }
     @MainActor
-    private func runAppDoorCall(input rawInput: [String: JSONValue], resolvedAction: (action: AppAction, discovery: [String: JSONValue])?,
+    private func runAppDoorCall(input rawInput: [String: JSONValue], resolvedAction: AppActions.Resolution?,
         surface: String, inProcess: Bool, turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         var input = rawInput
         let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: execution.invocation, jobs: agentJobs.store)
@@ -221,7 +218,7 @@ extension AppToolExecutor {
             return Self.doorRefusal("beside_action",
                 "\(resolvedAction.action.id) is what runs, and a field beside it is not one of its arguments. Nothing was read or done.",
                 remedy: "correct_arguments", "Put the action's own arguments inside args, as its args_schema names them.",
-                extra: resolvedAction.discovery.filter { $0.key == "args_schema" })
+                extra: ["args_schema": resolvedAction.schema])
         }
         let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         let scope = input["__session_id"]?.scalarText ?? turn.verifiedSessionID ?? ""
@@ -262,9 +259,9 @@ extension AppToolExecutor {
         if action.isEmpty, JSONValue.trimmedScalarTextOrEmpty(input["page"]).isEmpty, !JSONValue.trimmedScalarTextOrEmpty(input["item"]).isEmpty,
            input[Self.doorScriptKey] != .bool(true), !scope.isEmpty,
            let page = await AgentWorkspaceNavigation.shared.lastDoorPage(dataRoot: root, scope: scope),
-           ["tools", "skills"].contains(page) {
+           page == "tools" {
             let item = JSONValue.trimmedScalarTextOrEmpty(input["item"])
-            if try await Self.storedItem(item, page: page, root: root) != nil || item.lowercased() == "census" { input["page"] = .string(page) }
+            if try await Self.storedItem(item, root: root) != nil || item.lowercased() == "census" { input["page"] = .string(page) }
         }
         if let step = AppDoorNames.step(page: JSONValue.trimmedScalarTextOrEmpty(input["page"]), item: JSONValue.trimmedScalarTextOrEmpty(input["item"]),
                                         action: !JSONValue.trimmedScalarTextOrEmpty(input["action"]).isEmpty) {
@@ -280,11 +277,12 @@ extension AppToolExecutor {
             var owners = Dictionary(uniqueKeysWithValues: Self.doorItemReads.filter {
                 $0.value[itemName] != nil && $0.key + "/" + itemName != AppActions.cognitionCapsuleRead?.id
             }.map { ($0.key, itemName) })
-            let skillName = named.hasPrefix("skill:") ? String(named.dropFirst(6)).trimmingCharacters(in: .whitespaces) : named
-            if let skill = try await Self.storedItem(skillName, page: "skills", root: root) { owners["skills"] = skill }
+            var inboxPrefix: JSONValue?
             if let host = quietHost() {
                 if let refusal = await host.inboxFence(verb: "read", input: ["id": .string(named)], turn: turn) {
-                    guard case .object(let fields) = refusal, fields["reason"] == .string("unknown_id") else { return refusal }
+                    guard case .object(let fields) = refusal else { return refusal }
+                    if fields["reason"] == .string("ambiguous_id") { inboxPrefix = refusal }
+                    else if fields["reason"] != .string("unknown_id") { return refusal }
                 } else { owners["inbox"] = named }
             }
             if let desk = try await DeskStore(dataRoot: root).liveState().matching(named).first {
@@ -321,6 +319,7 @@ extension AppToolExecutor {
                 return AgentWorkspace.resolvedRead(try await runAppDoor(input: input, surface: surface, inProcess: inProcess, turn: turn,
                     execution: execution), as: page.id)
             }
+            if let inboxPrefix { return inboxPrefix }
             if !(await AgentWorkspaceNavigation.shared.issued(named, dataRoot: root, scope: scope)),
                await AgentScreen.classify(workspace: workspace, named, dataRoot: root, scope: scope) == .unknown,
                let shown = try await doorShownName(named, input: input, surface: surface, inProcess: inProcess, turn: turn, execution: execution) {
@@ -330,9 +329,8 @@ extension AppToolExecutor {
         route.input = input
         return nil
     }
-    @concurrent private static func storedItem(_ name: String, page: String, root: URL) async throws -> String? {
-        if page == "tools" { return try Parts(root: root).row(name, kind: nil)?["id"]?.stringValue }
-        return try InstalledSkillInventory.match(name, in: InstalledSkillInventory.entries(dataRoot: root, includingSource: false))?.id
+    @concurrent private static func storedItem(_ name: String, root: URL) async throws -> String? {
+        try Parts(root: root).row(name, kind: nil)?["id"]?.stringValue
     }
     @MainActor
     private func doorRouteDeed(_ route: AppDoorRoute) async throws -> JSONValue? {
@@ -421,10 +419,10 @@ extension AppToolExecutor {
             item["item"] = .string(action)
             return try await runAppDoor(input: item, surface: surface, inProcess: inProcess, turn: turn, execution: execution)
         }
-        if let target = resolvedAction?.action, let bound = execution.invocation[BoundDoorAction.self],
+        if let (target, schema) = resolvedAction, let bound = execution.invocation[BoundDoorAction.self],
            bound.requested == input["action"]?.stringValue, let (key, values) = bound.plural, case .object(let args)? = input["args"],
            target.isFold || target.readOnly(args: args),
-           let current = Self.doorPlural(target, args, discovery: resolvedAction?.discovery ?? [:]), current.0 == key, current.1 == values {
+           let current = Self.doorPlural(target, args, schema: schema), current.0 == key, current.1 == values {
             TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("T17"), "site": .string(
                 "AppToolExecutor+AppDoor.swift:runAppDoor")]), turn: turn)
             return try await doorMany(values.map { .object(["args": .object(args.merging([key: $0]) { $1 })]) },

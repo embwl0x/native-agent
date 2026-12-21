@@ -65,7 +65,7 @@ extension AppToolExecutor {
                 return (false, run.status + ". Busy, nothing broken: " + run.busy.joined(separator: "; ")
                     + ". Run mind.dream again once that slot opens to settle it.", ["status": .string("busy"), "busy": .array(run.busy.map(JSONValue.string))])
             }
-            return (true, run.status + ". app mind.dream_diary shows the entry.", [:])
+            return (true, run.status + ". app mind.dream_diary shows the entry; a dream written is thought on in your own stream, as a night's is.", [:])
         case "rem":
             guard let remPolicy else {
                 return (false, "The Trust policy that gates REM hasn't been read yet. Try again in a moment.", [:])
@@ -156,23 +156,41 @@ extension AppToolExecutor {
                 ? await runtime.settleOrganismContinuityChecked()
                 : await runtime.resetOrganismContinuityChecked()
             return body(outcome, verb == "settle_body" ? "settled" : "reset")
-        case "pin_concern":
-            let seat: StudioCanonTurnProvenance
-            switch StudioCanonSeatGate.liveTurnProvenance(turn: turn) {
-            case .success(let provenance): seat = provenance
-            case .failure(let refusal):
-                return (false, "mind.pin_concern: \(refusal.spoken). It is done from inside your own conversation, in your own turn.",
+        case "care":
+            if case .failure(let refusal) = StudioCanonSeatGate.liveTurnProvenance(turn: turn) {
+                return (false, "mind.care: \(refusal.spoken). It is done from inside your own conversation, in your own turn.",
                         ["reason": .string(refusal.rawValue)])
             }
+            let steering = turn.steeringStamp(sources: turn[MindStream.ThoughtRun.self]?.steering ?? [])
+            guard steering.isEmpty else {
+                return (false, "mind.care: this turn was steered by " + steering.joined(separator: ", ")
+                    + ", so it cannot move a care of your own. Move it from a turn or thought no other agent steered.",
+                        ["reason": .string("steered")])
+            }
+            guard let session = turn.session, let message = turn.afterTurnOrigin?.messageId else {
+                return (false, "mind.care: \(StudioCanonSeatGate.Refusal.noTurnIdentity.spoken).",
+                        ["reason": .string(StudioCanonSeatGate.Refusal.noTurnIdentity.rawValue)])
+            }
+            func words(_ key: String) -> String? { input[key]?.scalarText.trimmedNonEmpty }
+            let rest = input["rest"] == .bool(true)
+            guard words("question") != nil || words("answered") != nil || words("stance") != nil || rest else {
+                return (false, "mind.care moves a care with question, answered, stance (with because) or rest: true; name at least one.",
+                        ["reason": .string("no_movement")])
+            }
+            guard words("answered") == nil || words("question") == nil, !rest || (words("question") == nil && words("answered") == nil) else {
+                return (false, "mind.care: answered closes the question, question opens one and rest lets it rest; give only one of them.",
+                        ["reason": .string("contradictory_movement")])
+            }
             do {
-                guard let pinned = try await runtime.pinTopConcern(
-                    text: input["concern"]?.scalarText,
-                    care: input["care"]?.scalarText, seat: seat) else {
-                    return (true, "Nothing pressing to pin right now.", ["changed": .bool(false)])
+                guard let care = try await runtime.moveOwnCare(named: words("care"), attended: turn.careWakes.first?.careID,
+                    question: words("question"), answered: words("answered"), stance: words("stance"), because: words("because"),
+                    rest: rest, source: "exchange:\(session)/\(message)") else {
+                    return (true, "No care of your own to move: name it with care.", ["changed": .bool(false)])
                 }
-                return (true, "Kept open: \(pinned)", [:])
+                return (true, "Moved: " + care.about + (care.open.map { "; still open: " + $0 } ?? "; no question open"),
+                        ["care": .string(care.id.uuidString)])
             } catch {
-                return (false, "The concern was not saved: \(error)." + Self.quietMindRetry, [:])
+                return (false, "The care was not saved: \(error)." + Self.quietMindRetry, [:])
             }
         case "clear":
             switch await runtime.clearTransientState() {

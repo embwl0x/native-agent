@@ -85,7 +85,12 @@ sit beside the agent as a parallel silo.
   own words: heard/answer exchanges, sends, thoughts and owed happenings
   (`returned`, `moment`, `body`). Perceptions (`world`, `self`) reach the agent through
   `weigh` and, where present, Live sense news; the recent-life selection excludes
-  them. A conversation is where the agent speaks now. The shared reading and renderer
+  them. A conversation is where the agent speaks now, an address, not a memory: on a
+  turn with the user, the history is the user's whole lineage with the agent across
+  doors and chats, with the agent's own worded thoughts in it, in the order it settled,
+  and the recent-life reading no longer retells what the request carries of that lineage
+  ([one lineage](conversation-context-history.md#the-users-conversations-are-one-lineage)).
+  The shared reading and renderer
   obey “Remember across conversations”; untrusted-steered turns receive shapes, and steered or unstamped
   source rows carry no words. The [experience record](EXPERIENCE.md#reading-the-agents-own-record)
   owns the record window, character budget and disclosure rules.
@@ -296,7 +301,10 @@ is the center and the program its visitor. NativeAgent inverts that.
 - **The agent is the program; the model is one of its organs.** The turn is the agent's own:
   code it owns that decides what to recall, what to think about, when to
   think at all, how to answer, when to stay silent. The agent's persona isn't a
-  prompt the model reads; it's what the agent's code does. The model is reach, like
+  prompt the model reads; it's what the agent's code does. Who the agent is, is
+  what it holds in mind, and it lives nowhere else: nothing on disk is the self.
+  What it knows is held there or recalled, and the agent moves a thing between
+  the two by its own act ([the self](AGENT_IS_THE_APP.md#the-self)). The model is reach, like
   a hand: the only organ that handles novelty, spent on judgment and nothing
   else. Two downloads don't become two prompts; they become two minds.
   When to think is the agent's own: the turn program's `weigh` says what
@@ -326,7 +334,7 @@ is the center and the program its visitor. NativeAgent inverts that.
   a part the agent *is*? A feature framing with a part framing available fails.
 - Canonical: authored executable tools, legacy executable skills and senses
   were three kinds in three stores with three lifecycles; 2026-10-13/14 made
-  them one file each on one lifecycle (built-in skill guidance stays in the persona),
+  them one file each on one lifecycle,
   and a fresh agent on a cheap model grew a Keynote tool and a skill in a
   minute. The design and its phases: [AGENT_IS_THE_APP.md](AGENT_IS_THE_APP.md).
 - **Reach: the agent just is.** Being on costs only the Mac's own time. A

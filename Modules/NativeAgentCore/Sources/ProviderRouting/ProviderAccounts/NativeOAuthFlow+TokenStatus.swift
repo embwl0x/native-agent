@@ -245,7 +245,8 @@ extension NativeOAuthFlow {
 
     public static func signInControl(providerID: String) -> String? {
         guard ["openai_oauth_direct", "codex", "anthropic_oauth_direct", "xai_oauth_direct"].contains(providerID) else { return nil }
-        return "Providers → Accounts → " + ProviderRouter.displayName(for: providerID) + " → Sign in"
+        return "Providers → Accounts or Add a provider → "
+            + ProviderInfo.shownName(providerID, runtime: ProviderRouter.displayName(for: providerID)) + " → Sign in"
     }
 
     public static func signInStatus(providerID: String, dataRoot: URL) -> ProviderSignInStatus {

@@ -3,14 +3,14 @@ import NativeAgentCore
 import PersistenceCore
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `MemoryStore.swift` | Canonical memory actor for store, recall, proposals, projections and embedding convergence |
+// Blueprint: | `MemoryStore.swift` | Canonical memory actor for store, recall, standing candidates, proposals, projections and embedding convergence |
 
 public actor MemoryStore {
     internal var embedder: (any EmbeddingProvider)?
     internal var storage: MemoryStorage?
     internal var canonicalDataRoot: URL?
     internal var canonicalAttachmentReady: Task<Void, Never>?
-    internal var userProjectionBinding: (dataRoot: URL, personaRoot: URL?)?
+    internal var userProjectionBinding: URL?
     internal var memoryProjectionsStopped = false
     var actionIndexSource: (@Sendable () async throws -> [String])?
     var actionIndexWatcher: FileChangeWatcher?
@@ -72,6 +72,11 @@ public actor MemoryStore {
         return try await storage.listMemoryRecords(kind: kind)
     }
 
+    func standingMemoryCandidates() async throws -> [MemoryRecord] {
+        try await ensureCanonicalAttachment()
+        guard let storage else { throw MemoryV2Error.storageUnavailable }
+        return try await storage.listMemoryRecords(kind: nil, standingOnly: true)
+    }
 
     public func updateMemory(id: String, update: JSONValue, restating: [MemoryRoot.Telling]? = nil,
                              reviewedRestore: MemoryRecord? = nil,
@@ -123,7 +128,7 @@ public actor MemoryStore {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
         let deleted = try await storage.deleteMemory(id: id)
-        if deleted { requestEmbeddingEpochReconcile() }
+        if deleted, !PresentationChoice.isMemory(id) { requestEmbeddingEpochReconcile() }
         return deleted
     }
 
@@ -140,15 +145,7 @@ public actor MemoryStore {
         return try await embedOneWithEpoch(text)
     }
 
-    func owedVector(_ record: MemoryRecord) -> MemoryRecord {
-        requestEmbeddingEpochReconcile()
-        var record = record
-        var extras: [String: JSONValue] = [:]
-        if case .object(let current)? = record.extras { extras = current }
-        extras["vector_pending"] = .string("Saved; memory search cannot find it until the memory search model supplies its vector and admission checks finish.")
-        record.extras = .object(extras)
-        return record
-    }
+    package static let vectorPendingKey = "vector_pending"
 
     func residentEmbeddingEpoch() throws -> MemoryEmbeddingEpoch? {
         guard let managed = embedder as? ManagedEmbeddingProvider else { return try embedder?.embeddingEpoch }
@@ -162,6 +159,11 @@ public actor MemoryStore {
     public func embedIfWarmWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch? {
         guard let managed = embedder as? ManagedEmbeddingProvider else { return nil }
         return try await managed.embedIfResidentWithEpoch(texts)
+    }
+
+    public func embedItemsIfWarmWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch? {
+        guard let managed = embedder as? ManagedEmbeddingProvider else { return nil }
+        return try await managed.embedItemsIfResidentWithEpoch(texts)
     }
 
     public func managedEmbeddingRuntime() async throws -> ManagedEmbeddingProvider {

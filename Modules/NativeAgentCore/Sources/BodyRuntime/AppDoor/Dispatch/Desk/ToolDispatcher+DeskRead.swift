@@ -4,7 +4,7 @@ import PersistenceCore
 import DeskCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `ToolDispatcher+DeskRead.swift` | Canonical Desk paging |
+// Blueprint: | `ToolDispatcher+DeskRead.swift` | Canonical Desk paging with demand-driven text search and peer names |
 
 extension ToolDispatcher {
     func impl_desk_read(input: DeskReadArgs) async throws -> JSONValue {
@@ -30,18 +30,19 @@ extension ToolDispatcher {
         let now = Date()
         let day: DateInterval?
         if let updatedOn {
-            let formatter = DateFormatter()
-            formatter.calendar = Calendar.current
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = .current
-            formatter.dateFormat = "yyyy-MM-dd"
             if let window = NativeTimestampFormat.dateWordWindow(updatedOn, now: now) {
                 day = window
-            } else if let date = formatter.date(from: updatedOn), formatter.string(from: date) == updatedOn {
-                day = Calendar.current.dateInterval(of: .day, for: date)
             } else {
-                throw ToolFailureError("updated_on must be a local date word or YYYY-MM-DD.", argumentPath: "$.updated_on",
-                    effects: .none, code: "invalid_input")
+                let formatter = DateFormatter()
+                formatter.calendar = Calendar.current
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = .current
+                formatter.dateFormat = "yyyy-MM-dd"
+                guard let date = formatter.date(from: updatedOn), formatter.string(from: date) == updatedOn else {
+                    throw ToolFailureError("updated_on must be a local date word or YYYY-MM-DD.", argumentPath: "$.updated_on",
+                        effects: .none, code: "invalid_input")
+                }
+                day = Calendar.current.dateInterval(of: .day, for: date)
             }
         } else { day = nil }
         func matchesDate(_ stamp: String) -> Bool {
@@ -57,20 +58,14 @@ extension ToolDispatcher {
         let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
         let locale = Locale(identifier: "en_US_POSIX")
         let needle = query?.folding(options: options, locale: locale) ?? ""
-        func matchesText(_ values: [String]) -> Bool {
-            return needle.isEmpty || values.contains { $0.folding(options: options, locale: locale).contains(needle) }
+        let queueList = needle == MyQueue.project
+        func matchesText(_ values: @autoclosure () -> [String]) -> Bool {
+            needle.isEmpty || values().contains { $0.folding(options: options, locale: locale).contains(needle) }
         }
         let includeArchived = (input.includeArchived ?? false)
         let waitingOnUser = input.waitingOnUser == true
         var ownerUnknown = false
         func matchesUserWait(_ item: DeskItem) -> Bool {
-            if let entry = MyQueue.entry(item), entry.step.status != .stopped, !MyQueue.isOver(entry, at: now),
-               let condition = MyQueue.when(entry) {
-                switch condition {
-                case .userWrites, .userHere, .userAway: return true
-                default: break
-                }
-            }
             let waits = OwnerAttentionPolicy.waitsOnOwner(item, dataRoot: dataRoot)
             if waits == nil { ownerUnknown = true }
             return waits == true
@@ -100,10 +95,9 @@ extension ToolDispatcher {
             }
             rawMatches = exact.filter { matchesDate($0.updatedAt) }
         } else if query?.isEmpty == false || day != nil || waitingOnUser {
-            let isQueueList = needle == MyQueue.project
             rawMatches = state.items.filter { item in
                 guard matchesDate(item.updatedAt) else { return false }
-                let matchesQuery = isQueueList ? MyQueue.entry(item) != nil : matchesText(
+                let matchesQuery = queueList ? MyQueue.entry(item) != nil : matchesText(
                     [item.alias, item.handle, item.project, item.title, item.summary ?? ""]
                     + (item.step.map { [$0.words, $0.source ?? ""] } ?? []))
                 return matchesQuery && (!waitingOnUser || matchesUserWait(item))
@@ -116,9 +110,10 @@ extension ToolDispatcher {
         var nextArchiveRead: JSONValue = .null
         var archives: JSONValue = .null
         if includeArchived {
+            let reference = handle.map(DeskState.reference)
             let archived = try await store.archivedRecords().filter { record in
                 guard matchesDate(record.closedAt) else { return false }
-                if let handle, !handle.isEmpty { return record.handle == DeskState.reference(handle) }
+                if let reference { return record.handle == reference }
                 return matchesText([record.handle, record.project, record.title, record.summary])
             }
             archivedMatchCount = archived.count
@@ -151,8 +146,9 @@ extension ToolDispatcher {
         if let handle, archivedMatchCount == 0, exact.isEmpty {
             throw deskInvalid("handle", reason: "No item has handle '\(handle)'; desk.read lists the current handles.")
         }
-        guard case .object(var result) = try Self.workspaceDesk(state: state, input: input, handle: handle, query: query, matches: rawMatches,
-                                                               dataRoot: dataRoot, peerName: deskPeerName()) else {
+        lazy var peerNames = deskPeerName()
+        guard case .object(var result) = try Self.workspaceDesk(state: state, input: input, handle: handle, query: query,
+            queueList: queueList, matches: rawMatches, dataRoot: dataRoot, peerName: { peerNames($0) }) else {
             preconditionFailure("Desk projection must be an object")
         }
         if includeArchived {

@@ -396,7 +396,7 @@ extension SchedulerJobNormalizer {
         for name in ["seconds", "minutes", "hours", "days", "interval_seconds", "intervalSeconds",
                      "hour", "minute", "day", "monthday", "monthDay"] { fields[name] = number }
         return .object(["description": .string("""
-            Omit for next_turn. Strings: own_turn, when_user_messages [door: \(MyQueue.Door.listed)], when_user_here, when_user_away, \
+            Omit for own_turn. Strings: next_turn, own_turn, when_user_messages [door: \(MyQueue.Door.listed)], when_user_here, when_user_away, \
             on_news <words>, on <signal>, after_card <id>, at \
             <ISO time>, a local date/time with optional weekday (Sun Nov 1 at 06:00), in N seconds|minutes|hours|days, every <cron>, every N \
             minutes|hours|days. Objects name a rhythm type/kind, or cron/expression; {at:<ISO/local time>} names one moment, with or without type once or \

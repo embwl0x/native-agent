@@ -27,8 +27,22 @@ extension ChatGPTTransport {
         supportedEfforts: [String]? = nil, ultraEffort: String? = nil,
         supportsFast: Bool? = nil, call: LLMCall
     ) throws -> [String: Any] {
+        var input = messages
+        var instructions = system
+        if transport == .chatGPTOAuth, tools?.isEmpty == false, let system, let segments = call.systemSegments,
+           segments.reassembles(into: system), !segments.stable.isEmpty, !segments.dynamic.isEmpty {
+            instructions = segments.dynamic
+            if let user = call.currentUserIndex, messages.indices.contains(user), messages[user].role == .user,
+               messages[(user + 1)...].contains(where: { message in
+                   message.content.contains { if case .toolResult = $0 { return true }; return false }
+               }) {
+                input.insert(.system(segments.dynamic), at: user + 1)
+                instructions = "Follow the developer messages."
+            }
+            input.insert(.system(segments.stable), at: 0)
+        }
         var inputItems: [[String: Any]] = []
-        for m in messages {
+        for m in input {
             let hasImage = m.content.contains { if case .image = $0 { return true }; return false }
             var content: [[String: Any]] = []
             func flushContent() {
@@ -69,16 +83,6 @@ extension ChatGPTTransport {
                 }
             }
             flushContent()
-        }
-        var instructions = system
-        if transport == .chatGPTOAuth, tools?.isEmpty == false, let system, let segments = call.systemSegments,
-           segments.reassembles(into: system), !segments.stable.isEmpty, !segments.dynamic.isEmpty {
-            inputItems.insert([
-                "type": "message",
-                "role": Self.midConversationSystemRole,
-                "content": [["type": "input_text", "text": segments.stable]],
-            ], at: 0)
-            instructions = segments.dynamic
         }
         var body: [String: Any] = [
             "model": model,

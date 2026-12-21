@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceCanvasPainter.swift` | Paints a canvas scene at its drawn size with no scaled context, so text and symbols resolve at the size they show, its primary, secondary and tertiary the surface's own foreground levels (secondary the door's quiet ink where it names one), a picture drawn upright through Core Graphics with its rows set top down, `good`, `warn` and `bad` their status colours and `accent` the primary ink: groups placed, rotated, scaled and clipped (a clip may fade along a line), a text kept to its width by truncating or shrinking (that fit kept in a store the painter is handed, for the words, font and size it was found at, so a settled moving text finds its fit once per scene and size, not each frame; a gradient text still measures its bounds each time it draws) and its broken lines one pitch apart, a path's lines, quadratic and cubic curves or a smooth curve through its points, each item's shape, paint or gradient, glow, shadow, blur, blend, dash and motion (a drift moving, scaling, turning and fading it between its drawn state and another, the spin and drift sampled once and shared with the asking targets) at one moment, and an image drawn from the still it was handed (contain or cover, clipped to its corners; a quiet named box while it loads, and one saying why when it is refused or failed to load); under Increase Contrast its words draw whole and nothing drawn is fainter than a quarter |
+// Blueprint: | `FaceCanvasPainter.swift` | Paints a canvas scene at its drawn size with no scaled context, so text and symbols resolve at the size they show, its primary, secondary and tertiary the surface's own foreground levels (secondary and tertiary the door's quiet ink where it names one, so the HUD's third level is never fainter than its second; a colour the paint needs as a colour, for a glow, shadow or gradient stop, the door's lead ink for primary), a picture drawn upright through Core Graphics with its rows set top down, `good`, `warn` and `bad` the door's calm, trouble and bad inks; at a small scale no drawn stroke thinner than 1 point, no dot-sized shape (both sides above 0 and under 3 points) smaller than 3 points across (grown about its centre, a zero-width or zero-height shape left as it is) and no symbol under 8 points, the family's named inks (`grid`, `rule`, `track`, `calm`, `attention`, `series1` to `series12`) the same inks the drawn primitives wear, raised under Increase Contrast, and `accent` the primary ink: groups placed, rotated, scaled and clipped (a clip may fade along a line), a text kept to its width by truncating or shrinking (that fit kept in a store the painter is handed, for the words, font and size it was found at, so a settled moving text finds its fit once per scene and size, not each frame; a gradient text still measures its bounds each time it draws) and its broken lines one pitch apart, a path's lines, quadratic and cubic curves or a smooth curve through its points, each item's shape, paint or gradient, glow, shadow, blur, blend, dash and motion (a drift moving, scaling, turning and fading it between its drawn state and another, the spin and drift sampled once and shared with the asking targets) at one moment, and an image drawn from the still it was handed (contain or cover, clipped to its corners; a quiet named box in the quiet ink while it loads, and one saying why when it is refused or failed to load); under Increase Contrast its words draw whole and nothing drawn is fainter than a quarter |
 
 struct FaceCanvasPainter {
     typealias Item = PartFace.Canvas.Item
@@ -12,6 +12,7 @@ struct FaceCanvasPainter {
     var stills: [String: FaceSourceStills.State] = [:]
     var quiet: Color? = nil
     var fits: Fits? = nil
+    var inks: FaceStyle.Inks = .system
 
     final class Fits {
         struct Key: Hashable {
@@ -88,14 +89,14 @@ struct FaceCanvasPainter {
         if let glow = item.glow, glow.radius > 0 {
             var halo = layer
             if let color = glow.color {
-                halo.addFilter(.shadow(color: Self.colour(color), radius: glow.radius * k, options: .shadowOnly))
+                halo.addFilter(.shadow(color: colour(color), radius: glow.radius * k, options: .shadowOnly))
             } else {
                 halo.addFilter(.blur(radius: glow.radius * k))
             }
             halo.drawLayer { body($0) }
         }
         if let shadow = item.shadow {
-            layer.addFilter(.shadow(color: shadow.color.map(Self.colour) ?? Color.black.opacity(0.3), radius: shadow.radius * k,
+            layer.addFilter(.shadow(color: shadow.color.map { colour($0) } ?? Color.black.opacity(0.3), radius: shadow.radius * k,
                                     x: (shadow.x ?? 0) * k, y: (shadow.y ?? 0) * k))
         }
         if let blur = item.blur, blur > 0 { layer.addFilter(.blur(radius: blur * k)) }
@@ -110,7 +111,7 @@ struct FaceCanvasPainter {
         switch item.kind {
         case "rect", "ellipse":
             guard let x = item.x, let y = item.y, let w = item.w, let h = item.h else { return }
-            let frame = CGRect(x: x * k, y: y * k, width: w * k, height: h * k)
+            let frame = Self.least(CGRect(x: x * k, y: y * k, width: w * k, height: h * k))
             shape(item.kind == "rect" ? Path(roundedRect: frame, cornerRadius: (item.r ?? 0) * k, style: .continuous) : Path(ellipseIn: frame),
                   item, in: context, k)
         case "line":
@@ -138,7 +139,7 @@ struct FaceCanvasPainter {
             }
         case "symbol":
             guard let x = item.x, let y = item.y, let size = item.size, let name = item.name else { return }
-            glyphs(Text(Image(systemName: name)).font(.system(size: size * k)), at: CGPoint(x: x * k, y: y * k), anchor: .center, item, in: context, k)
+            glyphs(Text(Image(systemName: name)).font(.system(size: max(size * k, Self.leastSymbol))), at: CGPoint(x: x * k, y: y * k), anchor: .center, item, in: context, k)
         case "image":
             guard let x = item.x, let y = item.y, let w = item.w, let h = item.h else { return }
             picture(item, in: CGRect(x: x * k, y: y * k, width: w * k, height: h * k), context, k)
@@ -152,11 +153,11 @@ struct FaceCanvasPainter {
         var inside = context
         inside.clip(to: shape)
         guard let seen = item.seen, case .ready(let still)? = stills[seen.key], still.image.width > 0, still.image.height > 0 else {
-            inside.fill(shape, with: .color(Color.primary.opacity(0.06)))
+            inside.fill(shape, with: .color((quiet ?? Color.primary).opacity(0.08)))
             guard let seen = item.seen else { return }
             let why: String? = if case .failed(let words)? = stills[seen.key] { words } else { seen.refused.map { "Not shown: " + $0 } }
             if why != nil || frame.height >= 28 {
-                inside.draw(Text(why.map { seen.name + ". " + $0 } ?? seen.name).font(.system(size: 11)).foregroundStyle(.secondary),
+                inside.draw(Text(why.map { seen.name + ". " + $0 } ?? seen.name).font(.system(size: 11)).foregroundStyle(ink("secondary")),
                             in: frame.insetBy(dx: 8, dy: 6))
             }
             return
@@ -224,7 +225,7 @@ struct FaceCanvasPainter {
 
     private func glyphs(_ line: Text, at point: CGPoint, anchor: UnitPoint, _ item: Item, in context: GraphicsContext, _ k: Double) {
         guard case .gradient? = item.color else {
-            context.draw(line.foregroundStyle(Self.ink(item.color?.words, quiet: quiet)), at: point, anchor: anchor)
+            context.draw(line.foregroundStyle(ink(item.color?.words)), at: point, anchor: anchor)
             return
         }
         var resolved = context.resolve(line)
@@ -272,14 +273,15 @@ struct FaceCanvasPainter {
 
     private func stroke(_ item: Item, _ k: Double) -> StrokeStyle {
         let round = item.round == true
-        return StrokeStyle(lineWidth: (item.line ?? 1) * k, lineCap: round ? .round : .butt, lineJoin: round ? .round : .miter,
+        let line = (item.line ?? 1) * k
+        return StrokeStyle(lineWidth: line > 0 ? max(line, FaceInk.rule) : 0, lineCap: round ? .round : .butt, lineJoin: round ? .round : .miter,
                            dash: (item.dash ?? []).map { CGFloat($0 * k) }, dashPhase: march(item) * k)
     }
 
     private func shading(_ ink: PartFace.Canvas.Ink?, box: CGRect, k: Double, start: Double = 0) -> GraphicsContext.Shading {
-        guard case .gradient(let paint)? = ink else { return .style(Self.ink(ink?.words, quiet: quiet)) }
+        guard case .gradient(let paint)? = ink else { return .style(Self.ink(ink?.words, quiet: quiet, inks: inks, raised: contrast)) }
         let fades = paint.opacities.flatMap { $0.count == paint.colours.count ? $0 : nil } ?? paint.colours.map { _ in 1.0 }
-        let colours = zip(paint.colours, fades).map { Self.colour($0).opacity($1) }
+        let colours = zip(paint.colours, fades).map { colour($0).opacity($1) }
         let locations = paint.stops.flatMap { $0.count == colours.count ? $0 : nil }
             ?? colours.indices.map { Double($0) / Double(max(1, colours.count - 1)) }
         let spectrum = Gradient(stops: zip(colours, locations).map { Gradient.Stop(color: $0, location: $1) })
@@ -359,6 +361,14 @@ struct FaceCanvasPainter {
         context.stroke(path, with: shine, style: style)
     }
 
+    static let leastMark: CGFloat = 3
+    static let leastSymbol: CGFloat = 8
+
+    private static func least(_ frame: CGRect) -> CGRect {
+        guard frame.width > 0, frame.height > 0, frame.width < leastMark, frame.height < leastMark else { return frame }
+        return frame.insetBy(dx: min(0, (frame.width - leastMark) / 2), dy: min(0, (frame.height - leastMark) / 2))
+    }
+
     private static func centre(_ item: Item) -> CGPoint {
         switch item.kind {
         case "rect", "ellipse":
@@ -376,24 +386,28 @@ struct FaceCanvasPainter {
         }
     }
 
-    static func ink(_ words: String?, quiet: Color? = nil) -> AnyShapeStyle {
+    static func ink(_ words: String?, quiet: Color? = nil, inks: FaceStyle.Inks = .system, raised: Bool = false) -> AnyShapeStyle {
         switch words.flatMap(PartFace.Canvas.Paint.init) {
         case .rgba(let red, let green, let blue, let alpha)?:
             AnyShapeStyle(Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha))
         case .token("secondary")?: quiet.map { AnyShapeStyle($0) } ?? AnyShapeStyle(HierarchicalShapeStyle.secondary)
-        case .token("tertiary")?: AnyShapeStyle(HierarchicalShapeStyle.tertiary)
-        case .token(let word)?: FaceTone.status(word).map { AnyShapeStyle($0) } ?? AnyShapeStyle(HierarchicalShapeStyle.primary)
+        case .token("tertiary")?: quiet.map { AnyShapeStyle($0) } ?? AnyShapeStyle(HierarchicalShapeStyle.tertiary)
+        case .token(let word)?:
+            (FaceTone.status(word, inks: inks) ?? FaceInk(inks: inks, quiet: quiet, raised: raised).token(word)).map { AnyShapeStyle($0) }
+                ?? AnyShapeStyle(HierarchicalShapeStyle.primary)
         case nil: AnyShapeStyle(HierarchicalShapeStyle.primary)
         }
     }
 
-    static func colour(_ words: String) -> Color {
+    private func ink(_ words: String?) -> AnyShapeStyle { Self.ink(words, quiet: quiet, inks: inks, raised: contrast) }
+
+    func colour(_ words: String) -> Color {
         switch PartFace.Canvas.Paint(words) {
         case .rgba(let red, let green, let blue, let alpha)?: Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
-        case .token("secondary")?: Color.primary.opacity(0.6)
-        case .token("tertiary")?: Color.primary.opacity(0.35)
-        case .token(let word)?: FaceTone.status(word) ?? Color.primary
-        case nil: Color.primary
+        case .token("secondary")?: quiet ?? Color.primary.opacity(0.6)
+        case .token("tertiary")?: quiet ?? Color.primary.opacity(0.35)
+        case .token(let word)?: FaceTone.status(word, inks: inks) ?? FaceInk(inks: inks, quiet: quiet, raised: contrast).token(word) ?? inks.lead
+        case nil: inks.lead
         }
     }
 

@@ -6,7 +6,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import MacNerves
-// Blueprint: | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep |
+// Blueprint: | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep; a dream opens its thought without waking the mind |
 
 extension NativeCognitionRuntime: AttentionIntake {
     private static let hourAppetiteMaximumLift = 0.15
@@ -29,6 +29,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         attention.openingHappenings.removeAll()
         attention.opened = true
         HeldSends.publish(dataRoot: dataRoot)
+        await HeldSends(dataRoot: dataRoot).reviewSilence()
         open(owed)
         await igniteReady(mode: "awake")
         await weighWaiting(mode: "awake")
@@ -77,7 +78,7 @@ extension NativeCognitionRuntime: AttentionIntake {
             return
         }
         if happening.owed {
-            if attention.asleep { await woke("something owed arrived") }
+            if attention.asleep, !happening.isDream { await woke("something owed arrived") }
             guard !isAdmissionClosed else { return }
             open([experience])
             return
@@ -164,7 +165,8 @@ extension NativeCognitionRuntime: AttentionIntake {
         defer { leaveAttention() }
         guard !isAdmissionClosed, await finishAttention(), backgroundThinkingEnabled, !attention.asleep, let stream = attention.stream else { return }
         let feltAt = now()
-        var weighed: [(experience: Experience, happening: Happening, care: UUID?, worth: Double, felt: JSONValue, said: JSONValue?, hour: HourOpportunity?)] = []
+        var weighed: [(experience: Experience, happening: Happening, care: UUID?, node: String, worth: Double, whole: Double,
+            felt: JSONValue, said: JSONValue?)] = []
         weighing: for experience in experiences {
             guard !isAdmissionClosed else { return }
             guard let happening = experience.happening, !happening.owed else { continue }
@@ -194,9 +196,21 @@ extension NativeCognitionRuntime: AttentionIntake {
             }
             let felt: JSONValue
             let given: JSONValue
-            var hourOpportunityRead: HourOpportunity?
+            let nodeKey: String
+            var landedBefore: Double?
             do {
                 let node = try await substrate.attentionNode(care: care, subject: happening.subject, words: happening.words)
+                nodeKey = node.key
+                if let earlier = happening.matures {
+                    let before: (node: String, worth: Double)?
+                    if let sibling = weighed.last(where: { $0.experience.id == earlier }) { before = (sibling.node, sibling.whole) }
+                    else { before = try await Attention.weighedWorth(earlier, dataRoot: dataRoot) }
+                    guard let before else { continue weighing }
+                    guard before.node == node.key else {
+                        throw PersistenceCoreError.ioFailure("Happening \(experience.id) matures \(earlier) but lands on another node.")
+                    }
+                    landedBefore = before.worth
+                }
                 let feeling = try await feltReading(touch: touch, node: node.key, door: happening.door, mode: mode, at: feltAt)
                 guard var reading = feeling.objectValue else { throw CocoaError(.coderReadCorrupt) }
                 if happening.subject == "night", happening.door == "sense:night" {
@@ -211,15 +225,17 @@ extension NativeCognitionRuntime: AttentionIntake {
                     }
                     reading["rest"] = rest
                     reading["curiosity"] = curiosity
-                    reading["epistemicAppetite"] = .string("unavailable")
+                    reading["epistemicAppetite"] = .string("body_off")
                     if let base = curiosity.numberValue(coercingStrings: false, finiteOnly: true) {
-                        let opportunity = try await hourOpportunity()
-                        hourOpportunityRead = opportunity
-                        if let appetite = try await substrate.hourAppetite(meeting: opportunity.encounter, at: feltAt) {
-                            let lift = Self.hourAppetiteMaximumLift * appetite.unfamiliarity * appetite.closureRate
+                        switch try await substrate.hourAppetite(at: feltAt, invitations: { await self.hourInvitations() }) {
+                        case .felt(let touch, let unfamiliarity, let closureRate):
+                            let lift = Self.hourAppetiteMaximumLift * max(touch, (unfamiliarity ?? 0) * closureRate)
                             reading["curiosity"] = .double(min(1, base + lift))
-                            reading["epistemicAppetite"] = .object(["unfamiliarity": .double(appetite.unfamiliarity),
-                                "closureRate": .double(appetite.closureRate)])
+                            reading["epistemicAppetite"] = .object(["touch": .double(touch),
+                                "unfamiliarity": unfamiliarity.map(JSONValue.double) ?? .null, "closureRate": .double(closureRate)])
+                        case .withheld(let why, let detail):
+                            reading["epistemicAppetite"] = .string(why)
+                            if !detail.isEmpty { reading["epistemicAppetiteDetail"] = .array(detail.map(JSONValue.string)) }
                         }
                     }
                 }
@@ -250,9 +266,9 @@ extension NativeCognitionRuntime: AttentionIntake {
                 break weighing
             case .worth(let worth, let said):
                 attentionSucceeded("weigh", subject: experience.id)
-                if case .touches(_, _, _, _, let crossed?) = touch, !happening.watchNews,
+                if case .touches(_, _, _, _, let crossed?) = touch, !happening.watchNews, happening.matures == nil,
                    said?.objectValue?["crossed"] == .bool(true) { care = crossed.care.id }
-                weighed.append((experience, happening, care, worth, felt, said, hourOpportunityRead))
+                weighed.append((experience, happening, care, nodeKey, max(0, worth - (landedBefore ?? 0)), worth, felt, said))
             }
         }
         guard !weighed.isEmpty else { return }
@@ -263,6 +279,10 @@ extension NativeCognitionRuntime: AttentionIntake {
                 var row: [String: JSONValue] = ["worth": .double(weight.worth), "mode": .string(mode),
                     "door": .string(weight.happening.door), "felt": weight.felt]
                 if let said = weight.said { row["said"] = said }
+                if let earlier = weight.happening.matures {
+                    row["matures"] = .string(earlier)
+                    row["weighed"] = .double(weight.whole)
+                }
                 return (weight.worth, weight.care, weight.happening.subject, weight.happening.words, weight.experience.id, row)
             }, epoch: epoch) else { return }
             landing = admitted
@@ -276,15 +296,8 @@ extension NativeCognitionRuntime: AttentionIntake {
         scheduleDirtyMicrocycle(reason: "attention.land")
         attentionSucceeded("landing", subject: "batch")
         var ready: [String: AttentionCrossing] = [:]
-        var hours: [String: (happening: String, opportunity: HourOpportunity)] = [:]
-        for (weight, landed) in zip(weighed, landings) {
-            if let hour = weight.hour {
-                hours[landed.node.key] = (weight.experience.id, hour)
-            }
-            if landed.drive >= 1 {
-                ready[landed.node.key] = AttentionCrossing(node: landed.node, drive: landed.drive, readings: weight.felt,
-                    hour: hours[landed.node.key])
-            }
+        for (weight, landed) in zip(weighed, landings) where landed.drive >= 1 {
+            ready[landed.node.key] = AttentionCrossing(node: landed.node, drive: landed.drive, readings: weight.felt)
         }
         attention.batch = AttentionBatch(at: at, mode: mode, stream: stream,
             crossings: ready.values.sorted { $0.node.key < $1.node.key })
@@ -377,7 +390,7 @@ extension NativeCognitionRuntime: AttentionIntake {
                         }
                         crossing.claimed = Attended(node: crossing.node, drive: crossing.drive, happenings: landed.happenings,
                             readings: crossing.readings, mode: batch.mode, earlierDrive: landed.earlierDrive,
-                            crossedByHappening: crossedByHappening, weighedAtNothing: nothing.subtracting(spoke), hour: crossing.hour)
+                            crossedByHappening: crossedByHappening, weighedAtNothing: nothing.subtracting(spoke))
                         batch.crossings[0] = crossing
                         scheduleDirtyMicrocycle(reason: "attention.ignite")
                     }
@@ -471,7 +484,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         defer { leaveAttention() }
         guard !isAdmissionClosed, await finishAttention(), backgroundThinkingEnabled, !attention.asleep, let stream = attention.stream else { return }
         let ready = await substrate.igniting()
-        let crossings = ready.nodes.map { AttentionCrossing(node: $0.node, drive: $0.drive, readings: nil, hour: nil) }
+        let crossings = ready.nodes.map { AttentionCrossing(node: $0.node, drive: $0.drive, readings: nil) }
         attention.batch = AttentionBatch(at: ready.at, mode: mode, stream: stream, crossings: crossings)
         _ = await finishAttention()
     }
@@ -498,6 +511,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         attentionSucceeded("wake", subject: "sleep")
         guard !isAdmissionClosed else { return }
         HeldSends.publish(dataRoot: dataRoot)
+        await HeldSends(dataRoot: dataRoot).reviewSilence()
         await igniteReady(mode: "waking")
         await weighWaiting(mode: "waking")
     }
@@ -545,13 +559,12 @@ extension NativeCognitionRuntime: AttentionIntake {
         case .unavailable(let why): throw PersistenceCoreError.ioFailure("Care matching is unavailable: " + why)
         case .none: felt["touch"] = .null
         }
-        let present = try await Attention.thoughts(dataRoot: dataRoot, now: at)
-            .filter { $0.thought?.kind == node && $0.thought?.through.contains(door) == true
-                && $0.outcome?.thought?.isEvidence == true }
-        let carried = try await Attention.contributingDoors(present.flatMap { $0.thought?.happenings ?? [] }, dataRoot: dataRoot)
-        let thoughts = present.filter { $0.thought?.happenings.contains { carried[$0] == door } == true }
-        let hits = thoughts.filter { $0.outcome?.thought?.hadEffect == true || Thought.movedCare($0.claims) }.count
-        felt["yield"] = .object(["hits": .int(Int64(hits)), "tries": .int(Int64(thoughts.count))])
+        let thoughts = try await Attention.thoughtEvidence(kind: node, through: door, dataRoot: dataRoot, now: at).thoughts
+        let faded: (Experience) -> Double = { thought in
+            NativeTimestampFormat.parseISO8601(thought.at).map { pow(0.5, max(0, at.timeIntervalSince($0)) / 86_400) } ?? 1
+        }
+        let hits = thoughts.filter { $0.outcome?.thought?.hadEffect == true || Thought.movedCare($0.claims) }.reduce(0) { $0 + faded($1) }
+        felt["yield"] = .object(["hits": .double(hits), "tries": .double(thoughts.reduce(0) { $0 + faded($1) })])
         felt["presence"] = .string(PersonPresence.read(dataRoot: dataRoot, now: at).line)
         let quiet = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot)
         felt["quiet"] = .bool(quiet?.contains(hour: Calendar.current.component(.hour, from: at)) == true)

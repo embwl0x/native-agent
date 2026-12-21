@@ -95,7 +95,7 @@ extension AppToolExecutor {
     private static func doorManyAdmit(_ run: DoorManyRun) async -> Bool {
         if run.tally.stopped || Task.isCancelled { run.tally.stopped = true; return false }
         let turn = run.turn
-        let arrival: ChatTurnSteering.WaitingArrival? = if let session = turn.verifiedSessionID ?? turn.session {
+        let arrival: WaitingArrival? = if let session = turn.verifiedSessionID ?? turn.session {
             await ChatTurnSteering.shared.waitingArrival(in: session)
         } else { nil }
         let withdrawn = await doorManyWithdrawn(turn)
@@ -193,12 +193,17 @@ extension AppToolExecutor {
                 let result = try await perform("app", call, stepTurn, batchExecution)
                 if call["preview"] == .bool(true) { receipt = result }
                 else {
-                    receipt = try await TurnEngine.followDeterminedRead(result, isError: false,
-                        asked: "app", input: call, turn: turn, cancelFlagPath: turn.cancelFlagPath) { input, _ in
-                            try await TurnTraceContext.$automaticOrigin.withValue("body") {
-                                try await perform("app", input, turn, batchExecution)
-                            }
-                        }.0
+                    do {
+                        receipt = try await TurnEngine.followDeterminedRead(result, isError: false,
+                            asked: "app", input: call, turn: turn, cancelFlagPath: turn.cancelFlagPath) { input, _ in
+                                try await TurnTraceContext.$automaticOrigin.withValue("body") {
+                                    try await perform("app", input, turn, batchExecution)
+                                }
+                            }.0
+                    } catch {
+                        run.tally.stopped = true
+                        receipt = result
+                    }
                 }
             }
             catch is CancellationError {
@@ -419,7 +424,8 @@ extension AppToolExecutor {
             }
         }
         let proof = DoorClosingProof(previewed: base["preview"] == .bool(true) || !previewed.isEmpty,
-            settled: !(stopped || handedBack != nil || barrier != nil || receipts.count != entries.count || landed != receipts.count),
+            settled: !(stopped || handedBack != nil || barrier != nil || receipts.count != entries.count || landed != receipts.count
+                || receipts.contains { PersistedToolReceipt.asksJudgment($0.payload) }),
             unproven: entries.indices.first(where: { entries[$0].objectValue?["expect"] == nil && !tally.consumedReads.contains($0 + 1) })
                 .map { "step \($0 + 1) carried no expect" },
             permanent: zip(receipts, receiptSteps).first(where: { Self.doorFinal($0.0.payload) }).map { "step \($0.1)" },
@@ -457,7 +463,7 @@ private struct DoorManyTally: Sendable {
     var titles: [String] = []
     var stopped = false
     enum HandBack: Sendable {
-        case arrival(ChatTurnSteering.WaitingArrival)
+        case arrival(WaitingArrival)
         case ownerWithdrawal
     }
     var handedBack: HandBack?

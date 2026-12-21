@@ -31,9 +31,9 @@ struct ComposerContextRing: View {
         return ContextFillPresentation.usage(status)
     }
 
-    private var ringColor: Color {
+    private var ringColor: AnyShapeStyle {
         let pct = usage.percent
-        return pct >= 60 ? NativeAgentShell.trouble : NativeAgentShell.secondary
+        return pct >= 60 ? AnyShapeStyle(ShellInk.trouble) : AnyShapeStyle(ShellInk.quiet)
     }
 
     private var helpText: String {
@@ -56,7 +56,7 @@ struct ComposerContextRing: View {
                 .font(ShellType.labelMedium)
             if status == nil {
                 Circle()
-                    .stroke(NativeAgentShell.secondary, style: StrokeStyle(lineWidth: 1.5, dash: [2, 2]))
+                    .stroke(ShellInk.quiet, style: StrokeStyle(lineWidth: 1.5, dash: [2, 2]))
                     .frame(width: 11, height: 11)
             } else {
                 ZStack {
@@ -75,7 +75,7 @@ struct ComposerContextRing: View {
             if let status, status.budget > 0 {
                 Text((status.context_loaded == true ? "" : "~") + ContextFillPresentation.roundedPercent(usage.percent))
                     .font(ShellType.label)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
                     .monospacedDigit()
             }
         }

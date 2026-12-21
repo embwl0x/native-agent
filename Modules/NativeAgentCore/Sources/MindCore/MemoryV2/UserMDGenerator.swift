@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `UserMDGenerator.swift` | `UserMDGenerator`, `MemoryKindStamp.personKinds`, `UserMDAutogenMarkers.promptByteCap` |
+// Blueprint: | `UserMDGenerator.swift` | Render eligible pinned facts into the bounded generated section of the USER document held in mind and preserve the rest of it |
 
 public enum UserMDGeneratorError: Error, CustomStringConvertible, LocalizedError {
     case onboardingIncomplete
@@ -14,15 +14,15 @@ public enum UserMDGeneratorError: Error, CustomStringConvertible, LocalizedError
     public var failure: ToolFailureError {
         switch self {
         case .onboardingIncomplete:
-            return ToolFailureError("USER.md generation requires completed setup.", effects: .none,
+            return ToolFailureError("The USER document's generated section requires completed setup.", effects: .none,
                 owner: "Setup", tap: "Setup", personDecides: true,
                 code: "user_projection_setup_required", status: .refused,
-                instruction: "Complete setup before generating USER.md.")
+                instruction: "Complete setup before regenerating the USER document.")
         case .damagedExistingDocument(let reason):
-            return ToolFailureError("Existing USER.md is damaged: \(reason)", effects: .none, owner: "USER.md",
+            return ToolFailureError("The USER document held in mind is damaged: \(reason)", effects: .none, owner: "USER",
                 nextCall: ToolFailureError.call("app", ["action": .string("persona.read"), "args": .object(["kind": .string("user")])]),
                 code: "user_projection_document_damaged", status: .refused,
-                instruction: "Inspect USER.md and repair its encoding or section markers while preserving all authored text.")
+                instruction: "Read USER and repair its section markers while preserving all authored text.")
         }
     }
 
@@ -38,9 +38,8 @@ public actor UserMDGenerator {
 
     private let storage: MemoryStorage
     private let dataRoot: URL
-    private let personaRoot: URL?
     private let nowProvider: @Sendable () -> Date
-    private var pendingPersonas: Set<String> = []
+    private var pending = false
     private var pendingTask: Task<Void, Never>?
     private var stopped = false
     private var shutdownTask: Task<Void, Never>?
@@ -48,12 +47,10 @@ public actor UserMDGenerator {
     public init(
         storage: MemoryStorage,
         dataRoot: URL,
-        personaRoot: URL? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.storage = storage
         self.dataRoot = dataRoot
-        self.personaRoot = personaRoot
         self.nowProvider = now
     }
 
@@ -61,23 +58,12 @@ public actor UserMDGenerator {
         NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot)
     }
 
-    public nonisolated func userMDPath(persona: String) -> URL {
-        if let personaRoot {
-            return personaRoot.appendingPathComponent("USER.md")
-        }
-        return dataRoot
-            .appendingPathComponent("persona", isDirectory: true)
-            .appendingPathComponent(persona, isDirectory: true)
-            .appendingPathComponent("USER.md")
-    }
-
-    public func requestRegeneration(persona: String = MemoryV2Defaults.personaID) async throws {
+    public func requestRegeneration() async throws {
         guard !stopped else { throw CancellationError() }
         guard onboardingHasCompleted else {
             throw UserMDGeneratorError.onboardingIncomplete
         }
-        let projectionPersona = projectionPersona(for: persona)
-        pendingPersonas.insert(projectionPersona)
+        pending = true
         if pendingTask == nil {
             pendingTask = Task {
                 await flushPending()
@@ -86,21 +72,13 @@ public actor UserMDGenerator {
         }
     }
 
-    private func projectionPersona(for requestedPersona: String) -> String {
-        guard personaRoot != nil else { return requestedPersona }
-        return MemoryV2Defaults.personaID
-    }
-
     private func flushPending() async {
-        while !pendingPersonas.isEmpty {
-            let personas = pendingPersonas
-            pendingPersonas.removeAll()
-            for persona in personas {
-                do {
-                    _ = try await regenerateDocument(persona: persona)
-                } catch {
-                    nativeLog("UserMDGenerator: regeneration failed for %@: %@", persona, String(describing: error))
-                }
+        while pending {
+            pending = false
+            do {
+                try await regenerateDocument()
+            } catch {
+                nativeLog("UserMDGenerator: regeneration failed: %@", String(describing: error))
             }
         }
     }
@@ -119,54 +97,44 @@ public actor UserMDGenerator {
         shutdownTask = nil
     }
 
-    @discardableResult
-    public func regenerate(persona: String = MemoryV2Defaults.personaID) async throws -> URL {
+    public func regenerate() async throws {
         guard !stopped else { throw CancellationError() }
-        return try await regenerateDocument(persona: persona)
+        try await regenerateDocument()
     }
 
-    private func regenerateDocument(persona: String) async throws -> URL {
-        let projectionPersona = projectionPersona(for: persona)
-        let target = userMDPath(persona: projectionPersona)
-        let parent = target.deletingLastPathComponent()
-
+    private func regenerateDocument() async throws {
         let manifestPath = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionIntentPath)
         do {
-            try await DurableFiles.withFileLock(manifestPath) { [self, storage, nowProvider, target] in
+            try await DurableFiles.withFileLock(manifestPath) { [storage, nowProvider, dataRoot] in
                 guard try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: dataRoot) else {
                     throw UserMDGeneratorError.onboardingIncomplete
                 }
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                return try await DurableFiles.withFileLock(target) {
-                    let memories = try await storage.listMemories(
-                        persona: projectionPersona, status: "active", limit: nil
-                    )
-                    let now = nowProvider()
-                    let body = Self.renderBody(dataRoot: storage.dataRoot, memories: memories, now: now)
-                    try Self.replaceGeneratedBody(body, at: target)
+                let pins = try await storage.userDocumentPins(persona: MemoryV2Defaults.personaID)
+                let body = Self.renderBody(dataRoot: storage.dataRoot, pinned: pins, now: nowProvider())
+                let mind = try await MemoryStore.selfStorage(dataRoot: storage.dataRoot)
+                let genesis: String?
+                if try await mind.selfText(document: "USER") == nil {
+                    genesis = try await PersonaEngine(root: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+                        .genesisDocument(id: "USER")
+                } else {
+                    genesis = nil
+                }
+                try await mind.changeSelf(document: "USER", by: .memory, reason: "user_regenerated") { current in
+                    try Self.replacingGeneratedBody(body, in: current ?? genesis ?? "")
                 }
             }
-            RepairOwed.settle(dataRoot, operation: "memory.user_projection", evidence: .init(source: "memory", id: projectionPersona))
-            return target
+            RepairOwed.settle(dataRoot, operation: "memory.user_projection", evidence: .init(source: "memory", id: MemoryV2Defaults.personaID))
         } catch {
             if error is CancellationError { throw error }
             RepairOwed.owe(dataRoot, id: "user-projection:" + UUID().uuidString, kind: .act, operation: "memory.user_projection",
-                owner: target.path, words: "USER.md regeneration failed: \(error)")
+                owner: "USER", words: "Regenerating the USER document failed: \(error)")
             throw error
         }
     }
 
-    package static func atomicReplaceIfChanged(_ payload: String, existingBytes: Data?, at target: URL) throws {
-        let bytes = Data(payload.utf8)
-        if existingBytes == bytes { return }
-        try DurableFiles.writeDataAtomicDurable(bytes, to: target)
-    }
-
-
-    static func renderBody(dataRoot: URL, memories: [StoredMemory], now: Date) -> String {
+    private static func renderBody(dataRoot: URL, pinned: [StoredMemory], now: Date) -> String {
         var budget = UserMDAutogenMarkers.promptByteCap - "# USER\n".utf8.count
         var lines: [String] = []
-        let pinned = memories.filter { MemoryStorage.metadataFlag($0.metadata, "pinned") }
         for fact in userFacts(dataRoot: dataRoot, memories: pinned, now: now) {
             let singleLine = fact.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: " ")
             let line = "- \(singleLine)\n"
@@ -180,21 +148,21 @@ public actor UserMDGenerator {
     static func userFacts(dataRoot: URL, memories: [StoredMemory], now: Date = Date()) -> some Sequence<String> {
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, memories.map(\.metadata))
         return memories.lazy.compactMap { m -> String? in
-            guard let kind = MemoryRecallScoring.kind(of: m.metadata),
-                  Self.userIdentityKinds.contains(kind) else { return nil }
-            guard MemoryLifecycle.isRecallEligible(m.lifecycle) else { return nil }
-            guard MemoryRecallScoring.hasStarted(validFrom: m.validFrom, at: now) else { return nil }
-            guard MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: m.validTo, at: now) else { return nil }
-            guard !MemoryStorage.metadataFlag(m.metadata, MemoryStorage.pendingAdmissionKey) else { return nil }
-            guard MemoryCandidateQuality.isDurableCandidate(text: m.content) else { return nil }
-            let content = MemoryTextClip.memoryDisplayText(
-                m.content.replacingOccurrences(of: "\n", with: " "),
-                kind: MemoryRecallScoring.kind(of: m.metadata)
-            )
-            guard !content.isEmpty else { return nil }
+            guard let content = Self.userFactText(m, now: now) else { return nil }
             return MemoryDataProvenance.presentation(
                 MemorySenseProvenance.presentation(content, metadata: m.metadata), metadata: m.metadata, trust: trust)
         }
+    }
+
+    static func userFactText(_ memory: StoredMemory, now: Date) -> String? {
+        guard let kind = MemoryRecallScoring.kind(of: memory.metadata), userIdentityKinds.contains(kind),
+              MemoryLifecycle.isRecallEligible(memory.lifecycle),
+              MemoryRecallScoring.hasStarted(validFrom: memory.validFrom, at: now),
+              MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: memory.validTo, at: now),
+              !MemoryStorage.metadataFlag(memory.metadata, MemoryStorage.pendingAdmissionKey),
+              MemoryCandidateQuality.isDurableCandidate(text: memory.content) else { return nil }
+        let content = MemoryTextClip.memoryDisplayText(memory.content.replacingOccurrences(of: "\n", with: " "), kind: kind)
+        return content.isEmpty ? nil : content
     }
 
     static let userIdentityKinds: Set<String> = MemoryKindStamp.personKinds
@@ -208,28 +176,16 @@ public actor UserMDGenerator {
     }
 
 
-    private static func replaceGeneratedBody(_ body: String, at url: URL) throws {
+    private static func replacingGeneratedBody(_ body: String, in document: String) throws -> String {
         let generated = "\(bodyStartMarker)\n\(body)\(body.hasSuffix("\n") ? "" : "\n")\(bodyEndMarker)"
-        let bytes: Data
-        do {
-            bytes = try Data(contentsOf: url)
-        } catch let error as CocoaError where error.isFileAbsent {
-            try atomicReplaceIfChanged(generated + "\n", existingBytes: nil, at: url)
-            return
-        } catch {
-            throw UserMDGeneratorError.damagedExistingDocument("unreadable: \(error)")
-        }
-        guard var document = String(validating: bytes, as: UTF8.self) else {
-            throw UserMDGeneratorError.damagedExistingDocument("not valid UTF-8")
-        }
-        let layout = try documentLayout(document)
-        if let range = layout.generatedBody {
+        var document = document
+        if let range = try documentLayout(document).generatedBody {
             document.replaceSubrange(range, with: generated)
         } else {
             if !document.isEmpty && !document.hasSuffix("\n") { document += "\n" }
             document += generated + "\n"
         }
-        try atomicReplaceIfChanged(document, existingBytes: bytes, at: url)
+        return document
     }
 
     nonisolated static func documentLayout(_ document: String) throws -> (generatedBody: Range<String.Index>?, authored: Bool) {
@@ -249,6 +205,28 @@ public actor UserMDGenerator {
         return (body, authored)
     }
 
+    nonisolated static func arrived(_ document: String) -> String {
+        guard (try? documentLayout(document)) == nil else { return document }
+        let marks = [preambleStartMarker, preambleEndMarker, bodyStartMarker, bodyEndMarker]
+        let byteOrder = document.first == "\u{FEFF}" ? "\u{FEFF}" : ""
+        var kept = byteOrder
+        var line = ""
+        func take() {
+            var words = Substring(line)
+            if words.last == "\n" || words.last == "\r\n" { words.removeLast() }
+            if words.last == "\r" { words.removeLast() }
+            if words.first == "\u{FEFF}" { words.removeFirst() }
+            if !marks.contains(String(words)) { kept += line }
+            line = ""
+        }
+        for character in document.dropFirst(byteOrder.count) {
+            line.append(character)
+            if character == "\n" || character == "\r\n" { take() }
+        }
+        take()
+        return kept
+    }
+
     private nonisolated static func section(in lines: [Substring], start: String, end: String) throws -> Range<String.Index>? {
         let starts = lines.filter { $0 == start }
         let ends = lines.filter { $0 == end }
@@ -258,11 +236,5 @@ public actor UserMDGenerator {
             throw UserMDGeneratorError.damagedExistingDocument("section markers are missing, duplicated, or out of order")
         }
         return opening.startIndex..<closing.endIndex
-    }
-}
-
-extension UserMDGenerator {
-    public func regenerate() async throws -> URL {
-        try await self.regenerate(persona: MemoryV2Defaults.personaID)
     }
 }

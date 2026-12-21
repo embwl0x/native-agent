@@ -54,6 +54,7 @@ private struct TrustFaceWorkbench: View {
                 NativeEmptyState(title: "I can't read the Mac control policy yet", detail: "On Trust, choose Read Trust again.")
             }
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 }
 
@@ -90,11 +91,17 @@ private struct TrustFaceWorkbench: View {
             priorController.window?.contentView = nil
         }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
-            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = title
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        let room = content
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background { ShellSheet() }
+            .tint(NativeAgentShell.text)
         var placed = false
         if let frame {
-            let host = NSHostingView(rootView: content)
+            let host = NSHostingView(rootView: room)
             host.sizingOptions = []
             let surface = NSView()
             window.contentView = surface
@@ -108,7 +115,7 @@ private struct TrustFaceWorkbench: View {
             window.contentMinSize = frame.minimum
             if !placed { window.setContentSize(NSSize(width: 900, height: 700)) }
         } else {
-            window.contentViewController = NSHostingController(rootView: content)
+            window.contentViewController = NSHostingController(rootView: room)
         }
         if !placed { window.center() }
         let controller = NSWindowController(window: window)

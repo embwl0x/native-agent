@@ -13,16 +13,23 @@ extension InlineCards {
     @MainActor
     public static func cardsByRow(
         _ pairs: [(rowID: String, interaction: InlineInteraction)], messages: [ChatMessage],
-        sessionID: String, dataRoot: URL, coordinator: InlineInteractionCoordinator
+        sessionID: String, dataRoot: URL, coordinator: InlineInteractionCoordinator,
+        collapsedCards: InlineInteractionCoordinator.CollapsedCards? = nil,
+        mirrorLookup: (@Sendable (String, String) async throws -> InlineInteraction?)? = nil
     ) async throws -> (cardsByRow: [String: [TranscriptReadout.Card]], heading: String) {
         var built: [String: [TranscriptReadout.Card]] = [:]
-        var collapsed = InlineInteractionCoordinator.collapsedCards(pairs)
+        var collapsed = collapsedCards ?? InlineInteractionCoordinator.collapsedCards(pairs)
         var origins = collapsed.pairs.map { (rowID: $0.rowID, interaction: $0.interaction, sessionID: sessionID) }
         for message in messages {
             if let mirror = message.metadata?.interactionMirror {
                 do {
-                    if let interaction = try await coordinator.interaction(
-                        id: mirror.interactionID, sessionID: mirror.sessionID) {
+                    let interaction: InlineInteraction?
+                    if let mirrorLookup {
+                        interaction = try await mirrorLookup(mirror.interactionID, mirror.sessionID)
+                    } else {
+                        interaction = try await coordinator.interaction(id: mirror.interactionID, sessionID: mirror.sessionID)
+                    }
+                    if let interaction {
                         origins.append((message.id, interaction, mirror.sessionID))
                     }
                 } catch {
@@ -142,8 +149,8 @@ public enum MessageGrouper {
             return projection
         }
     }
-    public static func projection(for messages: [ChatMessage], structureVersion: UInt64? = nil) -> GroupedTranscript {
-        GroupedTranscript(base: _compute(for: messages), structureVersion: structureVersion)
+    public static func projection(for messages: [ChatMessage]) -> GroupedTranscript {
+        GroupedTranscript(base: _compute(for: messages))
     }
     static func _compute(for messages: [ChatMessage]) -> [MessageGroup] {
         TranscriptGrouping.groups(messages)

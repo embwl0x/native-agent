@@ -36,16 +36,20 @@ extension MemoryStorage {
             return queue
         }
         let source = try open(scratch.appendingPathComponent("safety.sqlite"), bytes: safetyBytes)
-        let (ids, tombstones) = try source.read { db in
+        let (ids, tombstones, owners) = try source.read { db in
             let ids = try String.fetchAll(db, sql: "SELECT record_id FROM forgotten_memory_ids")
             let rows = try Row.fetchAll(db, sql: "SELECT content, rejected_at, reason, embedding, embedding_epoch FROM tombstones")
-            return (ids, rows)
+            return (ids, rows, try Self.presentationOwners(db))
         }
         try source.close()
-        guard !ids.isEmpty || !tombstones.isEmpty else { return nil }
+        guard !ids.isEmpty || !tombstones.isEmpty || !owners.isEmpty else { return nil }
         let image = scratch.appendingPathComponent("target.sqlite")
         let destination = try open(image, bytes: target(Self.databaseRelativePath))
         try destination.write { db in
+            let restored = try Self.presentationOwners(db)
+            for (key, owner) in owners where restored[key] != owner {
+                try Self.replacePresentationOwner(key, with: owner, in: db)
+            }
             let epoch = try Self.embeddingEpochState(in: db).activeEpoch
             for id in ids {
                 try db.execute(sql: "INSERT INTO forgotten_memory_ids VALUES (?) ON CONFLICT(record_id) DO NOTHING", arguments: [id])

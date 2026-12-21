@@ -15,6 +15,7 @@ public struct TurnEnvelope: Sendable, Equatable {
     public private(set) var declaredRemote: Bool?
     public let workIdentity: String?
     public var answerExperienceID: String?
+    public private(set) var senderIsNotOwner: Bool?
 
     public init(
         surface: String,
@@ -25,7 +26,8 @@ public struct TurnEnvelope: Sendable, Equatable {
         deliveryRoute: DeliveryRoute? = nil,
         declaredRemote: Bool? = nil,
         workIdentity: String? = nil,
-        answerExperienceID: String? = nil
+        answerExperienceID: String? = nil,
+        senderIsNotOwner: Bool? = nil
     ) {
         self.surface = surface
         self.agent = agent
@@ -36,6 +38,7 @@ public struct TurnEnvelope: Sendable, Equatable {
         self.declaredRemote = declaredRemote
         self.workIdentity = workIdentity
         self.answerExperienceID = answerExperienceID
+        self.senderIsNotOwner = senderIsNotOwner
     }
 
     public static func native(_ workIdentity: String, surface: String = "chat") -> TurnEnvelope {
@@ -70,6 +73,11 @@ public struct TurnEnvelope: Sendable, Equatable {
         return copy
     }
 
+    public var otherSender: String? {
+        guard senderIsNotOwner == true else { return nil }
+        return [surface, verifiedUserId].compactMap { $0 }.joined(separator: ":")
+    }
+
     public var replyRoute: DeliveryRoute {
         deliveryRoute ?? DeliveryRoute(surface: surface)
     }
@@ -97,6 +105,7 @@ public struct TurnEnvelope: Sendable, Equatable {
         put("answerExperienceID", approvalOrigin ? answerExperienceID.trimmedNonEmpty : answerExperienceID)
         put("chatId", verifiedChatId)
         put("userId", verifiedUserId)
+        if let senderIsNotOwner { object["senderIsNotOwner"] = .bool(senderIsNotOwner) }
         if !approvalOrigin, let door = deliveryRoute?.surface.trimmedNonEmpty, door != surface {
             object["routeSurface"] = .string(door)
         }
@@ -131,6 +140,12 @@ public struct TurnEnvelope: Sendable, Equatable {
         case .null? where approvalSurface != nil: declaredRemote = nil
         default: return nil
         }
+        let senderIsNotOwner: Bool?
+        switch object["senderIsNotOwner"] {
+        case .bool(let value)?: senderIsNotOwner = value
+        case nil: senderIsNotOwner = nil
+        default: return nil
+        }
         let route = ChatToolSessionContext.ReplyRoute(
             surface: read(approvalSurface == nil ? "routeSurface" : "surface") ?? surface,
             destinationId: read("destinationId"),
@@ -148,7 +163,8 @@ public struct TurnEnvelope: Sendable, Equatable {
             deliveryRoute: approvalSurface == nil || route.stringFields.count > 1 ? route : nil,
             declaredRemote: declaredRemote,
             workIdentity: read("workIdentity"),
-            answerExperienceID: read("answerExperienceID")
+            answerExperienceID: read("answerExperienceID"),
+            senderIsNotOwner: senderIsNotOwner
         )
     }
 

@@ -178,8 +178,8 @@ public actor BackgroundLoopLifetimes {
         }
     }
 
-    public func status() async -> [LoopStatus] {
-        let states = await scheduler.allLoopStates()
+    public func status(only id: String? = nil) async -> [LoopStatus] {
+        let states = await scheduler.allLoopStates(only: id)
         let currentRegistrations = registrations
         let running = started
         var result: [LoopStatus] = []
@@ -207,7 +207,7 @@ public actor BackgroundLoopLifetimes {
                 firstSeenAt: state.firstSeenAt
             ))
         }
-        for registration in currentRegistrations.values {
+        for registration in currentRegistrations.values where id == nil || registration.loopId == id {
             if case .disabled(let loopId, let reason) = registration {
                 result.append(LoopStatus(
                     name: loopId, wake: nil, lastRun: nil, nextRun: nil,

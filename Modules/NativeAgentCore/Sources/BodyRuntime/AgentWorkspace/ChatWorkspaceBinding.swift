@@ -25,9 +25,9 @@ package enum ChatWorkspaceBinding {
     }
 
     package static func breath(turn: Turn, dataRoot: URL, scope: String, peer: Bool, since: Date?,
-                               shown: Set<String>, at: Date) async -> (text: String?, read: Bool, acts: [String]) {
+                               shown: Set<String>, lineage: Set<String>, at: Date) async -> (text: String?, read: Bool, acts: [String]) {
         let reading = await AgentScreen.breath(dataRoot: dataRoot, scope: scope, peer: peer,
-                                               since: since, shown: shown, now: at)
+                                               since: since, shown: shown, lineage: lineage, now: at)
         if let text = reading.text {
             TurnTraceBus.fireFromContext(kind: "context.breath", sessionId: scope,
                 payload: .object(["lines": .array(text.components(separatedBy: "\n").map(JSONValue.string)),

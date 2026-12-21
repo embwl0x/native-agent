@@ -120,7 +120,7 @@ private struct AuthoredSecretForm: View {
                     } catch { return .interrupted(error) }
                 }
             }
-        } else { Text("I have no keychain place for this entry, so I can't take it here.").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+        } else { Text("I have no keychain place for this entry, so I can't take it here.").font(ShellType.label).foregroundStyle(ShellInk.quiet) }
     }
 }
 

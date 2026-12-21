@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFaces.swift` | Face page registration, catalog and snapshot publication, with actor-held sources and demands |
+// Blueprint: | `PartFaces.swift` | Face page registration, catalog and snapshot publication, with actor-held sources and demands; every snapshot it keeps and sends is marked (`PartFaces+Marks`) by the body's catalog answer once installed (`marks`, which marks what it already holds under new revisions); a reader leaving stops delivery and leaves the slot the Face holds, and only a page its owner removes leaves the feed |
 
 public actor PartFaces {
     public typealias Call = @Sendable (_ id: String, _ input: JSONValue, _ version: String) async -> PartCallResult<PartFace>
@@ -23,6 +23,8 @@ public actor PartFaces {
         }
     }
     private(set) var run: Run?
+    public typealias Authority = @Sendable (PartFace.Call) -> Bool
+    private(set) var authority: Authority?
     struct UndoKey: Hashable {
         let page: String; let row: String; let door: String; let device: String?; let renderer: UUID?
     }
@@ -42,9 +44,9 @@ public actor PartFaces {
         await flush()
     }
 
-    public func observe(page: String, reader: UUID, renderer: UUID, titleOnly: Bool = false) async {
+    public func observe(page: String, reader: UUID, renderer: UUID, titleOnly: Bool = false, seen: Bool = true) async {
         publication.yield(.observe(page, snapshots[page] ?? reads[page]?.transient, reader, renderer, titleOnly))
-        if !titleOnly { view(page, reader: reader, renderer: renderer) }
+        if !titleOnly, seen { view(page, reader: reader, renderer: renderer) }
         await flush()
     }
 
@@ -110,6 +112,7 @@ public actor PartFaces {
 
     private enum Publication: Sendable {
         case snapshot(String, PartFaceSnapshot)
+        case removal(String, PartFaceSnapshot)
         case transient(String, PartFaceSnapshot?)
         case observe(String, PartFaceSnapshot?, UUID, UUID, Bool)
         case release(UUID)
@@ -127,10 +130,11 @@ public actor PartFaces {
         self.publication = publication
         publishing = Task.detached {
             var readers: [UUID: (renderer: UUID, slots: Set<FaceKey>)] = [:]
-            var transients: Set<FaceKey> = []
+            var gone: Set<FaceKey> = []
             for await value in values {
                 switch value {
                 case .snapshot(let id, let snapshot):
+                    gone.subtract([key(id), .pageTitle(id)])
                     if let feed, key(id) != .page(id) || readers.values.contains(where: { $0.slots.contains(key(id)) }) {
                         await feed.post(snapshot, at: key(id))
                     }
@@ -138,9 +142,21 @@ public actor PartFaces {
                         await feed.post(PageTitleFace(title: snapshot.face?.title), at: .pageTitle(id))
                     }
                     NotificationCenter.default.post(PageFacePublished(page: id), subject: id as NSString)
+                case .removal(let id, let snapshot):
+                    if let feed {
+                        if key(id) != .page(id) || readers.values.contains(where: { $0.slots.contains(key(id)) }) {
+                            await feed.post(snapshot, at: key(id))
+                            if key(id) == .page(id) { gone.insert(key(id)) }
+                        } else { await feed.remove(key(id)) }
+                        if readers.values.contains(where: { $0.slots.contains(.pageTitle(id)) }) {
+                            await feed.post(PageTitleFace(title: nil), at: .pageTitle(id))
+                            gone.insert(.pageTitle(id))
+                        } else { await feed.remove(.pageTitle(id)) }
+                    }
+                    NotificationCenter.default.post(PageFacePublished(page: id), subject: id as NSString)
                 case .transient(let id, let snapshot):
-                    if let snapshot { transients.insert(key(id)); await feed?.post(snapshot, at: key(id)) }
-                    else { transients.remove(key(id)); await feed?.remove(key(id)) }
+                    if let snapshot { await feed?.post(snapshot, at: key(id)) }
+                    else { await feed?.remove(key(id)) }
                 case .observe(let id, let snapshot, let reader, let renderer, let titleOnly):
                     let slot: FaceKey = titleOnly ? .pageTitle(id) : key(id)
                     readers[reader, default: (renderer: renderer, slots: [])].slots.insert(slot)
@@ -149,14 +165,13 @@ public actor PartFaces {
                         else { await feed.post(snapshot, at: slot) }
                     }
                 case .release(let identity), .releaseRenderer(let identity):
-                    let released = readers.filter {
-                        if case .release = value { return $0.key == identity }
-                        return $0.value.renderer == identity
+                    readers = readers.filter {
+                        if case .release = value { return $0.key != identity }
+                        return $0.value.renderer != identity
                     }
-                    for reader in released.keys { readers.removeValue(forKey: reader) }
-                    for slot in Set(released.values.flatMap(\.slots))
-                    where !readers.values.contains(where: { $0.slots.contains(slot) }) && !transients.contains(slot) {
-                        if let feed { await feed.remove(slot) }
+                    for slot in gone where !readers.values.contains(where: { $0.slots.contains(slot) }) {
+                        gone.remove(slot)
+                        await feed?.remove(slot)
                     }
                 case .catalog(let catalog):
                     if let feed { await feed.post(catalog, at: PageFaceKey.catalog) }
@@ -306,6 +321,7 @@ public actor PartFaces {
 
     private func publish(_ snapshot: PartFaceSnapshot, page id: String, source: Source? = nil) {
         guard !stopped, !Task.isCancelled else { return }
+        var snapshot = Self.marked(snapshot, authority)
         if let source { sources[id] = source }
         if snapshot.status == .ready, let source, !source.native { drawnFrom[id] = source.input } else { drawnFrom.removeValue(forKey: id) }
         let last = snapshots[id]
@@ -313,10 +329,20 @@ public actor PartFaces {
             || last?.owed != snapshot.owed || last?.levers != snapshot.levers
             || last?.keyLevers != snapshot.keyLevers || last?.error != snapshot.error
             || last?.readingSources != snapshot.readingSources else { return }
-        var snapshot = snapshot
         snapshot.pageRevision = UUID().uuidString
         snapshots[id] = snapshot
         publication.yield(.snapshot(id, snapshot))
+    }
+
+    public func marks(_ authority: @escaping Authority) {
+        guard !stopped else { return }
+        self.authority = authority
+        for (id, snapshot) in snapshots where snapshot.face != nil || snapshot.levers != nil || snapshot.keyLevers != nil {
+            var marked = Self.marked(snapshot, authority)
+            marked.pageRevision = UUID().uuidString
+            snapshots[id] = marked
+            publication.yield(.snapshot(id, marked))
+        }
     }
 
     public func register(page id: String, read: @escaping Read) {
@@ -337,9 +363,9 @@ public actor PartFaces {
                                  levers: [PartFace.Section], presentingTurn: String? = nil, leaving: Bool = false, glass: GlassLook? = nil) {
         guard !stopped, !Task.isCancelled else { return }
         gate(id).write {
-            let snapshot = PartFaceSnapshot(part: subject, version: version, sourceEpoch: 0, status: .ready, face: face, error: nil,
-                owed: false, levers: levers, pageRevision: UUID().uuidString, presentingTurn: presentingTurn, leaving: leaving ? true : nil,
-                glass: glass)
+            let snapshot = PartFaceSnapshot(part: subject, version: version, sourceEpoch: 0, status: .ready,
+                face: Self.marked(face, authority), error: nil, owed: false, levers: Self.marked(levers, authority),
+                pageRevision: UUID().uuidString, presentingTurn: presentingTurn, leaving: leaving ? true : nil, glass: glass)
             reads[id]?.transient = snapshot
             publication.yield(.transient(id, snapshot))
         }
@@ -641,7 +667,7 @@ public actor PartFaces {
     private func publishRemoval(_ id: String) {
         inverses = inverses.filter { $0.key.page != id }
         guard !stopped else { return }
-        publication.yield(.snapshot(id, .init(part: id, version: nil, sourceEpoch: 0, status: .unavailable, face: nil,
+        publication.yield(.removal(id, .init(part: id, version: nil, sourceEpoch: 0, status: .unavailable, face: nil,
             error: .init(code: "page_removed", message: "The owner removed the \(id) face."), owed: false)))
     }
 

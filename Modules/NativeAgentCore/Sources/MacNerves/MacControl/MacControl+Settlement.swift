@@ -134,7 +134,6 @@ extension MacControl {
         reason: String,
         trigger: String,
         policy _: MacControlPolicy,
-        body _: [String: JSONValue],
         turn: Turn
     ) async {
         guard let auditDataRoot else { return }

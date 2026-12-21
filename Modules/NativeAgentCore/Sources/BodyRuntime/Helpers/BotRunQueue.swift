@@ -79,6 +79,8 @@ public struct BotRunQueue: Sendable {
         let briefVersion: Int
         let admittedAt: Date
         var executionAdmittedAt: Date? = nil
+        var agentBrief: ShelfEntry.AgentBrief?
+        var sources: [String]?
     }
 
     private func claimRecord(_ id: UUID) -> URL {
@@ -104,6 +106,8 @@ public struct BotRunQueue: Sendable {
                 headline: "Interrupted helper request", findings: "", changedSinceLastGood: "",
                 uncertainties: [detail], runHealth: .partial, spend: ShelfSpend(tokens: nil, seconds: 0))
             entry.status = .interrupted
+            entry.agentBrief = claim.agentBrief
+            entry.sources = claim.sources
             entry.statusDetail = detail
             entry.sessionID = BotDefinition.sessionID(for: id)
             try shelf.appendLocked(entry)
@@ -145,7 +149,12 @@ public struct BotRunQueue: Sendable {
                     return BotRunReceipt(runID: claim.requestID, accepted: false, reason: BotRunAdmissionError.alreadyRunning.rawValue)
                 }
                 let text = (context?.isEmpty ?? true) ? nil : context
-                if origin == .event { try reconcileAbandoned(id, requests: &requests) }
+                if origin == .event {
+                    if let hold = bot.automaticHold {
+                        return BotRunReceipt(runID: UUID(), accepted: false, reason: hold)
+                    }
+                    try reconcileAbandoned(id, requests: &requests)
+                }
                 if var existing = requests[id] {
                     guard origin == .event else {
                         return BotRunReceipt(runID: existing.runID, accepted: false, reason: BotRunAdmissionError.alreadyRunning.rawValue)
@@ -406,8 +415,12 @@ public struct BotRunQueue: Sendable {
                       unsafe metadata.withUnsafeBytes({ unsafe Darwin.write(descriptor, $0.baseAddress, $0.count) }) == metadata.count else {
                     throw StandingBotsError.corruptStore("bot run claim metadata unavailable")
                 }
-                try disk.write(Claim(requestID: admittedID, briefVersion: bot.briefVersion, admittedAt: Date()),
-                               at: claimRecord(id))
+                var claim = Claim(requestID: admittedID, briefVersion: bot.briefVersion, admittedAt: Date())
+                if bot.briefAgentWhen != nil, scheduled != nil || provenance != nil {
+                    claim.agentBrief = .init(name: bot.name, access: fileAccessCeiling ?? .init())
+                    claim.sources = steeringSources.isEmpty ? nil : steeringSources
+                }
+                try disk.write(claim, at: claimRecord(id))
                 if runID != nil {
                     requests.removeValue(forKey: id)
                     try disk.write(requests, at: path)

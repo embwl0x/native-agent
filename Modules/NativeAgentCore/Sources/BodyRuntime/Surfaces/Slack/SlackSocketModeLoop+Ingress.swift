@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import MacNerves
 import MindCore
 import PersistenceCore
@@ -44,6 +45,7 @@ extension SlackSocketModeLoop {
                 verifiedChatID: inbound.channelId,
                 verifiedUserID: inbound.userId,
                 replyRoute: replyRoute,
+                attribution: MessageAttribution(.person(account: inbound.teamId + ":" + inbound.userId), relay: .init(surface: "slack")),
                 queryUserMessage: inbound.text
             )
             let turn = request.turn(dataRoot: handler.turn.dataRoot, id: handler.turn.id, parent: handler.turn).with(\.macContinuation, takeover)

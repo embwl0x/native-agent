@@ -9,28 +9,29 @@ import MacNerves
 // Blueprint: | `InlineInteractionCoordinator+ChatLifecycle.swift` | `InlineInteractionCoordinator`; Verify control effects. |
 
 extension InlineInteractionCoordinator {
+    nonisolated static func answeredRepeatKey(_ interaction: InlineInteraction) -> String? {
+        guard interaction.kind != .choose else { return nil }
+        switch interaction.state {
+        case .declined: return "declined|" + Self.askKey(interaction)
+        case .failed(let reason): return "failed|\(reason)|" + Self.askKey(interaction)
+        default: return nil
+        }
+    }
+
     private static func collapsingAnsweredRepeats(
         _ pairs: [(rowID: String, interaction: InlineInteraction)]
     ) -> (pairs: [(rowID: String, interaction: InlineInteraction)], counts: [String: Int]) {
-        func answeredKey(_ interaction: InlineInteraction) -> String? {
-            guard interaction.kind != .choose else { return nil }
-            switch interaction.state {
-            case .declined: return "declined|" + Self.askKey(interaction)
-            case .failed(let reason): return "failed|\(reason)|" + Self.askKey(interaction)
-            default: return nil
-            }
-        }
         var kept: [(rowID: String, interaction: InlineInteraction)] = []
         var counts: [String: Int] = [:]
         var index = 0
         while index < pairs.count {
-            guard let key = answeredKey(pairs[index].interaction) else {
+            guard let key = answeredRepeatKey(pairs[index].interaction) else {
                 kept.append(pairs[index])
                 index += 1
                 continue
             }
             var end = index
-            while end + 1 < pairs.count, answeredKey(pairs[end + 1].interaction) == key { end += 1 }
+            while end + 1 < pairs.count, answeredRepeatKey(pairs[end + 1].interaction) == key { end += 1 }
             let survivor = pairs[end]
             kept.append(survivor)
             if end > index { counts[survivor.interaction.id] = end - index + 1 }
@@ -39,7 +40,7 @@ extension InlineInteractionCoordinator {
         return (kept, counts)
     }
 
-    public struct CollapsedCards {
+    public struct CollapsedCards: Sendable {
         public var pairs: [(rowID: String, interaction: InlineInteraction)]
         public var counts: [String: Int]
         public var foldedCount: Int
@@ -61,7 +62,7 @@ extension InlineInteractionCoordinator {
         )
     }
 
-    private static func askKey(_ interaction: InlineInteraction) -> String {
+    private nonisolated static func askKey(_ interaction: InlineInteraction) -> String {
         "\(interaction.kind.rawValue)|\(interaction.target)|\(interaction.mode?.rawValue ?? "")"
     }
 

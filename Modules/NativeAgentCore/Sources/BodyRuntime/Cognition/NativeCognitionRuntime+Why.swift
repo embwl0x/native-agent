@@ -6,17 +6,24 @@ import SenseCore
 // Blueprint: | `NativeCognitionRuntime+Why.swift` | Read checked explanation evidence and disclose it at its permitted scope |
 
 extension NativeCognitionRuntime {
-    private static func whyEvents(dataRoot: URL) async throws -> (events: [TurnTraceEvent], traceGaps: [JSONValue]) {
+    private static func whyEvents(dataRoot: URL, session: String, wanted: String?) async throws -> (events: [TurnTraceEvent], traceGaps: [JSONValue]) {
         let reader = TurnTraceRecentReader(dataRootOverride: dataRoot)
         let now = Date()
+        let kinds = ["turn.accepted", "mind.why"] + Array(TurnTraceEvent.terminalKinds)
         var events: [TurnTraceEvent] = []
         var traceGaps: [JSONValue] = []
         for offset in 0..<2 {
             guard let day = TurnTracePersistLane.dayCalendar.date(byAdding: .day, value: -offset, to: now) else {
                 throw PersistenceCoreError.ioFailure("Could not resolve the record day.")
             }
-            let snapshot = try await reader.read(now: day, includeFirstRetainedAt: false)
-            events += snapshot.events
+            let snapshot = try await reader.read(now: day, kinds: kinds, sessionID: session,
+                includeFirstRetainedAt: false, includeUnreadableScope: true)
+            if snapshot.limitReached, let wanted, !wanted.isEmpty,
+               let bounds = TurnTracePersistLane.dayCalendar.dateInterval(of: .day, for: day) {
+                let exact = try await reader.read(now: bounds.end.addingTimeInterval(-0.001), since: bounds.start,
+                    trace: wanted, kinds: kinds, sessionID: session, includeFirstRetainedAt: false)
+                events += snapshot.events.filter { $0.turnId != wanted } + exact.events
+            } else { events += snapshot.events }
             if snapshot.limitReached || snapshot.unreadable > 0 {
                 traceGaps.append(.object([
                     "source": .string("detail"),
@@ -90,10 +97,11 @@ extension NativeCognitionRuntime {
             envelope.agent == nil ? envelope.replyRoute.surface : "bridge")
         let destination = envelope.replyRoute.destinationId
         let thread = envelope.replyRoute.threadId
+        let wanted = wantedTurn?.trimmingCharacters(in: .whitespacesAndNewlines)
         let traced: [TurnTraceEvent]
         let traceGaps: [JSONValue]
         do {
-            (traced, traceGaps) = try await Self.whyEvents(dataRoot: dataRoot)
+            (traced, traceGaps) = try await Self.whyEvents(dataRoot: dataRoot, session: session, wanted: wanted)
         } catch {
             return .object(["status": .string("unavailable"), "detail": .string(error.localizedDescription)])
         }
@@ -102,7 +110,6 @@ extension NativeCognitionRuntime {
                 && $0.destinationId == destination && $0.threadId == thread
         }
         let byTurn = Dictionary(grouping: events, by: \.turnId)
-        let wanted = wantedTurn?.trimmingCharacters(in: .whitespacesAndNewlines)
         var recent: [String] = []
         for event in events where event.kind == "mind.why" && !recent.contains(event.turnId) {
             recent.append(event.turnId)

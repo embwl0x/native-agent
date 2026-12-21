@@ -38,7 +38,7 @@ public struct CapabilityLifecycleCommands: Sendable {
     public func managePart(verb: String, input: [String: JSONValue], steer: [String], turn: Turn,
                            invocation: Parts.Invocation) async -> CapabilityCommandOutcome {
         var result = await runPart(verb: verb, input: input, steer: steer, turn: turn, invocation: invocation)
-        result.refreshTools = input["preview"] != .bool(true) && !["read", "list"].contains(verb)
+        result.refreshTools = input["preview"] != .bool(true) && !["read", "read-version", "list"].contains(verb)
         return result
     }
 
@@ -100,11 +100,19 @@ public struct CapabilityLifecycleCommands: Sendable {
                 return CapabilityCommandOutcome(false, "\(id.isEmpty ? "The ability" : id) was not saved: \(error.localizedDescription)", ["effects": .string(
                     "none")])
             }
-        case "read", "list":
+        case "read", "read-version", "list":
             do {
                 let offset: Int = if case .int(let n)? = input["offset"] { Int(n) } else { 0 }
                 let step: Int? = if case .int(let n)? = input["step"] { Int(n) } else { nil }
-                let read = verb == "list" ? try parts.list(offset: offset) : try await parts.read(id, offset: offset, step: step)
+                let read: JSONValue
+                if verb == "read-version" {
+                    guard let version = input["version"]?.stringValue else {
+                        return CapabilityCommandOutcome(false, "Read an exact part with its candidate digest in version.", [:])
+                    }
+                    read = try parts.readVersion(id, version: version, offset: offset, turn: turn)
+                } else {
+                    read = verb == "list" ? try parts.list(offset: offset) : try await parts.read(id, offset: offset, step: step)
+                }
                 let reply = ToolResult(read)
                 let fields: [String: JSONValue] = if case .object(let fields) = reply.payload { fields } else { [:] }
                 let exactStatus = fields["status"]?.stringValue == reply.status
@@ -139,7 +147,7 @@ public struct CapabilityLifecycleCommands: Sendable {
                 card = try await ApprovalInbox(root: dataRoot).askUserToInstallScript(
                     skill: name, skillID: fields["id"]?.scalarText ?? id,
                     digest: digest, why: outcome.text,
-                    script: try JSONValue.object(shown).serialize(pretty: false), turn: turn)
+                    script: try Self.reviewText(shown), turn: turn)
             } catch {
                 return CapabilityCommandOutcome(false, outcome.text + " The card asking the user did not file (\(String(describing: error))): tell them.",
                     fields)
@@ -172,5 +180,69 @@ public struct CapabilityLifecycleCommands: Sendable {
             + (decided.decisions > 1 ? ", decision \(decided.decisions) on that row." : "."),
             kept.fields.merging(["decided_row": .string(decided.id), "decisions_on_row": .int(Int64(decided.decisions))]) { $1 },
             toolStatus: kept.toolStatus)
+    }
+
+    private static func reviewText(_ shown: [String: JSONValue]) throws -> String {
+        var parts = [shown["code"]?.stringValue ?? ""]
+        for (key, title) in [("manifest", "What it declares"), ("fixtures", "Its rehearsals"), ("dependencyShapes", "What it calls"),
+                             ("prior", "The version it replaces")] {
+            guard let value = shown[key], value != .null else { continue }
+            parts.append(title + ":\n" + (try plain(value, indent: "  ")).joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private static func plain(_ value: JSONValue, indent: String) throws -> [String] {
+        func leaf(_ value: JSONValue) throws -> String? {
+            switch value {
+            case .bool(let flag): return flag ? "yes" : "no"
+            case .null, .int, .double, .string: return try value.serialize(pretty: false)
+            case .array(let items):
+                guard !items.isEmpty, items.allSatisfy({ $0.arrayValue == nil && $0.objectValue == nil }) else { return nil }
+                return try items.map { try $0.serialize(pretty: false) }.joined(separator: ", ")
+            case .object: return nil
+            }
+        }
+        func bare(_ value: JSONValue) -> Bool {
+            switch value {
+            case .null, .bool(false): true
+            case .string(let text): text.isEmpty
+            case .array(let items): items.isEmpty
+            case .object(let fields): fields.isEmpty
+            default: false
+            }
+        }
+        switch value {
+        case .object(let fields):
+            let keys = fields.keys.sorted()
+            var words: [String: String] = [:]
+            for key in keys where key.range(of: "^[a-z][A-Za-z0-9]*$", options: .regularExpression) != nil {
+                words[key] = key.replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression).lowercased()
+            }
+            let spoken = Dictionary(grouping: words.values, by: { $0 }).filter { $0.value.count == 1 }.keys
+            var lines: [String] = [], none: [String] = []
+            for key in keys {
+                guard let field = fields[key] else { continue }
+                let name: String
+                if let word = words[key], spoken.contains(word) { name = word } else { name = try JSONValue.string(key).serialize(pretty: false) }
+                if bare(field) { none.append(name) }
+                else if let text = try leaf(field) { lines.append(indent + name + ": " + text) }
+                else {
+                    lines.append(indent + name + ":")
+                    lines += try plain(field, indent: indent + "  ")
+                }
+            }
+            if !none.isEmpty { lines.append(indent + "nothing in: " + none.joined(separator: ", ")) }
+            return lines.isEmpty ? [indent + "nothing"] : lines
+        case .array(let items):
+            if items.isEmpty { return [indent + "nothing"] }
+            if let text = try leaf(value) { return [indent + text] }
+            return try items.flatMap { item -> [String] in
+                if let text = try leaf(item) { return [indent + "- " + text] }
+                return [indent + "-"] + (try plain(item, indent: indent + "  "))
+            }
+        default:
+            return [indent + (try leaf(value) ?? "nothing")]
+        }
     }
 }

@@ -1,26 +1,28 @@
 import AppKit
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `FaceSourceView.swift` | `FaceSourceView`: a view block drawn in the face's content layer at its section's width, its frame from aspect or height before any pixel arrives, continuous corners (by default the pane's own less its inset, never under the inline radius) and no border (a hairline under Increase Contrast), what its source was admitted as (a picture fading in, a movie, a live page, a document through Quick Look, a Make piece) or a quiet named state saying what and why (a failure to load noted for the agent's pane.read), its caption beneath, one VoiceOver label; each source owned by its own view, released when the source changes; a movie, page or animated picture is told whether it is seen (its window shown and uncovered, and the block scrolled into view), and an offscreen drawing shows an admitted picture and names the rest |
+// Blueprint: | `FaceSourceView.swift` | `FaceSourceView`: a view block drawn in the face's content layer at its section's width, its frame from aspect or height before any pixel arrives, continuous corners (by default the pane's own less its inset, never under the inline radius) and no border (a hairline under Increase Contrast), what its source was admitted as (a picture fading in, a movie, a live page, a document through Quick Look, a Make piece) or a quiet named state saying what and why (a failure to load noted for the agent's pane.read), its caption beneath, one VoiceOver label; each source owned by its own view, released when the source changes; a movie, page or animated picture is told whether it is seen (its window shown and uncovered, its page shown, and the block scrolled into view), and an offscreen drawing shows an admitted picture and names the rest |
 
 struct FaceSourceView: View {
     let key: String
     let view: PartFace.Viewport
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.quietOffscreenRead) private var offscreen
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
     @State private var windowShown = false
     @State private var inView = true
 
     static let radius = max(ShellRadius.pane - FacePageView.standaloneInset, ShellRadius.inline)
 
-    private var shown: Bool { windowShown && inView }
+    private var shown: Bool { windowShown && inView && pageShown }
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: view.r.map { CGFloat($0) } ?? Self.radius, style: .continuous)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             holder
                 .overlay { content }
                 .clipShape(shape)
@@ -77,13 +79,13 @@ struct FaceSourceState: View {
     var body: some View {
         ZStack {
             Rectangle().fill(.foreground.opacity(0.06))
-            VStack(spacing: 4) {
-                Text(title).font(ShellType.label).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            VStack(spacing: NativeAgentSpacing.xs) {
+                Text(title).font(ShellType.labelMedium).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 if let detail {
-                    Text(detail).font(ShellType.label).foregroundStyle(.tertiary).multilineTextAlignment(.center).lineLimit(3)
+                    Text(detail).font(ShellType.label).foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(3)
                 }
             }
-            .padding(12)
+            .padding(NativeAgentSpacing.md)
         }
     }
 }
@@ -126,7 +128,7 @@ struct FaceSourceStill: View {
                 Rectangle().fill(.foreground.opacity(0.06))
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: ready)
+        .animation(NativeAgentMotion.crossfade, value: ready)
         .onChange(of: failure, initial: true) { if !offscreen { FaceSourcePages.note(seen, failure) } }
         .onAppear { stills.hold([seen]) }
         .onDisappear {

@@ -11,9 +11,9 @@ actor DoctorScanCache {
         self.ttl = ttl
     }
 
-    func read(_ measure: @Sendable (Date) async -> CheckResult) async -> CheckResult {
+    func read(fresh: Bool, _ measure: @Sendable (Date) async -> CheckResult) async -> CheckResult {
         let now = Date()
-        if let cached, now.timeIntervalSince(cached.at) < ttl { return cached.result }
+        if !fresh, let cached, now.timeIntervalSince(cached.at) < ttl { return cached.result }
         return await latest.read({ await measure(now) }, publish: { result in
             cached = (result, now)
         })

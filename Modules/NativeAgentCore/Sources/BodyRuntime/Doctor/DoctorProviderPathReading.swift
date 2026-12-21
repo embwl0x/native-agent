@@ -26,7 +26,7 @@ public enum DoctorProviderPathReading {
         }).sorted()
         if !needsSignIn.isEmpty {
             let controls = providers.filter { needsSignIn.contains($0.provider_id) }.map {
-                "Providers → Accounts → \($0.display_name) → " + ($0.auth_modes.contains("api_key") ? "Add key" : "Sign in")
+                "Providers → Accounts or Add a provider → \($0.shownName) → " + ($0.auth_modes.contains("api_key") ? "Add key" : "Sign in")
             }.sorted()
             return (.configurationIssue(CheckResult(source: "Providers accounts: " + needsSignIn.joined(separator: ", "),
                 id: "live.providers", title: "Providers and OAuth", status: "warn",

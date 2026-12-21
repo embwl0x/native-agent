@@ -12,19 +12,21 @@ struct MemoriesFaceNavigation: ViewModifier {
     @State private var target: FaceDestination?
     @State private var document: DocumentRequest?
     @State private var showing = false
+    @State private var openedFor: UUID?
 
     private var tab: String { ShellRailTabStore.shared.value(for: .memories, default: "memories") }
 
     func body(content: Content) -> some View {
-        Group {
+        let shownTarget = target, shownDocument = document
+        return Group {
             if offscreen, drawnTab == "knowledge" { KnowledgeGraphView() } else { content }
         }
-        .sheet(isPresented: $showing, onDismiss: {
-            if !offscreen { ApplicationLifetime.shared.detailDismissed(parent: "memories") }
+        .pageSheet(isPresented: $showing, onDismiss: {
+            if !offscreen { ApplicationLifetime.shared.detailDismissed(parent: "memories", readID: openedFor) }
             ShellRailTabStore.shared.set("memories", for: .memories)
             target = nil
             document = nil
-        }) { destination }
+        }) { destination(shownTarget, shownDocument) }
         .onChange(of: tab, initial: true) { _, value in
             guard !offscreen, value == "knowledge" else { return }
             open(FaceDestination(page: "memories", item: "graph", session: nil, message: nil))
@@ -46,11 +48,11 @@ struct MemoriesFaceNavigation: ViewModifier {
         }
     }
 
-    @ViewBuilder private var destination: some View {
+    @ViewBuilder private func destination(_ target: FaceDestination?, _ document: DocumentRequest?) -> some View {
         switch target?.item {
         case "graph":
             PageSheetHost(title: nil, onDone: { showing = false }) {
-                KnowledgeGraphView().padding(NativeAgentSpacing.pageInset)
+                KnowledgeGraphView().padding(.vertical, NativeAgentSpacing.lg)
             }
         case "upkeep":
             PageSheetHost(title: nil, onDone: { showing = false }) {
@@ -74,6 +76,7 @@ struct MemoriesFaceNavigation: ViewModifier {
 
     private func open(_ value: FaceDestination) {
         target = value
+        openedFor = ApplicationLifetime.shared.navigationReadID
         document = nil
         if let item = value.item {
             if item.hasPrefix("memory:"), item.count > "memory:".count {
@@ -90,18 +93,20 @@ struct FaceDocumentReadout: View {
     let request: DocumentRequest
     var landingItem: String? = nil
     @Environment(AppModel.self) private var appModel
-    @Environment(\.dismiss) private var dismiss
+    @SheetDismiss private var dismiss
     @State private var failure: String?
     @State private var confirmingForget = false
     @State private var forgetting = false
     @State private var text: String?
     @State private var readFailure: String?
+    @State private var presence = ReadoutPresence()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ShellSheetHeader(title: "Document", onDone: { dismiss() })
+            ShellSheetHeader(title: isMemory ? "Memory" : "Document", onDone: { dismiss() })
             readout
-                .padding(NativeAgentSpacing.pageInset)
+                .padding(NativeAgentSpacing.lg)
+                .scrollsInPlace()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .shellSheetFrame(.reading)
@@ -117,7 +122,23 @@ struct FaceDocumentReadout: View {
         .confirmationDialog("Forget this memory?", isPresented: $confirmingForget) {
             Button("Forget", role: .destructive) { forget() }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            if case .memory(let id, _) = request.subject, PresentationChoice.isMemory(id) {
+                Text("The agent lets go of what it learned here and starts learning it again from nothing.")
+            } else {
+                Text("""
+                    It leaves recall and what comes to mind, with any copy in the same words. Its words stay on record only so the \
+                    agent does not learn it again. The conversations it came from are not changed.
+                    """)
+            }
         }
+        .onAppear { presence.shown = true }
+        .onDisappear { presence.shown = false }
+    }
+
+    private var isMemory: Bool {
+        if case .memory = request.subject { return true }
+        return false
     }
 
     private var readout: some View {
@@ -138,11 +159,16 @@ struct FaceDocumentReadout: View {
             })
             if let text {
                 if case .memory(let id, rejected: false) = request.subject {
-                    HStack {
-                        Button("Correct this") { correct(id: id, text: text) }
-                        Spacer()
+                    HStack(spacing: NativeAgentSpacing.sm) {
+                        if !PresentationChoice.isMemory(id) {
+                            Button("Correct this") { correct(id: id, text: text) }
+                        }
+                        Spacer(minLength: 0)
                         Button("Forget…", role: .destructive) { confirmingForget = true }.disabled(forgetting)
                     }
+                    .font(ShellType.label)
+                    .buttonStyle(.shellPlain)
+                    .padding(.horizontal, NativeAgentSpacing.pageInset - ShellPlainButtonStyle.wordPad)
                 }
             }
         }
@@ -151,11 +177,12 @@ struct FaceDocumentReadout: View {
     private func forget() {
         guard case .memory(let id, rejected: false) = request.subject, !forgetting else { return }
         forgetting = true
+        let close = dismiss, presence = self.presence
         Task {
             defer { forgetting = false }
             do {
                 _ = try await appModel.client.act(.forgetMemory(id: id)).checkedCommit()
-                dismiss()
+                if presence.shown { close() }
             } catch { failure = error.localizedDescription }
         }
     }
@@ -175,4 +202,9 @@ struct FaceDocumentReadout: View {
             """
         NotificationCenter.default.post(OpenChatDraftRequest(draft: draft))
     }
+}
+
+@MainActor
+private final class ReadoutPresence {
+    var shown = false
 }

@@ -133,7 +133,8 @@ extension MacControl {
         let plan = text.map { MacHandRepertoire.type(text: $0) } ?? []
         let pid = context.requiredFrontPid ?? accessibilitySource(context: context).frontmostApp()?.processIdentifier
         let held = await MacBodyNerve.holding(pid: pid, turn: turn, context: context, expect: .hidInput) {
-            await executeHand(plan + chords.flatMap(MacHandRepertoire.chord), action: "keystroke", body: body, turn: turn, context: context)
+            await executeHand(plan + chords.flatMap(MacHandRepertoire.chord), action: "keystroke", body: body, turn: turn,
+                context: context.with(\.requiredFrontPid, pid))
         }
         let execution = held.value
         await screenViewStore.invalidate()
@@ -344,6 +345,10 @@ extension MacControl {
         }
         let result = held.value
         await screenViewStore.invalidate()
+        if result.ok, requestedAction == "AXPress" || value != nil {
+            context.sentInput?.record(value == nil ? "click" : "type", at: "mark \(mark.mark)", text: value, label: mark.label,
+                secret: mark.secret || mark.valueRedaction != nil || mark.labelRedaction != nil, enclosing: mark.enclosingCaption)
+        }
         let redactValue = (value?.isEmpty == false) || markedTarget?.secret == true
             || markedTarget?.valueRedaction != nil
             || (markedTarget?.labelSource == "value" && markedTarget?.labelRedaction != nil)

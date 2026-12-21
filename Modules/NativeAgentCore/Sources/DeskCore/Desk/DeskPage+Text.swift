@@ -80,6 +80,9 @@ public enum DeskPage {
         if itemPlan.blockedByCycle {
             segs.append("⚠ blocked-on cycle")
         }
+        if let parent = itemPlan.heldBy, let alias = state.items.first(where: { $0.handle == parent })?.alias {
+            segs.append("held by \(alias)")
+        }
         if itemPlan.isDeferred, let raw = item.deferUntil,
            let day = DeskSequencing.deferDisplayDay(raw) {
             segs.append("deferred until \(day)")
@@ -217,6 +220,12 @@ public extension DeskPage {
 
         lines.append("record \(item.alias) · \(item.kind.rawValue) · \(item.statusDescription)")
         lines.append("  project: \(item.project)")
+        if !item.status.isTerminal {
+            let plan = DeskSequencing.compute(state).byHandle[item.handle]
+            let move = DeskNextMove(item, in: state, plan: plan, dataRoot: dataRoot)
+            lines.append("  next move: " + move.condition)
+            if let parent = plan?.heldBy { lines.append("  held by: \(alias(parent)) \(titleOf(parent))") }
+        }
         lines.append("  title: \(item.displayTitle(dataRoot: dataRoot, peerName: peerName))")
         if let summary = item.summary, !summary.isEmpty { lines.append("  summary: \(summary)") }
         if let parent = item.parent { lines.append("  under: \(alias(parent)) \(titleOf(parent))") }
@@ -312,11 +321,12 @@ public extension DeskPage {
         case let .note(text):
             return "note \(text)"
         case let .step(step):
-            return (step.causalWait.map { "waits for " + $0.trigger.words } ?? "queued \(step.when)" + (step.card.map { " \($0)" } ?? ""))
+            return (step.causalWait.map { "waits for " + $0.trigger.words } ?? "filed \(step.when)" + (step.card.map { " \($0)" } ?? ""))
                 + (step.words.isEmpty ? "" : ": \(step.words)")
                 + (step.statusIsUnreadable ? " · saved step status unreadable" : "")
                 + (step.actionText.map { " · habit \($0)" } ?? "")
                 + (step.source.map { " · inferred from \"\($0)\"" } ?? "")
+                + (step.heardIn.map { " · heard in turn \($0.turn) in session \($0.session)" } ?? "")
                 + (step.peers + step.elevated).map { " · from \($0)'s turn" }.joined()
         }
     }

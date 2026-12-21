@@ -4,7 +4,7 @@ import NativeAgentShared
 import SenseCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolDispatcher+ChatHistorySearch.swift` | Select, scan and rank transcripts |
+// Blueprint: | `ToolDispatcher+ChatHistorySearch.swift` | Track row precedence only for conversations spanning files and filter before ranking |
 
 struct ChatHistorySearchHit: Sendable {
     var score: Double
@@ -39,6 +39,7 @@ final class ChatHistorySearchCall {
     let continuityMode: Bool
     let roleFilter: String?
     let authorFilter: String?
+    let attributionFilter: SearchChatHistoryArgs.AttributionFilter?
     let sessionFilter: String?
     let currentSessionId: String?
     let sessionMeta: [String: ChatHistorySessionMetadata]
@@ -59,11 +60,13 @@ final class ChatHistorySearchCall {
 
     init(input: [String: JSONValue], invokedAs: String, workContextQuery: WorkContextQuery?, excludingRunID: String?, scope: String,
         wholeSession: Bool, query: String, offset: Int, exactMode: Bool, continuityMode: Bool, roleFilter: String?, authorFilter: String?,
+        attributionFilter: SearchChatHistoryArgs.AttributionFilter?,
         sessionFilter: String?, currentSessionId: String?, sessionMeta: [String: ChatHistorySessionMetadata], index: ChatHistoryIndex,
         tokens: [String], normalizedQuery: String, before: Date?, after: Date?, dayDigest: Bool, limit: Int, sort: String) {
         self.input = input; self.invokedAs = invokedAs; self.workContextQuery = workContextQuery; self.excludingRunID = excludingRunID
         self.scope = scope; self.wholeSession = wholeSession; self.query = query; self.offset = offset; self.exactMode = exactMode
         self.continuityMode = continuityMode; self.roleFilter = roleFilter; self.authorFilter = authorFilter; self.sessionFilter = sessionFilter
+        self.attributionFilter = attributionFilter
         self.currentSessionId = currentSessionId; self.sessionMeta = sessionMeta; self.index = index; self.tokens = tokens
         self.normalizedQuery = normalizedQuery; self.before = before; self.after = after; self.dayDigest = dayDigest; self.limit = limit
         self.sort = sort
@@ -74,6 +77,7 @@ final class ChatHistorySearchCall {
 extension ToolDispatcher {
     func impl_search_chat_history(
         input: SearchChatHistoryArgs, invokedAs: String, turn: Turn,
+        searchHits: SessionHistoryReader.SearchHits? = nil,
         workContextQuery: WorkContextQuery? = nil,
         excludingRunID: String? = nil
     ) async throws -> JSONValue {
@@ -85,9 +89,10 @@ extension ToolDispatcher {
         let searchedSessions = selected.sessions
         let ranked = chatHistoryPage(call, selected: selected)
         let trust = chatHistoryTrust(call, page: ranked.page, digestSessions: ranked.digestSessions)
-        let basis = call.dayDigest ? [:] : try await chatHistoryBasis(for: ranked.page)
-        let out = ranked.page.map { hit in
-            chatHistoryHit(call, hit, digestSessions: ranked.digestSessions, trust: trust, basis: basis[hit.file] ?? [:])
+        let basis = call.dayDigest ? [:] : try await chatHistoryBasis(for: ranked.page, searchHits: searchHits)
+        lazy var names = ChatTranscriptEvidenceRendering.contactNames(dataRoot: dataRoot)
+        let out = try ranked.page.map { hit in
+            try chatHistoryHit(call, hit, digestSessions: ranked.digestSessions, trust: trust, basis: basis[hit.file] ?? [:], names: names)
         }
         return chatHistoryResponse(call, phase: phase, searchedSessions: searchedSessions, hits: ranked.hits, out: out,
             selectableCount: ranked.selectableCount, resolvedPreviousSessionId: resolvedPreviousSessionId)
@@ -111,7 +116,7 @@ extension ToolDispatcher {
         }()
         let wholeSession = scope == "previous_session"
         let requestedSort: String = given(input.sort).map { sort in ReadOrder(sort).map { $0 == .newest ? "newest" : "oldest" } ?? sort } ?? "relevance"
-        let window = wholeSession || ["newest", "oldest"].contains(requestedSort)
+        let window = wholeSession || input.attributionFilter != nil || ["newest", "oldest"].contains(requestedSort)
             || [input.sessionID, input.after, input.before, input.since].contains {
             !($0 ?? "").trimmingCharacters(in: .whitespaces).isEmpty
         }
@@ -145,8 +150,8 @@ extension ToolDispatcher {
 
         let sessionMeta = try readChatHistorySessionMetadata()
         let index = ChatHistoryIndex.shared(dataRoot: dataRoot)
-        let tokens = chatSearchTokens(query)
         let normalizedQuery = query.lowercased()
+        let tokens = chatSearchTokens(normalizedQuery)
         func bound(_ rawText: String?, _ key: String) throws -> Date? {
             guard let rawText else { return nil }
             let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -174,15 +179,20 @@ extension ToolDispatcher {
         if let before, let after, after >= before {
             throw AutonomyGateError.toolDenied(reason: "Chat history 'after' must precede 'before'.")
         }
-        let dayDigest = query.isEmpty && (before != nil || after != nil)
+        let dated = before != nil || after != nil
+        let oneConversation = wholeSession || scope == "current_session" || !(sessionFilter ?? "").isEmpty
+        let dayDigest = query.isEmpty && dated && !oneConversation && (roleFilter ?? "").isEmpty
+            && (authorFilter ?? "").isEmpty && input.attributionFilter == nil
         let limit = max(1, min(requestedLimit, dayDigest ? 8 : (continuityMode ? 4 : 12)))
         guard ["relevance", "oldest", "newest"].contains(requestedSort) else {
             throw AutonomyGateError.toolDenied(reason: "Chat history sort must be relevance, oldest, newest, or another spelling of oldest or newest first.")
         }
-        let sort = dayDigest && requestedSort == "relevance" ? "newest" : requestedSort
+        let chronological = query.isEmpty && (dated || input.attributionFilter != nil)
+        let sort = chronological && requestedSort == "relevance" ? "newest" : requestedSort
         let call = ChatHistorySearchCall(input: continuation, invokedAs: invokedAs, workContextQuery: workContextQuery, excludingRunID: excludingRunID,
             scope: scope, wholeSession: wholeSession, query: query, offset: offset, exactMode: exactMode, continuityMode: continuityMode,
-            roleFilter: roleFilter, authorFilter: authorFilter, sessionFilter: sessionFilter, currentSessionId: currentSessionId,
+            roleFilter: roleFilter, authorFilter: authorFilter, attributionFilter: input.attributionFilter,
+            sessionFilter: sessionFilter, currentSessionId: currentSessionId,
             sessionMeta: sessionMeta, index: index, tokens: tokens, normalizedQuery: normalizedQuery, before: before, after: after,
             dayDigest: dayDigest, limit: limit, sort: sort)
         do { call.archived = try ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot) }
@@ -254,16 +264,17 @@ extension ToolDispatcher {
         let continuityMode = call.continuityMode, dayDigest = call.dayDigest
         var hits: [ChatHistorySearchHit] = []
         var searchedSessions: Set<String> = []
-        var seen: Set<String> = []
-        for (sessionId, file) in messageFiles {
-            var fileRows: Set<String> = []
+        let fileCounts = messageFiles.reduce(into: [String: Int]()) { $0[$1.0, default: 0] += 1 }
+        var firstFile: [String: Int] = [:]
+        for (fileIndex, (sessionId, file)) in messageFiles.enumerated() {
             searchedSessions.insert(sessionId)
             guard let rows = try? index.rows(at: file, receipts: roleFilter == "tool") else {
                 call.unreadableSessions.insert(sessionId)
                 continue
             }
+            let spansFiles = fileCounts[sessionId, default: 0] > 1
             let meta = sessionMeta[sessionId]
-            let searchableTitle = meta?.title.map(BridgeRoutingPrefix.stripping)?.lowercased()
+            let titleSuffix = " " + (meta?.title.map(BridgeRoutingPrefix.stripping)?.lowercased() ?? "")
             let firstHit = hits.count
             var runTools: [String: Set<String>] = [:]
             for (messageIndex, row) in rows.enumerated() {
@@ -272,11 +283,14 @@ extension ToolDispatcher {
                     call.malformedRows.insert("\(sessionId):\(messageIndex)")
                     continue
                 }
-                let role = (row.role ?? "unknown").lowercased()
-                let key = sessionId + ":" + row.identity
-                guard !seen.contains(key) else { continue }
-                fileRows.insert(key)
+                if spansFiles {
+                    let key = sessionId + ":" + row.identity
+                    if let first = firstFile[key] {
+                        if first != fileIndex { continue }
+                    } else { firstFile[key] = fileIndex }
+                }
                 if let excludingRunID, row.runId == excludingRunID { continue }
+                let role = (row.role ?? "unknown").lowercased()
                 if workContextQuery != nil, role == "tool",
                    let runID = row.runId, !runID.isEmpty {
                     if let tool = row.tool { runTools[runID, default: []].insert(tool) }
@@ -287,6 +301,7 @@ extension ToolDispatcher {
                 let author = row.author
                 if let authorFilter, !authorFilter.isEmpty, author?.lowercased() != authorFilter { continue }
                 if role == "tool", roleFilter != "tool" { continue }
+                if call.attributionFilter?.matches(row.attribution) == false { continue }
                 let content = row.content
                 guard !content.isEmpty else { continue }
                 let instant = row.instant
@@ -298,8 +313,8 @@ extension ToolDispatcher {
                 let workScore = workContextQuery.map { $0.score(searchable) }
                 if let workScore, workScore == 0 { continue }
                 let score = workScore.map(Double.init) ?? chatHistoryScore(
-                    content: row.folded,
-                    sessionTitle: searchableTitle,
+                    content: searchable,
+                    titleSuffix: titleSuffix,
                     query: normalizedQuery,
                     tokens: tokens,
                     exactMode: exactMode
@@ -329,7 +344,6 @@ extension ToolDispatcher {
                     peer: row.peer
                 ))
             }
-            seen.formUnion(fileRows)
             if workContextQuery != nil {
                 for index in firstHit..<hits.count {
                     let tools = hits[index].runId.flatMap { runTools[$0] } ?? []
@@ -389,21 +403,18 @@ extension ToolDispatcher {
         return days
     }
 
-    private func chatSearchTokens(_ query: String) -> [String] {
+    private func chatSearchTokens(_ normalizedQuery: String) -> [String] {
         let stopWords: Set<String> = [
             "the", "and", "for", "with", "that", "this", "from", "into",
             "about", "what", "when", "where", "who", "why", "how",
         ]
-        let pieces = query
-            .lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+        let pieces = normalizedQuery.components(separatedBy: CharacterSet.alphanumerics.inverted)
         var seen: Set<String> = []
         var out: [String] = []
         for piece in pieces {
-            guard piece.count >= 2, !stopWords.contains(piece), !seen.contains(piece) else {
+            guard piece.count >= 2, !stopWords.contains(piece), seen.insert(piece).inserted else {
                 continue
             }
-            seen.insert(piece)
             out.append(piece)
         }
         return out
@@ -411,19 +422,20 @@ extension ToolDispatcher {
 
     private func chatHistoryScore(
         content: String,
-        sessionTitle: String?,
+        titleSuffix: String,
         query: String,
         tokens: [String],
         exactMode: Bool
     ) -> Double {
-        let searchable = "\(content) \(sessionTitle ?? "")"
+        var searchable = content.lowercased()
+        searchable.append(titleSuffix)
         let phraseMatch = searchable.contains(query)
         if exactMode {
             return phraseMatch ? 1.0 : 0.0
         }
         var score = phraseMatch ? 1.0 : 0.0
         if !tokens.isEmpty {
-            let matched = tokens.filter { searchable.contains($0) }.count
+            let matched = tokens.count { searchable.contains($0) }
             score += Double(matched) / Double(tokens.count)
         }
         return score
@@ -436,17 +448,13 @@ extension ToolDispatcher {
             with: " ",
             options: .regularExpression
         )
-        guard compact.count > maxChars else { return compact }
-        let queryRange = compact.range(of: query, options: [.caseInsensitive, .diacriticInsensitive])
-        let tokenRange = tokens.lazy.compactMap {
-            compact.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive])
-        }.first
-        let range = queryRange ?? tokenRange
+        guard compact.prefix(maxChars).endIndex != compact.endIndex else { return compact }
+        let range = compact.range(of: query, options: [.caseInsensitive, .diacriticInsensitive])
+            ?? tokens.lazy.compactMap { compact.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) }.first
         let anchorOffset = range.map { compact.distance(from: compact.startIndex, to: $0.lowerBound) } ?? 0
         let startOffset = max(0, anchorOffset - 90)
         let start = compact.index(compact.startIndex, offsetBy: startOffset)
-        let available = compact.distance(from: start, to: compact.endIndex)
-        let end = compact.index(start, offsetBy: min(maxChars, available))
+        let end = compact.index(start, offsetBy: maxChars, limitedBy: compact.endIndex) ?? compact.endIndex
         var snippet = String(compact[start..<end])
         if startOffset > 0 { snippet = "... " + snippet }
         if end < compact.endIndex { snippet += " ..." }

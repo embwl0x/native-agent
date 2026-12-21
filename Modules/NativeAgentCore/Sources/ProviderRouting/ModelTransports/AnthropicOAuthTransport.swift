@@ -41,7 +41,7 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
         "oauth-2025-04-20",
         "fine-grained-tool-streaming-2025-05-14",
     ]
-    private static let claudeCLIVersion = "2.1.323"
+    private static let claudeCLIVersion = "2.1.353"
 
     static func apiHeaders(accessToken: String) -> [String: String] {
         return [

@@ -9,7 +9,7 @@ import ProviderRouting
 import Darwin
 import NativeAgentShared
 import OSLog
-// Blueprint: | `NativeAgentEngine+Composition.swift` | Root-bound body ports forward typed matters to the attention router |
+// Blueprint: | `NativeAgentEngine+Composition.swift` | Root-bound ports route typed matters and hold automatic Doctor admission through the snapshot save |
 
 extension NativeAgentEngine {
 
@@ -205,13 +205,18 @@ extension EngineBackgroundWorkPort: MaintenanceBackgroundWorkPort {
         let owned = doctor.dataRoot == dataRoot
         if owned, !(await doctor.admitRun()) { throw DoctorRunInFlight() }
         do {
+            let measuredAt = Date()
             let report = try await NativeAgentEngine.live.ports.backgroundWork.runAutoDoctor(checks: checks, dataRoot: dataRoot)
-            if owned {
-                try await MainActor.run {
-                    try Task.checkCancellation()
-                    doctor.finishRun(report)
-                }
+            try Task.checkCancellation()
+            guard !report.checks.isEmpty else {
+                if owned { await doctor.finishRun(nil) }
+                return []
             }
+            let dir = dataRoot.appendingPathComponent("doctor", isDirectory: true)
+            try await DoctorReadout.persistDoctorSnapshot(
+                report.checks, to: dir.appendingPathComponent("latest.json"),
+                runAt: NativeTimestampFormat.plainZulu(Date()), measuredAt: NativeTimestampFormat.plainZulu(measuredAt))
+            if owned { await doctor.finishRun(report) }
             return report.checks
         } catch {
             if owned { await doctor.finishRun(nil, failure: error is CancellationError ? nil : error.localizedDescription) }

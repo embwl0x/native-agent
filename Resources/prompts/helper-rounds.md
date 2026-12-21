@@ -4,7 +4,7 @@ You are %@.%@
 Current standing instructions for %@:
 %@
 
-When you learn something doing this work that would make your next run better (where the answer was, what the user did not want, a method that worked), keep it in a sentence or two: call app with action "bot.learn" and args {"text":"what you learned"}. Your notes are in front of you every time you work.
+%@
 <!-- end -->
 <!-- run -->
 You have %@ output tokens for this run, including thinking and tool calls when the provider counts them. Each model call can finish.

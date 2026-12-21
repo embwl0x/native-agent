@@ -48,6 +48,8 @@ Read the menu for the current assignments.
 `ChatView` owns the transcript and composer. The conversation list appears
 when the active layout supplies chat content and the sidebar is visible.
 Use the Work pane for **Steps**, **Screen**, **Make**, or **Sense**.
+In Advanced Chat, a live preview can open Screen. To see or forget why the
+window stays put or Work stays closed, open **Memories → What my hands learned**.
 `WorkPaneState` owns pane visibility and selection. On relaunch it restores the
 last Steps, Screen, Make, or Sense tab and the saved Make reference and versions.
 If the saved selection is unreadable, the pane reports the failure, preserves
@@ -76,7 +78,7 @@ Detached chat windows are restored independently of the conversation's pin.
 | ⌘⌥0 | Show or hide the Work pane in Advanced |
 | ⌥Space by default | Show or hide Shotgun |
 | ⌘⇧J by default | Tap to open NativeAgent. Hold for voice input, then release. |
-| ⌃⌥⌘W by default | What is this? Ask the agent about whatever is under the pointer in another app, with a picture of that spot. |
+| ⌃⌥⌘W by default | What is this? Ask in the selected conversation about whatever is under the pointer in another app, with a picture of that spot. |
 
 `ChatFocusedCommands` binds the Chat menu to the focused composer and
 transcript. Use **View** for the sidebar and Work pane.

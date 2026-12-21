@@ -12,21 +12,21 @@ struct EmbeddingModelDownloadRow: View {
 
     var body: some View {
         if let download, download.status.available {
-        HStack(spacing: NativeAgentSpacing.md) {
-            Image(systemName: "arrow.down.circle")
+        HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.md) {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
                 Text(download.activating ? "Updating memory search…" : download.status.phase)
-                    .font(ShellType.label)
+                    .font(ShellType.labelMedium)
+                    .foregroundStyle(ShellInk.text)
                 if download.status.running, download.status.total > 0 {
                     ProgressView(value: Double(download.status.completed), total: Double(download.status.total))
                     Text("""
                         \(ByteCountFormatter.string(fromByteCount: download.status.completed, countStyle: .file)) of \
                         \(ByteCountFormatter.string(fromByteCount: download.status.total, countStyle: .file))
                         """)
-                        .font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                        .font(ShellType.caption).foregroundStyle(ShellInk.quiet)
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
             Group {
                 if download.status.running {
                     Button("Pause") { command(.pause) }

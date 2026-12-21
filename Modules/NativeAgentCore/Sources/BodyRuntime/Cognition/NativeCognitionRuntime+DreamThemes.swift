@@ -43,7 +43,7 @@ extension NativeCognitionRuntime {
         embedQuery: @Sendable ([String]) async throws -> MemoryEmbeddingBatch
     ) async -> CognitiveCueRead<[CognitiveDreamTheme]> {
         let diary: LivingDiary?
-        do { diary = try livingDiary(dataRoot: dataRoot, now: now) } catch {
+        do { diary = try await livingDiary(dataRoot: dataRoot, now: now) } catch {
             return CognitiveCueRead([], unreadable: ["last night's dream diary (\(error.localizedDescription))"])
         }
         guard let diary else { return CognitiveCueRead([]) }
@@ -74,9 +74,10 @@ extension NativeCognitionRuntime {
             requestDreamThemeExtraction(dataRoot: dataRoot, diary: diary, space: space, embed: embed)
             return CognitiveCueRead([], unreadable: [dreamThemeExtractionStatus(diary: diary, space: space)])
         }
+        let comparison = VectorMath.CosineQuery(query)
         return CognitiveCueRead(file.phrases
             .filter { !excluding.contains($0.id) }
-            .map { CognitiveDreamTheme(id: $0.id, text: $0.text, score: VectorMath.cosine($0.vector, query)) }
+            .map { CognitiveDreamTheme(id: $0.id, text: $0.text, score: comparison.score($0.vector)) }
             .filter { $0.score >= dreamThemeScoreFloor }
             .sorted { $0.score > $1.score })
     }
@@ -105,19 +106,18 @@ extension NativeCognitionRuntime {
     }
 
     struct LivingDiary: Sendable {
-        let url: URL
         let name: String
+        let text: String
         let written: Date
     }
 
-    nonisolated static func livingDiary(dataRoot: URL, now: Date) throws -> LivingDiary? {
-        guard let newest = try FileBackedDreamDiary(dataRoot: dataRoot)
-            .discover(in: .active, matching: .nightly).max(by: { $0.name < $1.name })
-        else { return nil }
-        let url = newest.url
-        guard let written = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date,
-              now.timeIntervalSince(written) < dreamThemeLife else { return nil }
-        return LivingDiary(url: url, name: newest.stem, written: written)
+    nonisolated static func livingDiary(dataRoot: URL, now: Date) async throws -> LivingDiary? {
+        guard let newest = try await DreamDiary(dataRoot: dataRoot).newestNightly() else { return nil }
+        guard let written = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(newest.changedAt) else {
+            throw PersistenceCoreError.ioFailure("The dream \(newest.name) holds a change time that cannot be read.")
+        }
+        guard now.timeIntervalSince(written) < dreamThemeLife else { return nil }
+        return LivingDiary(name: newest.name, text: newest.text, written: written)
     }
 
     nonisolated static func cachedDreamTheme(dataRoot: URL, diary: LivingDiary, space: DreamThemeSpace) throws -> DreamThemeFile? {
@@ -185,7 +185,7 @@ extension NativeCognitionRuntime {
                 } catch {
                     let cause = error.localizedDescription
                     await RepairOwed.owe(dataRoot, id: "dream-themes:" + UUID().uuidString, kind: .run,
-                        operation: "cognition.dream.themes", owner: diary.url.path,
+                        operation: "cognition.dream.themes", owner: "dream_diary/\(diary.name).md",
                         words: "Dream theme extraction or publication is unavailable: " + cause,
                         tap: "Repair the diary or embedding owner, preserving the diary, then relaunch NativeAgent.").value
                     dreamThemeExtractions.withLock { states in
@@ -206,8 +206,7 @@ extension NativeCognitionRuntime {
         space: DreamThemeSpace,
         embed: @Sendable ([String]) async throws -> MemoryEmbeddingBatch
     ) async throws -> DreamThemeFile {
-        let markdown = try String(contentsOf: diary.url, encoding: .utf8)
-        let (candidates, gist) = dreamThemeCandidates(markdown)
+        let (candidates, gist) = dreamThemeCandidates(diary.text)
         let vectors: [[Float]]
         let kept: [Int]
         if candidates.isEmpty || gist.isEmpty {
@@ -219,10 +218,13 @@ extension NativeCognitionRuntime {
                 throw PersistenceCoreError.ioFailure("Dream theme embedding epoch or vector count changed during extraction.")
             }
             vectors = batch.vectors
-            let center = vectors[candidates.count]
-            kept = candidates.indices
-                .sorted { VectorMath.cosine(vectors[$0], center) > VectorMath.cosine(vectors[$1], center) }
-                .prefix(dreamThemeMaxPhrases).sorted()
+            if candidates.count <= dreamThemeMaxPhrases {
+                kept = Array(candidates.indices)
+            } else {
+                let center = VectorMath.CosineQuery(vectors[candidates.count])
+                let scores = candidates.indices.map { center.score(vectors[$0]) }
+                kept = candidates.indices.sorted { scores[$0] > scores[$1] }.prefix(dreamThemeMaxPhrases).sorted()
+            }
         }
         let file = DreamThemeFile(
             diary: diary.name,
@@ -230,8 +232,8 @@ extension NativeCognitionRuntime {
             root: space.root, epoch: space.epoch,
             phrases: kept.map { .init(id: "\(diary.name)#\($0 + 1)", text: candidates[$0], vector: vectors[$0]) })
         let cacheURL = dreamThemeURL(dataRoot)
-        guard let written = try FileManager.default.attributesOfItem(atPath: diary.url.path)[.modificationDate] as? Date,
-              written == diary.written else {
+        let current = try await livingDiary(dataRoot: dataRoot, now: diary.written)
+        guard current?.name == diary.name, current?.written == diary.written else {
             throw PersistenceCoreError.ioFailure("Dream diary changed before its theme cache committed.")
         }
         try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(file), to: cacheURL)

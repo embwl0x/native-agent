@@ -6,7 +6,7 @@ import Darwin
 import NativeAgentShared
 import CoreGraphics
 import SenseCore
-// Blueprint: | `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested`, `desktopPixels`; masked capture; settled saves |
+// Blueprint: | `ToolDispatcher+DesktopPixels.swift` | `ToolDispatcher`, `desktopPixelsRequested` (an app, part or window asks for that window, not the desktop), `desktopPixels`; masked capture, where a window drawn shrunken (a Mission Control thumbnail) shows when the picture holds under 0.3 pixels per point of its content, too few to read, or when none of its app's windows of that shape holds a secret field; settled saves |
 
 extension ToolDispatcher {
     func impl_mac_screenshot_save(turn: Turn, invocation: ChatToolInvocation, input: MacScreenshotSaveArgs, surface: String) async throws -> JSONValue {
@@ -149,7 +149,7 @@ extension ToolDispatcher {
                 code: "invalid_pixels", status: .refused, instruction: "Set args.pixels to a boolean.", recovery: .correctArguments)
         }
         guard requested else { return false }
-        for key in ["app", "part"] {
+        for key in ["app", "part", "window"] {
             guard let selector = input[key], selector != .null else { continue }
             if case .string(let text) = selector,
                text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
@@ -195,7 +195,7 @@ extension ToolDispatcher {
             }
         } catch is CancellationError { return cancelled() }
         catch let covered as MacScreenLock.Covered {
-            if covered.code == "human_takeover" || covered.code == "mac_locked" || covered.detail == MacWakeGuard.notOnConsoleRefusal {
+            if covered.code == "human_takeover" || covered.code == "user_active" || covered.code == "mac_locked" || covered.detail == MacWakeGuard.notOnConsoleRefusal {
                 return failed(covered.code, covered.detail, instruction: covered.detail,
                     remedy: .object(["kind": .string("inspect"), "instruction": .string(covered.detail)]))
             }
@@ -342,6 +342,7 @@ extension ToolDispatcher {
         let budget = Date().addingTimeInterval(desktopMaskingBudget)
         var chromeByPID: [Int32: Bool] = [:]
         var framesByPID: [Int32: [MacAXFrame]] = [:]
+        var clean: [(root: MacAXWindowIdentity, inspected: Bool, again: Bool)] = []
         for window in windows + appeared {
             guard let pid = window[kCGWindowOwnerPID as String] as? Int32, let bounds = window[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds) else { continue }
@@ -366,7 +367,7 @@ extension ToolDispatcher {
             guard geometry.intersects(frame),
                   (window[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
             let layer = window[kCGWindowLayer as String] as? Int ?? 0
-            if layer != 0, isChrome(window, cache: &chromeByPID) { continue }
+            if isChrome(window, cache: &chromeByPID) { continue }
             let display = CGRect(x: shot.bounds.x, y: shot.bounds.y, width: shot.bounds.w, height: shot.bounds.h)
             if desktopCovered(rect.intersection(display), by: layers.map { CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.w,
                 height: $0.frame.h) }) { continue }
@@ -391,36 +392,62 @@ extension ToolDispatcher {
                 layers.append(DesktopLayer(number: number, frame: frame, image: nil, secrets: []))
                 continue
             }
-            let matches = rootsByPID[pid, default: []].filter { $0.identity.frame.map { near($0, frame) } ?? false }
+            let roots = rootsByPID[pid, default: []]
+            let matches = roots.filter { $0.identity.frame.map { near($0, frame) } ?? false }
             var inspectionFailure: String?
+            var imageTargets: [MacImageCapture.PointTarget] = []
+            func fields(_ root: MacAXWindowHandle, in geometry: MacScreenViewGeometry, recordTargets: Bool = false) -> [MacAXFrame]? {
+                let nodes: [MacAXNode]
+                do {
+                    nodes = try MacScreenViewTextRedaction.inspectSecretFields(
+                        source: accessibility, root: root.ref, deadline: share, context: inspection)
+                } catch {
+                    inspectionFailure = (error as? SenseFailure)?.message ?? error.localizedDescription
+                    return nil
+                }
+                guard let secrets = MacScreenViewTextRedaction.secretFrames(nodes: nodes, geometry: geometry, deadline: share,
+                    context: inspection) else { return nil }
+                if recordTargets {
+                    imageTargets = MacImageCapture.pointTargets(nodes: nodes, pid: pid,
+                        deadline: share, source: defaultMacAXActSource(), context: inspection)
+                }
+                return secrets
+            }
             if matches.count == 1, let root = matches.first, let rootFrame = root.identity.frame,
                framesByPID[pid, default: []].filter({ near($0, rootFrame) }).count == 1 {
-                var imageTargets: [MacImageCapture.PointTarget] = []
-                func fields(recordTargets: Bool = false) -> [MacAXFrame]? {
-                    let nodes: [MacAXNode]
-                    do {
-                        nodes = try MacScreenViewTextRedaction.inspectSecretFields(
-                            source: accessibility, root: root.ref, deadline: share, context: inspection)
-                    } catch {
-                        inspectionFailure = (error as? SenseFailure)?.message ?? error.localizedDescription
-                        return nil
-                    }
-                    guard let secrets = MacScreenViewTextRedaction.secretFrames(nodes: nodes, geometry: geometry, deadline: share,
-                        context: inspection) else { return nil }
-                    if recordTargets {
-                        imageTargets = MacImageCapture.pointTargets(nodes: nodes, pid: pid,
-                            deadline: share, source: defaultMacAXActSource(), context: inspection)
-                    }
-                    return secrets
-                }
-                if let before = fields(recordTargets: true),
+                if let before = fields(root, in: geometry, recordTargets: true),
                    case .success(let own) = await capture(number, max(1, Int((frame.w * pixelsPerPoint * scale).rounded()))),
                    let image = own.cgImage,
                    accessibility.windowRoots(pid: pid, context: inspection)
                        .contains(where: { $0.identity == root.identity }),
-                   let after = fields(), Set(after) == Set(before) {
+                   let after = fields(root, in: geometry), Set(after) == Set(before) {
                     layers.append(DesktopLayer(number: number, frame: frame, image: image, secrets: before,
                         capture: own.capture?.recordingTargets(imageTargets)))
+                    continue
+                }
+            } else if matches.isEmpty {
+                let shown = roots.compactMap { root in root.identity.frame.flatMap { real in
+                    Self.desktopShrunk(frame, from: real) ? (root, MacScreenViewGeometry(bounds: real, pixelWidth: 1, pixelHeight: 1)) : nil } }
+                func holdNoSecret(again: Bool) -> Bool {
+                    shown.allSatisfy { root, real in
+                        if let known = clean.first(where: { $0.root == root.identity }), !again || known.again { return known.inspected }
+                        let inspected = fields(root, in: real)?.isEmpty == true
+                        clean.removeAll { $0.root == root.identity }
+                        clean.append((root.identity, inspected, again))
+                        return inspected
+                    }
+                }
+                let legible = shown.map { frame.w / $0.1.bounds.w * pixelsPerPoint * scale }.max() ?? .infinity
+                if !shown.isEmpty, legible <= Self.desktopIllegibleDensity,
+                   case .success(let own) = await capture(number, max(1, Int((frame.w * pixelsPerPoint * scale).rounded()))),
+                   let image = own.cgImage {
+                    layers.append(DesktopLayer(number: number, frame: frame, image: image, secrets: [], capture: own.capture))
+                    continue
+                }
+                if !shown.isEmpty, holdNoSecret(again: false),
+                   case .success(let own) = await capture(number, max(1, Int((frame.w * pixelsPerPoint * scale).rounded()))),
+                   let image = own.cgImage, holdNoSecret(again: true) {
+                    layers.append(DesktopLayer(number: number, frame: frame, image: image, secrets: [], capture: own.capture))
                     continue
                 }
             }
@@ -433,7 +460,7 @@ extension ToolDispatcher {
             let frame = MacAXFrame(x: rect.minX, y: rect.minY, w: rect.width, h: rect.height)
             guard [frame.x, frame.y, frame.w, frame.h].allSatisfy(\.isFinite), geometry.intersects(frame),
                   (window[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
-            if (window[kCGWindowLayer as String] as? Int ?? 0) != 0, isChrome(window, cache: &chromeByPID) { continue }
+            if isChrome(window, cache: &chromeByPID) { continue }
             late.append(DesktopLayer(number: window[kCGWindowNumber as String] as? Int ?? -1, frame: frame, image: nil, secrets: []))
         }
         return late + layers
@@ -462,6 +489,11 @@ extension ToolDispatcher {
         return context.makeImage()
     }
 
+    static func desktopShrunk(_ shown: MacAXFrame, from real: MacAXFrame) -> Bool {
+        guard shown.w > 0, shown.h > 0, real.h > 0, real.w >= shown.w * 1.5, real.h >= shown.h * 1.5 else { return false }
+        return abs(real.w / real.h - shown.w / shown.h) <= 0.03 * (real.w / real.h)
+    }
+
     static func desktopCovered(_ rect: CGRect, by covers: [CGRect]) -> Bool {
         var pieces = [rect]
         for cover in covers {
@@ -480,15 +512,12 @@ extension ToolDispatcher {
     }
 
     static let desktopMaskingBudget: TimeInterval = 4.8
+    static let desktopIllegibleDensity = 0.3
 
     static func isChrome(_ window: [String: Any], cache: inout [Int32: Bool]) -> Bool {
         guard let pid = window[kCGWindowOwnerPID as String] as? Int32 else { return false }
         if let known = cache[pid] { return known }
-        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        let length = unsafe proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        let path = length > 0 ? String(decoding: buffer.prefix(Int(length)), as: UTF8.self) : ""
-        let chrome = path.hasPrefix("/System/Library/CoreServices/Dock.app/")
-            || (path.hasPrefix("/System/Library/") && path.hasSuffix("/WindowServer"))
+        let chrome = SystemMacVisualObstructionProbe.isSystemChrome(pid: pid)
         cache[pid] = chrome
         return chrome
     }

@@ -39,21 +39,21 @@ public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
         return nil
     }
 
-    package var projection: JSONValue {
+    package func projection(recipes: AgentRecipeStore.Snapshot) -> JSONValue {
         var fields: [String: JSONValue] = [
             "name": .string(name), "description": .string(detail),
             "kind": .string(hostID != nil ? "agent_host" : draft?.acp != nil ? "acp_agent" : draft != nil ? "mcp_host" : "a2a_agent"),
             "state": .string(AgentPeerContactState.listed.rawValue),
             "state_detail": .string(AgentPeerContactState.listed.detail),
             "capabilities": .array([]), "read_inputs": .array([]), "found_by": .array(foundBy.map(JSONValue.string))]
-        let row = AgentHostDirectory.rows.first { $0.id == hostID }
+        let row = hostID.flatMap { recipes.hostsByID[$0] }
         if row?.settingsSupported != false, let settingsPath, !settingsPath.isEmpty {
             fields["settings_file"] = .string(settingsPath)
             let workspace = row?.requiresWorkspace == true
             fields["setup"] = .string("agent_connect for \"\(name)\""
                 + (workspace ? " with workspace set to the folder the user chose." : " sets this one up."))
         }
-        if let hostID, let row = AgentHostDirectory.row(named: hostID) {
+        if let hostID, let row = AgentHostDirectory.named(hostID, in: recipes.hosts, { $0 }) {
             fields["route"] = .string(row.route.rawValue)
             fields["can_start_turn"] = .bool(false)
             fields["can_answer_back"] = .bool(false)

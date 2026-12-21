@@ -3,7 +3,7 @@ import MacNerves
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MacActions+Perception.swift` | Screen capture, Mac reads, pointing, wait and activity |
+// Blueprint: | `MacActions+Perception.swift` | Screen capture, Mac reads (a look may name one of the app's windows by title), pointing, wait and activity |
 
 struct MacScreenshotSaveArgs: DoorArgs {
     static let pathField = DoorFieldDescriptor.string("path", """
@@ -69,7 +69,7 @@ private struct MacScreenArgs: MacWireArgs {
         Set true for actual primary-desktop pixels to verify visual outcomes, including overlapping windows and Liquid \
         Glass. Secret fields are masked; a window that cannot be fully inspected through Accessibility, including \
         NativeAgent's own, is masked in full. Requires existing Full Mac read authority and Screen Recording permission. No \
-        focus change or permission prompt. With app or part it instead attaches that window's or region's image even when \
+        focus change or permission prompt. With app, window or part it instead attaches that window's or region's image even when \
         its accessibility is rich. Image is transient and bounded so you see it at the receipt's own size (short side ≤ 768 \
         px); capture success is not action verification. Default false keeps the structured screen read.
         """)
@@ -94,7 +94,12 @@ private struct MacScreenArgs: MacWireArgs {
         app is a successful running:false observation; a running app with no readable window reports running:true, \
         windows:0. An ambiguous name still requires clarification.
         """)
-    static let doorFields: [DoorFieldDescriptor] = [pixelsField, structuredField, senseScreenFrameField, senseTextOffsetField, partField, appField] + ToolSchema.senseViewProperties.map { DoorFieldDescriptor($0.0, $0.1, required: false) }
+    static let windowField = DoorFieldDescriptor.string("window", """
+        Optional: read this window of the app by its title (a panel such as Fonts or Colors, or another document window) instead \
+        of its focused window. Act with the same window to press what it shows.
+        """)
+    static let doorFields: [DoorFieldDescriptor] = [pixelsField, structuredField, senseScreenFrameField, senseTextOffsetField, partField, appField,
+        windowField] + ToolSchema.senseViewProperties.map { DoorFieldDescriptor($0.0, $0.1, required: false) }
 
     let pixels: Bool?
     let structured: Bool?
@@ -102,6 +107,7 @@ private struct MacScreenArgs: MacWireArgs {
     let senseTextOffset: DoorNumberLiteral?
     let part: String?
     let app: String?
+    let window: String?
     let raw: Bool?
     let wrong: Bool?
     let why: String?
@@ -113,6 +119,7 @@ private struct MacScreenArgs: MacWireArgs {
         senseTextOffset = try door.numberLiteral(Self.senseTextOffsetField)
         part = try door.string(Self.partField)
         app = try door.string(Self.appField)
+        window = try door.string(Self.windowField)
         raw = try door.bool(door.declaredField("raw"))
         wrong = try door.bool(door.declaredField("wrong"))
         why = try door.string(door.declaredField("why"))
@@ -126,6 +133,7 @@ private struct MacScreenArgs: MacWireArgs {
         fields[Self.senseTextOffsetField.name] = senseTextOffset?.wire
         fields[Self.partField.name] = part.map(JSONValue.string)
         fields[Self.appField.name] = app.map(JSONValue.string)
+        fields[Self.windowField.name] = window.map(JSONValue.string)
         fields["raw"] = raw.map(JSONValue.bool)
         fields["wrong"] = wrong.map(JSONValue.bool)
         fields["why"] = why.map(JSONValue.string)
@@ -306,12 +314,13 @@ extension MacActions {
                     Look at the live screen now. Default: a structured page in words — SCREEN (app/window), WHERE (navigation), LIST/GRID or \
                     CANVAS, DO (controls), SAYS (status). Address a numbered row as 'row 3' (a bare number means a control labeled with it); \
                     look again for fresh evidence. Pass part to inspect a section or thing; part: menu reports the menu bar and its coverage. Pass app to \
-                    read a named app without activating it. A stopped app succeeds with status:ok, app and running:false; a running app with no \
+                    read a named app without activating it, and window to read another of its windows by title (the look names its other open \
+                    windows). A stopped app succeeds with status:ok, app and running:false; a running app with no \
                     readable window succeeds with running:true, windows:0 and any cheaply readable menus. Nothing is launched or opened. Act \
                     with the same app works there in the background when its target is available. Structured reads of NativeAgent itself are \
                     refused because self Accessibility reads deadlock; use app (desk.read, mind.inner_state, agent.introspect) for internal \
                     state. When a window's accessibility is thin (canvas, game, video), screen attaches one small image of just that window; \
-                    part: 'visual region N' crops to that region. For actual visible desktop pixels, use pixels:true with no app or part. That \
+                    part: 'visual region N' crops to that region. For actual visible desktop pixels, use pixels:true with no app, window or part. That \
                     capture reads the other windows through Accessibility only to find secret fields (passwords, card codes, keys), which it \
                     masks; a window it cannot fully inspect, including NativeAgent's own, is masked in full. It does not claim an action \
                     succeeded just because a screenshot was captured. A window read's detail carries last_input (agent, person or unknown) and \

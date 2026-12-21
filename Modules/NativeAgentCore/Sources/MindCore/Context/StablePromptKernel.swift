@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `StablePromptKernel.swift` | Stable prompt kernel identity, contents and fingerprint |
+// Blueprint: | `StablePromptKernel.swift` | Stable prompt kernel identity, included documents, surface guidance and fingerprint |
 
 public struct StablePromptKernelKey: Hashable, Comparable, Sendable {
     public let personaID: ContextPersonaID
@@ -35,20 +35,17 @@ public struct StablePromptKernelKey: Hashable, Comparable, Sendable {
 public struct StablePromptKernel: Sendable, Equatable {
     public let key: StablePromptKernelKey
     public let requestedPersonaOverride: String?
-    public let renderedPrompt: String
-    public let surfaceGuidance: String
+    public let surfaceGuidance: String?
     public let includedDocumentIDs: [RequiredDocumentID]
 
     public init(
         key: StablePromptKernelKey,
-        renderedPrompt: String,
         includedDocumentIDs: [RequiredDocumentID],
         requestedPersonaOverride: String? = nil,
-        surfaceGuidance: String = ""
+        surfaceGuidance: String? = nil
     ) throws {
         self.key = key
         self.requestedPersonaOverride = requestedPersonaOverride
-        self.renderedPrompt = renderedPrompt
         self.surfaceGuidance = surfaceGuidance
         self.includedDocumentIDs = includedDocumentIDs
     }

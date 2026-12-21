@@ -3,7 +3,7 @@ import NativeAgentCore
 import SenseCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `DoctorFacade+FirstTurnRefresh.swift` | `DoctorFacade`; One launch refresh after durable terminal evidence, pending until a Doctor scan covering that turn completes |
+// Blueprint: | `DoctorFacade+FirstTurnRefresh.swift` | Keep the launch refresh armed across local completions and pending until Doctor measures the first eligible turn |
 
 @MainActor
 extension DoctorFacade {
@@ -15,7 +15,8 @@ extension DoctorFacade {
 
     public static func armFirstTurnRefresh(run: @escaping @Sendable () async -> LoopTickOutcome) {
         guard firstTurnObserver == nil, !didRunFirstTurnRefresh, !firstTurnDisarmed else { return }
-        firstTurnObserver = NotificationCenter.default.addObserver(for: TurnTracePersistLane.TerminalPersisted.self) { _ in
+        firstTurnObserver = NotificationCenter.default.addObserver(for: TurnTracePersistLane.TerminalPersisted.self) { message in
+            guard !message.completedWithoutProvider else { return }
             await fireFirstTurnRefresh(run: run)
         }
     }
@@ -37,7 +38,21 @@ extension DoctorFacade {
         releaseFirstTurnRefresh()
     }
 
-    static func releaseFirstTurnRefresh() {
+    static func includePendingFirstTurn(dataRoot: URL) -> Bool {
+        guard firstTurnPending != nil, firstTurnRefreshTask == nil, !firstTurnDisarmed else { return false }
+        let doctor = NativeAgentEngine.live.doctor
+        guard doctor.dataRoot == dataRoot, doctor.isRunning else { return false }
+        doctor.includesFirstTurn = true
+        return true
+    }
+
+    func finishFirstTurnRefresh(saved: Bool) {
+        guard includesFirstTurn else { Self.releaseFirstTurnRefresh(); return }
+        includesFirstTurn = false
+        if saved { Self.firstTurnPending = nil }
+    }
+
+    private static func releaseFirstTurnRefresh() {
         guard let run = firstTurnPending, firstTurnRefreshTask == nil, !firstTurnDisarmed,
               !NativeAgentEngine.live.doctor.isRunning else { return }
         firstTurnRefreshTask = Task.detached(priority: .utility) {

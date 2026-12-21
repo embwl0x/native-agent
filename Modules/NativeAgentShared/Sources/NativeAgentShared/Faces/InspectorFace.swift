@@ -67,12 +67,14 @@ public struct InspectorTurnCard: Identifiable, Equatable, Sendable, Codable {
     public let wallMs: Int
     public let llmTokens: Int?
     public let ttftMs: Int?
+    public let unmeasuredAttempts: Int?
 
     public init(id: String, surface: String?, sessionId: String?, rows: [InspectorEventRow], startedAt: Date, lastAt: Date,
-                eventCount: Int, wallMs: Int, llmTokens: Int?, ttftMs: Int?) {
+                eventCount: Int, wallMs: Int, llmTokens: Int?, ttftMs: Int?, unmeasuredAttempts: Int? = nil) {
         self.id = id; self.surface = surface; self.sessionId = sessionId; self.rows = rows
         self.startedAt = startedAt; self.lastAt = lastAt; self.eventCount = eventCount; self.wallMs = wallMs
         self.llmTokens = llmTokens; self.ttftMs = ttftMs
+        self.unmeasuredAttempts = unmeasuredAttempts
     }
 }
 
@@ -128,8 +130,16 @@ extension InspectorTurnCard {
     private func turnRow(title: String) -> PartFace.Row {
         let calls = rows.filter { $0.call != nil }
         let slowest = calls.compactMap { call in call.durationMs.map { (title: call.title, ms: $0) } }.max { $0.ms < $1.ms }
-        var about = slowest.map { ["Slowest: " + $0.title + " · " + Self.duration($0.ms)] } ?? []
-        if let llmTokens { about.append("\(llmTokens) tokens") }
+        var about: [String] = []
+        if let llmTokens {
+            about.append("\(llmTokens) measured tokens in this view")
+        } else if unmeasuredAttempts != nil {
+            about.append("Token subtotal unavailable")
+        }
+        if let unmeasuredAttempts, unmeasuredAttempts > 0 {
+            about.append(unmeasuredAttempts == 1 ? "1 unmeasured attempt" : "\(unmeasuredAttempts) unmeasured attempts")
+        }
+        if let slowest { about.append("Slowest: " + slowest.title + " · " + Self.duration(slowest.ms)) }
         if let ttftMs { about.append(Self.duration(ttftMs) + " to first token") }
         if let surface { about.append(surface) }
         about.append(eventCount == 1 ? "1 event" : "\(eventCount) events")

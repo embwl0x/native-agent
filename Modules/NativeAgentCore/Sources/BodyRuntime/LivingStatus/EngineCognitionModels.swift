@@ -20,7 +20,7 @@ public struct LivingStatusSnapshot: Sendable, Equatable {
         blockedDeskCount: Int,
         ownerWaiting: Int,
         pendingApprovals: Int,
-        latestDream: DreamDiary
+        latestDream: DreamDiary.Reading
     ) -> LivingStatusSnapshot {
         let needsUser = ownerWaiting > 0
         let needsAttention = !needsUser && (
@@ -36,8 +36,7 @@ public struct LivingStatusSnapshot: Sendable, Equatable {
             deskSummary: Self.deskSummary(active: activeDeskCount, blocked: blockedDeskCount),
             approvalsSummary: pendingApprovals > 0
                 ? "\(pendingApprovals) approval\(pendingApprovals == 1 ? "" : "s") pending" : "no approvals pending",
-            lastDreamSummary: (latestDream.unreadableEntries ?? 0) > 0 ? "latest dream entry unreadable"
-                : latestDream.entries.first.map { "last dream \($0.date)" } ?? "no dream entry yet"
+            lastDreamSummary: latestDream.entries.first.map { "last dream \($0.date)" } ?? "no dream entry yet"
         )
     }
 

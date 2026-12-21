@@ -2,7 +2,7 @@ import Foundation
 // Blueprint: | `FaceEnvelope.swift` | Complete typed act/call vocabulary and correlated replies on the body–face pipe |
 
 public enum FaceEnvelope: Sendable {
-    public static let protocolVersion = 5
+    public static let protocolVersion = 6
     case feed(FaceBatch)
     case call(id: UInt64, FaceCall)
     case reply(id: UInt64, FaceReply)
@@ -101,7 +101,7 @@ public enum FaceAct: Codable, Sendable {
 }
 
 public enum TranscriptReceipt: Codable, Sendable {
-    case complete
+    case earlier(forCommand: Bool)
     case applied(script: UUID)
     case painted(script: UUID)
     case rejected(script: UUID, cause: String)

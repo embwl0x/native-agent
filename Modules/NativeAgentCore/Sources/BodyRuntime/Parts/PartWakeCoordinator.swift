@@ -77,13 +77,11 @@ actor PartWakeCoordinator {
             var wake: [String: JSONValue] = ["turn_id": .string(row.turnID), "outcome": .string(row.kind),
                 "seq": .int(row.seq), "session_id": row.sessionID.map(JSONValue.string) ?? .null]
             if let steer = row.agent { wake["agent"] = .string(steer) }
-            await EngineCarriedHabits.record(turn: row.turnID, dataRoot: root)
             await Self.shared.signalled("turn.ended", except: row.part, wake, dataRoot: root, epoch: epoch)
+            await EngineCarriedHabits.record(on: row, dataRoot: root)
         })
         messageObservers.append(center.addObserver(for: TurnTracePersistLane.DispatchClosed.self) { message in
-            let row = message.row
-            guard await Self.holdsDetail(seq: row.seq, turn: row.turnID, kind: "tool.dispatch.closed", dataRoot: root) else { return }
-            await EngineCarriedHabits.record(turn: row.turnID, dataRoot: root)
+            await EngineCarriedHabits.record(on: message.row, dataRoot: root)
         })
         messageObservers.append(center.addObserver(for: AbilityStore.DidChange.self) { _ in
             await Self.shared.refresh(dataRoot: root, epoch: epoch)
@@ -103,6 +101,11 @@ actor PartWakeCoordinator {
             await Self.shared.presence(idle: message.idleSeconds, dataRoot: root, epoch: epoch)
         })
         MacPersonInput.startPresenceWakes()
+        if let transition = PersonPresence.read(dataRoot: root).transition {
+            await NativeAgentEngine.cognitionRuntime(for: root)?.rhythmPresenceChanged(here: transition.here)
+            await NativeAgentEngine.cognitionRuntime(for: root)?.carriedPresenceChanged()
+        }
+        guard lifecycle == epoch, !Task.isCancelled else { return }
         messageObservers.append(center.addObserver(for: PhoneSenseHistory.Changed.self) { message in
             await Self.shared.phonePresence(source: message.source, at: message.timestamp, dataRoot: root, epoch: epoch)
         })

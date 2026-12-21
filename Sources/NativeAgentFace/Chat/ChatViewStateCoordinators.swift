@@ -36,6 +36,7 @@ final class ChatToastQueue {
 final class ChatComposerClearance {
     var measuredComposerHeight: CGFloat = 0
     var above: CGFloat = 0
+    var growth: CGFloat = 0
 
     func clearance(floor: CGFloat = 0) -> CGFloat {
         guard measuredComposerHeight > 0 else { return floor }
@@ -86,7 +87,8 @@ struct ChatTurnStepsFace: View {
     var bottomInset: CGFloat = ChatComposerTray.gap
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @FocusState private var footerFocus: FooterFocus?
     @State private var shown: Reading?
     @State private var session = FacePageSession()
@@ -124,7 +126,7 @@ struct ChatTurnStepsFace: View {
 
     private func card(_ reading: Reading, live: PartFaceSnapshot?, turn: TurnReading?, held: FacePageSession) -> some View {
         let active = reading.turnID == live?.part
-        let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
         let operation = held.operation(for: reading.turnID)
         var face = reading.face
         if active || operation != nil {
@@ -148,7 +150,7 @@ struct ChatTurnStepsFace: View {
             contents
             HStack {
                 Text(active ? "Turn steps" : Self.endLabel(reading.ending, pinned: held.isPinned))
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
                     .lineLimit(1)
                 Spacer()
                 Button(pinLabel) {

@@ -27,7 +27,7 @@ extension AppModel {
     func facePreference<Value: FacePreferenceScalar>(_ key: String, as: Value.Type) -> Value? {
         face.slot(.settings).select("preference.value:\(key)", as: SettingsFace.self) { $0?.preferences[key].flatMap(Value.read) }
     }
-    var windowFollowHistory: SettingsFace.Window? {
+    var presentationHistory: SettingsFace.Window? {
         guard let connection = client.connectionID else { return nil }
         let window = face.slot(.settings).select("window", as: SettingsFace.self) { $0?.window }
         return window?.connection == connection ? window : nil

@@ -13,11 +13,12 @@ struct AgentReadArgs: DoorArgs {
     static let awaitJobsField = DoorFieldDescriptor.strings("await_jobs", """
         Ids of your own lines (agent.job, agent self) that this conversation started: the read returns the moment one of them ends, or at \
         once if one already has, with each ended line's answer and its evidence (an answer too large for the read is named with its \
-        read_with, which reads it whole) and the rest named. Alone: no job, agent or filters. Nothing sleeps; Stop lets go of the wait and \
+        read_with, which reads it whole) and the rest named. Alone but for wait_seconds, which returns after that long with the lines still \
+        working named: no job, agent or filters. Nothing sleeps; Stop lets go of the wait and \
         leaves the lines running.
         """, minItems: 1).nullable()
     static let waitSecondsField = DoorFieldDescriptor.int("wait_seconds", """
-        Wait 1–300 seconds on a named conversation, one exchange, or its retained exact reply IDs. Omit history and listing filters. Untracked IDs are \
+        Wait 1–300 seconds on a named conversation, one exchange, its retained exact reply IDs, or the lines await_jobs names. Omit history and listing filters. Untracked IDs are \
         read once without waiting; nothing is resent.
         """, minimum: 1, maximum: 300).nullable()
     static let historyBeforeField = DoorFieldDescriptor.string("history_before", """
@@ -25,7 +26,7 @@ struct AgentReadArgs: DoorArgs {
         turn.
         """).nullable()
     static let historyExchangeField = DoorFieldDescriptor.string("history_exchange", """
-        Conversation scrollback only: open one message from session_history in full. Mutually exclusive with history_before and \
+        Conversation scrollback only: read one saved message. Follow next_call for the rest of a long message. Mutually exclusive with history_before and \
         advanced protocol IDs.
         """).nullable()
     static let messageIDField = DoorFieldDescriptor.string("message_id", """
@@ -51,7 +52,7 @@ struct AgentReadArgs: DoorArgs {
         "A2A tasks updated at or after this local date word or RFC3339 timestamp.", format: "date-time").nullable()
     static let limitField = DoorFieldDescriptor.int("limit", "Local listing size: coding agents 1–12, bots and Dot 1–100. On a contact's conversation, how many recent messages to return (default 8).", minimum: 1, maximum: 100).nullable()
     static let offsetField = DoorFieldDescriptor.int("offset", """
-        Coding listing offset or NativeAgent reply character offset. For Dot, messages from newest; returned messages are \
+        With history_exchange, the UTF-8 byte offset from next_call. Otherwise a coding listing offset or NativeAgent reply character offset. For Dot, messages from newest; returned messages are \
         chronological. NativeAgent returns bounded pages; follow the exact next object for Dot or next_offset for other reply pages. \
         Bots use their existing shelf cursor instead.
         """, minimum: 0).nullable()

@@ -3,20 +3,17 @@ import Foundation
 
 public struct SettingsFace: FaceValue {
     public struct Window: FaceValue {
-        public var leaves: [String]
-        public var sampling: [String: Double]
-        public var issue: String?
-        public var connection: UUID?
-        public init(leaves: [String] = [], sampling: [String: Double] = [:], issue: String? = nil, connection: UUID?) {
-            self.leaves = leaves; self.sampling = sampling; self.issue = issue; self.connection = connection
-        }
-        private enum CodingKeys: String, CodingKey { case leaves, sampling, issue, connection }
-        public init(from decoder: Decoder) throws {
-            let values = try decoder.container(keyedBy: CodingKeys.self)
-            leaves = try values.decode([String].self, forKey: .leaves)
-            sampling = try values.decodeIfPresent([String: Double].self, forKey: .sampling) ?? [:]
-            issue = try values.decodeIfPresent(String.self, forKey: .issue)
-            connection = try values.decodeIfPresent(UUID.self, forKey: .connection)
+        public let leaves: Set<String>
+        public let replacements: [String: UUID]
+        public let issue: String?
+        public let settledThrough: UUID?
+        public let connection: UUID
+        public init(leaves: Set<String> = [], replacements: [String: UUID] = [:], settledThrough: UUID? = nil, issue: String? = nil, connection: UUID) {
+            self.leaves = leaves
+            self.replacements = replacements
+            self.settledThrough = settledThrough
+            self.issue = issue
+            self.connection = connection
         }
     }
     public var window: Window?

@@ -7,7 +7,7 @@ import MindCore
 import MacNerves
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `NativeAgentEngine.swift` | Root composition; Chrome refusals tell ForPerson and Activity follows its changes |
+// Blueprint: | `NativeAgentEngine.swift` | Root composition, including the helper scheduler’s access to the resident attention router |
 
 
 public final class NativeAgentEngine: Sendable {
@@ -141,6 +141,7 @@ public final class NativeAgentEngine: Sendable {
             session: { bot, message, turn, scope, options in
                 try await engine.resolve().standingBotSession()(bot, message, turn, scope, options)
             },
+            attention: { [host = ports.backgroundWork] in host.attention },
             unattendedRefusal: {
                 if let mind, mind.runtime == nil { return .object(["detail": .string("The mind is unavailable")]) }
                 return await UnattendedWork.refusal(dataRoot: dataRoot)

@@ -108,6 +108,7 @@ in `git log`, [CHANGELOG.md](CHANGELOG.md) and `docs/release-notes/`.
   state; lanes never edit it, their commits and reports are the record; the old
   log is `docs/history/`) and `docs/build_plans/` — stripped from the public
   export, history not a queue.
-- **This file is not the agent's persona.** Runtime persona documents,
-  including `AGENTS.md`, live in the root resolved by `defaultPersonaRoot`:
-  the source checkout's `persona/` or the app data root's `persona/`.
+- **This file is not the agent's persona.** The agent's persona is what it holds
+  in mind, and it lives nowhere else ([the self](docs/AGENT_IS_THE_APP.md#the-self)):
+  its documents, including its own `AGENTS`, are paragraphs in `memory/memory.sqlite`,
+  and no file on disk is read as the self.

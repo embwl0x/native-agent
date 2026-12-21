@@ -9,6 +9,15 @@ import SenseCore
 // Blueprint: | `BodyChatCommands.swift` | Body-owned Mac admission, selection, commands and turn presentation without a mounted window |
 
 @MainActor
+extension NativeAgentEngine {
+    public var selectedConversationID: String { faceActs.chat.activeChatSessionId }
+
+    public func restoreChatSelection(_ choose: @MainActor () async throws -> String) async throws -> String {
+        try await faceActs.chat.restoreSelection(choose)
+    }
+}
+
+@MainActor
 public final class BodyChatCommands: MacChatTurnPresentationPort {
     private let engine: NativeAgentEngine
     public private(set) var activeChatSessionId = ""
@@ -20,6 +29,27 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
     public init(engine: NativeAgentEngine) {
         self.engine = engine
         Task { await engine.countsStatus.observeToasts(SystemToastCenter.shared) }
+    }
+
+    fileprivate func restoreSelection(_ choose: @MainActor () async throws -> String) async throws -> String {
+        _ = try await selection.read({
+            let id = try await choose()
+            guard engine.transcripts.sessions.contains(where: { $0.id == id && $0.archived != true }) else {
+                throw FaceActRouter.failure("session_unavailable", "That conversation is not in the current index.")
+            }
+            return id
+        }, publish: { id in select(id, userInitiated: false) })
+        guard !activeChatSessionId.isEmpty else {
+            throw FaceActRouter.failure("session_unavailable", "The selected conversation is no longer available.")
+        }
+        return activeChatSessionId
+    }
+
+    private func select(_ id: String, userInitiated: Bool) {
+        activeChatSessionId = id
+        UserDefaults.standard.set(id, forKey: "activeChatSessionId")
+        if userInitiated { MacChatSelectionIntent.noteUserChoice() }
+        MacChatUnreadSessions.shared.markRead(id)
     }
 
     public func handle(_ act: FaceAct, renderer: UUID? = nil, expectedStopRun: String? = nil) async throws -> FaceActReply {
@@ -47,12 +77,7 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
                     return .success(row.id)
                 } catch { return .failure(error) }
             }, publish: { read in
-                if case .success(let id) = read {
-                    activeChatSessionId = id
-                    UserDefaults.standard.set(id, forKey: "activeChatSessionId")
-                    if userInitiated { MacChatSelectionIntent.noteUserChoice() }
-                    MacChatUnreadSessions.shared.markRead(id)
-                }
+                if case .success(let id) = read { select(id, userInitiated: userInitiated) }
             })
             return .accepted(session: try result.get(), turn: nil, operation: nil)
         case .renameConversation(let session, let title):

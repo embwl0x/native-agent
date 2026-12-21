@@ -5,16 +5,18 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `NativeContextFlowRuntime.swift` | `NativeContextFlowRuntime`: checked admission, joined lifecycle, health events, drain and provenance |
+// Blueprint: | `NativeContextFlowRuntime.swift` | Association audience, checked admission, joined lifecycle, health events, drain and provenance |
 
 enum AssociationAudience: Equatable, Sendable {
     case person
     case peer(String)
 
     init?(turn: Turn, session: String?, surface: ContextSurface, origin: ContextOriginClass) {
-        if PeerDataTaint.attestedPeerID(turn: turn) != nil, PeerDataTaint.trustedTurn(turn), !turn.untrustedSteering {
-            self = .person
-        } else if let id = PeerDataTaint.attestedPeerID(turn: turn) {
+        if let id = PeerDataTaint.attestedPeerID(turn: turn) {
+            if !turn.hasUntrustedSteering(requiringTrustedCaller: true) {
+                self = .person
+                return
+            }
             let peer = "peer:" + id
             let steering = PeerDataTaint.carried(turn: turn, surface: surface.rawValue).sources
             let trust = PeerDataTaint.readTrust(turn.dataRoot, steering)
@@ -58,6 +60,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     var semanticQueryEpoch: UInt64 = 0
     private var startupFailure: String?
     private let memoryProvenanceIndex: MemoryAtomRecordIndex
+    let livedStories = LivedMomentContext.Stories()
 
     public init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
         self.dataRoot = dataRoot.standardizedFileURL
@@ -110,7 +113,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             }
             let store = try ContextSQLiteStore(dataRoot: dataRoot)
             let arena = ContextArena(healthEvents: healthEvents)
-            let registry = try ContextSourceRegistry(healthEvents: healthEvents)
+            let registry = ContextSourceRegistry(healthEvents: healthEvents)
             let provider = PersonaContextFlowProvider(dataRoot: dataRoot)
             let coordinator = ContextPreparation(
                 mode: configuration.mode,
@@ -123,6 +126,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
                     provenanceIndex: memoryProvenanceIndex,
                     dataRoot: dataRoot
                 ),
+                LivedMomentContext(stories: livedStories, memory: memory, store: store, dataRoot: dataRoot),
                 ResidentWorkContext(dataRoot: dataRoot),
                 KnowledgeGraphContext(dataRoot: dataRoot),
                 StudioContext(dataRoot: dataRoot),

@@ -168,7 +168,7 @@ extension DoorPipeline {
                         operation: "first_conversation.progression", owner: PersonaRootResolver.resolveIsolated(dataRoot: root).path,
                         words: """
                             The persona append succeeded, but its progression remains owed: \(error.localizedDescription). Inspect the retained token \
-                            and persona bytes; repair progression without appending the same section again.
+                            and what SOUL or VOICE now holds; repair progression without appending the same section again.
                             """)
                     return error.localizedDescription
                 }

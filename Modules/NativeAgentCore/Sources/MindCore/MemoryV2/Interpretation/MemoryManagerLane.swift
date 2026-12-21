@@ -146,7 +146,7 @@ public enum MemoryManagerLane {
         return nil
     }
 
-    private static func unquotedHumanMessage(_ message: String) -> String {
+    static func unquotedHumanMessage(_ message: String) -> String {
         var text = message
         for pattern in [#"(?s)```.*?```"#, #"(?s)\".*?\""#, #"(?s)“.*?”"#,
                         #"(?s)`[^`]*`"#, #"(?s)‘.*?’"#,
@@ -188,15 +188,22 @@ public enum MemoryManagerLane {
     static func resolvingTargets(_ interpretation: AfterTurnInterpretation,
                                  request: MemoryManagerRequest) -> AfterTurnInterpretation {
         guard let memories = interpretation.memories else { return interpretation }
-        let decisions = memories.map { decision in
-            guard decision.action == .update else { return decision }
+        let decisions = memories.compactMap { decision -> MemoryManagerDecision? in
+            guard decision.action == .update || decision.action == .extend else { return decision }
             let kept = request.existing.first { $0.id == decision.updatesId }
+            var kind = decision.kind
+            if decision.action == .extend {
+                guard let kept, let heldKind = kept.kind, ContextCorrectionScope.standingMemoryKinds.contains(heldKind),
+                      decision.kind == "preference", decision.due == nil, decision.contextTopics?.isEmpty == false,
+                      MemoryStorage.contentHash(kept.content) == MemoryStorage.contentHash(decision.statement) else { return nil }
+                kind = heldKind
+            }
             let pending = request.pendingTargets.first { $0.id == decision.updatesId }
             let target = kept ?? pending
             return MemoryManagerDecision(
-                statement: decision.statement, kind: decision.kind,
+                statement: decision.statement, kind: kind,
                 whyItMatters: decision.whyItMatters, confidence: decision.confidence,
-                action: .update, updatesId: decision.updatesId,
+                action: decision.action, updatesId: decision.updatesId,
                 correctionSubject: decision.correctionSubject, contextTopics: decision.contextTopics,
                 standingEvidence: decision.standingEvidence, due: decision.due,
                 reviewedTarget: target.map { .init(id: $0.id, fingerprint: contentFingerprint($0.content),

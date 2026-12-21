@@ -445,7 +445,7 @@ public final class CodexProcess: LLMTransport {
                     }
                     if invocation.measuresUsage { try usageEvents.finish(reply: keep) }
                     guard sawContent || call.allowsSilentCompletion else {
-                        throw ProviderFailure.Diagnostic(cause: .malformedResponse,
+                        throw ProviderFailure.Diagnostic(cause: .emptyCompletion,
                             detail: "codex closed stdout without reply text")
                     }
                     await retainProducedReply(output, error: nil, call: call)

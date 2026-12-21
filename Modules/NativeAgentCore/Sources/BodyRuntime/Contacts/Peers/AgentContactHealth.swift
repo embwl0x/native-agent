@@ -6,7 +6,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `AgentContactHealth.swift` | `not_reached`, `repair`, `agent.verify`; Reply health requires exchange evidence. |
+// Blueprint: | `AgentContactHealth.swift` | Read presence and check-in routes together, keep reply health tied to exchange evidence, verify and repair contacts |
 
 public actor AgentContactHealth {
     public static let shared = AgentContactHealth()
@@ -21,7 +21,8 @@ public actor AgentContactHealth {
         try read(dataRoot: dataRoot, peers: AgentPeerStore(dataRoot: dataRoot).list())
     }
 
-    nonisolated static func read(dataRoot: URL, peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot? = nil) throws -> [String: AgentLocalHealth] {
+    nonisolated static func read(dataRoot: URL, peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot? = nil,
+                                 notingCheckIn: (String) -> Void = { _ in }) throws -> [String: AgentLocalHealth] {
         var health = try AgentLocalHealth.checkedRead(dataRoot).mapValues {
             var evidence = $0
             evidence.retainReplyEvidence()
@@ -29,10 +30,10 @@ public actor AgentContactHealth {
         }
         let recipes = recipes ?? AgentRecipeStore.snapshot()
         for peer in peers {
-            guard let presence = ChatGPTDotIPCTransport.owns(peer, recipes: recipes)
-                ? dotPresence(dataRoot: dataRoot)
-                : checkIn(peer, recipes: recipes) else { continue }
+            let dot = ChatGPTDotIPCTransport.owns(peer, recipes: recipes)
+            guard let presence = dot ? dotPresence(dataRoot: dataRoot) : checkIn(peer, recipes: recipes) else { continue }
             let key = "peer:" + peer.id
+            if !dot { notingCheckIn(key) }
             if health[key] == nil { health[key] = AgentLocalHealth(status: "unchecked", detail: "", checkedAt: .distantPast, authenticated: false) }
             health[key]?.present(presence)
         }

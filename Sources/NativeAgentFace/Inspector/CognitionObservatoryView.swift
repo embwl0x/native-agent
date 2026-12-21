@@ -19,10 +19,7 @@ struct CognitionObservatoryView: View {
         let face = snapshot?.status == .ready ? snapshot?.face : nil
         VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
             AlivePageHeader(title: face?.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Cognition", line: face?.line, wrapsLine: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, NativeAgentSpacing.pageInset)
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
+                .pageColumn()
             ScrollView {
                 VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
                     if let snapshot {
@@ -33,10 +30,8 @@ struct CognitionObservatoryView: View {
                     ContextFlowObservatoryPanel()
                     DeskDebugPanels(agentDisplayName: appModel.agentDisplayName)
                 }
-                .padding(.horizontal, NativeAgentSpacing.pageInset)
                 .padding(.bottom, quietOffscreenRead ? NativeAgentSpacing.section : NativeAgentSpacing.pageTop)
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
+                .pageColumn()
             }
             .pageScrollColumn()
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: [.top, .bottom])
@@ -44,7 +39,7 @@ struct CognitionObservatoryView: View {
         .padding(.top, TodayMetrics.topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .faceObservation(.key(.page("cognition")))
-        .sheet(item: $activityTarget) { target in
+        .pageSheet(item: $activityTarget) { target in
             MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
         }
     }

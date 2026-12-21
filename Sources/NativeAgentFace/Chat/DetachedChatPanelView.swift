@@ -3,31 +3,29 @@ import SwiftUI
 import NativeAgentShared
 import AppKit
 import UniformTypeIdentifiers
-// Blueprint: | `DetachedChatPanelView.swift` | `DetachedChatPanelView`: session transcript/composer through shared owners |
+// Blueprint: | `DetachedChatPanelView.swift` | `DetachedChatPanelView`: the session's composer, its window's transcript handle and its Latest |
 
 
 
 struct DetachedChatPanelView: View {
     let sessionId: String
+    let transcriptHandle: TranscriptDocumentHandle
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.hudInk) private var hud
+    @Environment(\.chatStage) private var chatStage
+    private var visible: Bool { chatStage.shown }
 
     @State private var didInitialLoad = false
-    @State private var transcriptHandle = TranscriptDocumentHandle()
     @State private var composerClearance = ChatComposerClearance()
     @State private var composerCards = ComposerShellState()
     private var inlineCards: CardControls { CardControls.shared }
     @State private var isCapturing = false
     @State private var isRetryingLoad = false
     @State private var toasts = ChatToastQueue()
-    @State private var voiceInput = FaceVoiceInput()
-    @State private var voiceDraftBeforeListening = ""
-    @State private var voiceDraftRevision: UInt64 = 0
-    @State private var voiceGeneration = 0
-    @State private var voiceAcceptsTranscript = false
+    @State private var voiceOwner = UUID()
     @FocusState private var inputFocused: Bool
-    private var isSubmittingSend: Bool { appModel.chatSubmittingSessions.contains(sessionId) }
+    @State private var composerHeld = false
 
     private var panelDraft: ChatComposerDraft { appModel.composerDraft(for: sessionId) }
 
@@ -82,8 +80,8 @@ struct DetachedChatPanelView: View {
             InboxStripContainer { notes in
                 notes
                     .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, NativeAgentSpacing.md)
             }
+            .padding(.horizontal, NativeAgentSpacing.md)
             if hud {
                 messageScrollback
                     .overlay(alignment: .bottom) { composer }
@@ -108,7 +106,7 @@ struct DetachedChatPanelView: View {
             inputFocused = true
         }
         .modifier(FaceObservation(demand: .key(.conversation(session: sessionId))))
-        .observeDictation(voiceInput, showToast: showToast)
+        .observeDictation(panelDraft, owner: voiceOwner, showToast: showToast)
         .onChange(of: sessionTitle, initial: true) { _, title in
             guard let title else { return }
             DetachedChatWindowController.shared.updateTitle(
@@ -118,9 +116,13 @@ struct DetachedChatPanelView: View {
         }
         .inlineCardSetup(inlineCards, sessionID: sessionId)
         .onDisappear {
-            endPanelDictation()
+            panelDraft.endDictation(owner: voiceOwner)
         }
-        .focusedSceneValue(\.chatCommandActions, ChatFocusedCommandActions(
+        .onChange(of: inputFocused) { _, focused in if visible { composerHeld = focused } }
+        .onChange(of: visible) { _, now in
+            if !now { inputFocused = false; panelDraft.endDictation(owner: voiceOwner) } else if composerHeld { inputFocused = true }
+        }
+        .focusedSceneValue(\.chatCommandActions, !visible ? nil : ChatFocusedCommandActions(
             send: send,
             attach: pickFileToAttach,
             toggleVoice: toggleVoice,
@@ -137,25 +139,26 @@ struct DetachedChatPanelView: View {
         if !sessionIsAvailable {
             detachedSessionUnavailableState.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            switch conversationState {
-            case .ready?:
-                if knownEmpty == true { emptyState.frame(maxWidth: .infinity, maxHeight: .infinity) }
-                else { document }
-            case .unavailable(let failure)?:
+            let state = conversationState
+            if case .ready? = state, knownEmpty == true, appModel.chatSpoken[sessionId] == nil {
+                emptyState.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
                 VStack(spacing: 0) {
-                    NativeEmptyState(
-                        title: ChatShellCopy.unreadableTitle,
-                        detail: failure.localizedDescription,
-                        action: ShellStateAction(title: isRetryingLoad ? "Reading conversation…" : "Try reading again", disabled: isRetryingLoad) {
-                            retryDetachedHistoryLoad()
-                        }
-                    )
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    document
+                    if case .unavailable(let failure)? = state {
+                        NativeEmptyState(
+                            title: ChatShellCopy.unreadableTitle,
+                            detail: failure.localizedDescription,
+                            action: ShellStateAction(title: isRetryingLoad ? "Reading conversation…" : "Try reading again", disabled: isRetryingLoad) {
+                                retryDetachedHistoryLoad()
+                            }
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    }
+                    document.overlay(alignment: .top) {
+                        if case .waiting(let on)? = state { ChatWaitingLine(text: "Waiting on " + on + "…") }
+                    }
                 }
-            case .waiting(let on)?: document.overlay(alignment: .top) { ChatWaitingLine(text: "Waiting on " + on + "…") }
-            case nil: document
             }
         }
     }
@@ -167,6 +170,17 @@ struct DetachedChatPanelView: View {
             handle: transcriptHandle,
             openSettings: { [inlineCards] in inlineCards.openPage(.settings) }
         )
+        .overlay(alignment: .bottom) {
+            if visible {
+                ChatLatestPillGate(handle: transcriptHandle, animation: Animation.respecting(NativeAgentMotion.spring, reduceMotion: reduceMotion)) {
+                    ChatLatestPill(sessionID: sessionId) { transcriptHandle.goToLatest() }
+                        .padding(.bottom, hud ? composerClearance.clearance(floor: NativeAgentSpacing.lg) + composerClearance.growth
+                                 : NativeAgentSpacing.lg)
+                        .frame(maxWidth: .infinity, alignment: .bottom)
+                        .transition(NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottom))
+                }
+            }
+        }
     }
 
     private var composer: some View {
@@ -215,13 +229,10 @@ struct DetachedChatPanelView: View {
 
 
     private var inputBar: some View {
-        let shownTurn = appModel.turnFace(for: sessionId)?.turnID
+        let shownTurn = appModel.turnPart("turnID", for: sessionId) { $0?.turnID }
         return VStack(spacing: NativeAgentSpacing.sm) {
-            VStack(spacing: 0) { MacChatOtherSessionsBanner(sessionID: sessionId) }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [composerClearance] height in
-                    composerClearance.above = hud && height > 0 ? height + NativeAgentSpacing.sm : 0
-                }
             VStack(spacing: 0) {
+                MacChatOtherSessionsBanner(sessionID: sessionId)
                 VStack(spacing: 0) {
                     if !pendingAttachments.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -234,7 +245,13 @@ struct DetachedChatPanelView: View {
                             }
                             .padding(.horizontal, NativeAgentSpacing.xs)
                         }
-                        .padding(.bottom, NativeAgentSpacing.sm)
+                        if let line = ChatComposerTray.countLine(pendingAttachments.count) {
+                            Text(line)
+                                .font(ShellType.caption)
+                                .foregroundStyle(ShellInk.quiet)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, NativeAgentSpacing.md)
+                        }
                     }
                 }
                 .animation(
@@ -246,7 +263,6 @@ struct DetachedChatPanelView: View {
                     if let toast = toasts.current {
                         NoticePill(text: toast)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.bottom, NativeAgentSpacing.sm)
                             .transition(NativeAgentMotion.fade)
                     }
                 }
@@ -254,13 +270,17 @@ struct DetachedChatPanelView: View {
                     Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion),
                     value: toasts.current
                 )
-
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [composerClearance] height in
+                composerClearance.above = hud && height > 0 ? height + NativeAgentSpacing.sm : 0
+            }
+            VStack(spacing: 0) {
                 DetachedChatComposer(
                     showsSettings: hud,
                     draft: panelDraft,
                     sessionId: sessionId,
                     placeholder: ChatShellCopy.composerPlaceholder,
-                    voiceInput: voiceInput,
+                    voiceInput: panelDraft.voiceInput,
                     screenCaptureAllowed: screenCaptureAllowed,
                     screenCaptureDisabled: !sessionIsAvailable || isBusy || isCapturing || !screenCaptureAllowed,
                     pendingAttachmentCount: pendingAttachments.count,
@@ -268,21 +288,16 @@ struct DetachedChatPanelView: View {
                     sendAllowed: sessionIsAvailable && !isCapturing && !appModel.providerSavingChatBrain,
                     inputFocused: $inputFocused,
                     onToggleVoice: toggleVoice,
-                    onDiscardVoice: discardPanelDictation,
+                    onDiscardVoice: { panelDraft.endDictation(discard: true) },
                     onCaptureScreen: captureScreen,
                     onAttach: pickFileToAttach,
                     onDrop: handleDrop,
                     onStop: { appModel.stopTurn(shownTurn, in: sessionId) },
                     onSend: send,
-                    onTranscript: { newVal in
-                        guard voiceAcceptsTranscript else { return }
-                        if ChatTranscriptPresentation.hasVisibleText(newVal) {
-                            panelDraft.dictate(composeVoiceDraft(newVal), revision: voiceDraftRevision)
-                        }
-                    },
                     onRestingHeight: hud ? { [composerClearance] height in
                         composerClearance.measuredComposerHeight = height + NativeAgentSpacing.md
-                    } : nil
+                    } : nil,
+                    onGrowth: hud ? { [composerClearance] growth in composerClearance.growth = growth } : nil
                 )
             }
         }
@@ -291,10 +306,7 @@ struct DetachedChatPanelView: View {
     }
 
     private func send() {
-        if voiceAcceptsTranscript {
-            Task { @MainActor in if await finishPanelDictation() { send() } }
-            return
-        }
+        if panelDraft.settleDictation(owner: voiceOwner, model: appModel, toast: showToast, then: send) { return }
         let submitted = appModel.readFaceComposer(session: sessionId)
         let text = submitted.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isCapturing, (!text.isEmpty || !submitted.attachments.isEmpty) else { return }
@@ -306,7 +318,6 @@ struct DetachedChatPanelView: View {
         }
         appModel.sendComposer(submitted, text: text) { showToast($0) }
         transcriptHandle.goToLatest()
-        endPanelDictation()
     }
 
     private func runSlashCommand(_ command: String, sent: String) {
@@ -324,68 +335,17 @@ struct DetachedChatPanelView: View {
         }
     }
 
-    private func endPanelDictation() {
-        voiceGeneration &+= 1
-        voiceAcceptsTranscript = false
-        voiceDraftBeforeListening = ""
-        voiceInput.discardListening()
-    }
-
-    private func discardPanelDictation() {
-        if voiceAcceptsTranscript, panelDraft.manualEditRevision == voiceDraftRevision {
-            panelDraft.edit(voiceDraftBeforeListening)
-        }
-        endPanelDictation()
-    }
-
     private func toggleVoice() {
-        if voiceInput.isStarting { discardPanelDictation(); return }
-        if voiceInput.isListening {
-            Task { @MainActor in _ = await finishPanelDictation() }
-        } else {
-            let requestedGeneration = voiceGeneration
-            Task {
-                guard requestedGeneration == voiceGeneration else { return }
-                if voiceAcceptsTranscript {
-                    guard await finishPanelDictation() else { return }
-                }
-                let startGeneration = voiceGeneration
-                let listening = await ChatAttachmentTypeResolver.beginDictation(
-                    voiceInput, client: appModel.client, draft: panelDraft,
-                    isCurrent: { startGeneration == voiceGeneration },
-                    prepareDraft: { base, revision in
-                        voiceDraftBeforeListening = base
-                        voiceDraftRevision = revision
-                    },
-                    showToast: showToast
-                )
-                if startGeneration == voiceGeneration { voiceAcceptsTranscript = listening }
-            }
-        }
-    }
-
-    private func finishPanelDictation() async -> Bool {
-        let stoppedGeneration = voiceGeneration
-        return await ChatAttachmentTypeResolver.finishDictation(
-            voiceInput, draft: panelDraft, revision: voiceDraftRevision,
-            isCurrent: { stoppedGeneration == voiceGeneration },
-            base: { voiceDraftBeforeListening }, finished: {
-            voiceAcceptsTranscript = false
-            voiceDraftBeforeListening = ""
-            voiceGeneration &+= 1
-        }, attach: { pendingAttachments.append($0) }, showToast: showToast)
+        panelDraft.toggleVoice(owner: voiceOwner, model: appModel, toast: showToast)
     }
 
     private func captureScreen() {
-        if voiceAcceptsTranscript {
-            Task { @MainActor in if await finishPanelDictation() { captureScreen() } }
-            return
-        }
+        if panelDraft.settleDictation(owner: voiceOwner, model: appModel, toast: showToast, then: captureScreen) { return }
         guard !isCapturing else { return }
         guard appModel.beginChatSubmission(sessionId) else { return }
         let captured = appModel.readFaceComposer(session: sessionId)
         isCapturing = true
-        showToast("Capturing screen...")
+        showToast("Capturing screen…")
         Task {
             defer {
                 isCapturing = false
@@ -397,16 +357,10 @@ struct DetachedChatPanelView: View {
                 await appModel.startChatTurnForSession(prompt, attachments: attachments, sessionId: sessionId)
             }, accepted: { acceptedSessionId in
                 guard acceptedSessionId == sessionId else { return }
-                transcriptHandle.goToLatest()
-                if appModel.clearFaceAcceptedComposer(.init(captured)).disposition == .applied {
-                    endPanelDictation()
-                }
+                if transcriptHandle.controller?.sessionID == sessionId { transcriptHandle.goToLatest() }
+                _ = appModel.clearFaceAcceptedComposer(.init(captured))
             }, showToast: showToast)
         }
-    }
-
-    private func composeVoiceDraft(_ transcript: String) -> String {
-        ChatAttachmentTypeResolver.voiceDraft(base: voiceDraftBeforeListening, transcript: transcript)
     }
 
     private func pickFileToAttach() {
@@ -438,8 +392,8 @@ private struct DetachedTranscriptDocument: View {
     @Environment(\.hudInk) private var hud
 
     var body: some View {
-        TranscriptDocumentView(sessionID: sessionId, wholeHistory: true,
-                               bottomInset: hud ? clearance.clearance() : 0, handle: handle)
+        TranscriptDocumentView(sessionID: sessionId, bottomInset: hud ? clearance.clearance() : 0,
+                               floatingLift: hud ? clearance.growth : 0, handle: handle)
             .environment(\.transcriptOpenSettings, openSettings)
     }
 }
@@ -477,8 +431,9 @@ private struct DetachedChatComposer: View {
     let onDrop: ([NSItemProvider]) -> Void
     let onStop: () -> Void
     let onSend: () -> Void
-    let onTranscript: (String) -> Void
     let onRestingHeight: ((CGFloat) -> Void)?
+    let onGrowth: ((CGFloat) -> Void)?
+    @Environment(\.hudInk) private var hud
     @State private var stripHeight: CGFloat = 0
     @State private var fieldHeight: CGFloat = 0
     @State private var oneLine: CGFloat = 0
@@ -486,6 +441,11 @@ private struct DetachedChatComposer: View {
     private var restingHeight: CGFloat? {
         guard onRestingHeight != nil, stripHeight > 0, fieldHeight > 0, oneLine > 0 else { return nil }
         return (stripHeight - fieldHeight + oneLine).rounded()
+    }
+
+    private var growth: CGFloat {
+        guard onGrowth != nil, fieldHeight > 0, oneLine > 0 else { return 0 }
+        return max(0, fieldHeight - oneLine).rounded()
     }
 
     var body: some View {
@@ -509,8 +469,9 @@ private struct DetachedChatComposer: View {
             showsConversationSettings: showsSettings
         ) {
             TextField(
-                voiceInput.isListening ? "" : placeholder,
+                voiceInput.isListening && !hud ? "" : placeholder,
                 text: draft.textBinding,
+                prompt: hud ? Text(voiceInput.isListening ? "" : placeholder).foregroundStyle(Color.white.opacity(HUDGlass.secondaryInk)) : nil,
                 axis: .vertical
             )
             .textFieldStyle(.plain)
@@ -528,7 +489,6 @@ private struct DetachedChatComposer: View {
             .italic(voiceInput.isListening)
             .onSubmit(onSend)
             .onPasteCommand(of: [.fileURL, .image], perform: onDrop)
-            .onChange(of: voiceInput.transcript) { _, newVal in onTranscript(newVal) }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                 if height > 0 { fieldHeight = height }
             }
@@ -547,5 +507,6 @@ private struct DetachedChatComposer: View {
         .onChange(of: restingHeight, initial: true) { _, height in
             if let height { onRestingHeight?(height) }
         }
+        .onChange(of: growth, initial: true) { _, growth in onGrowth?(growth) }
     }
 }

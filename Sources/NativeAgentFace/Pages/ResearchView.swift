@@ -12,7 +12,7 @@ struct ResearchView: View {
 
     var body: some View {
         FaceView(face: page, door: door, session: session)
-            .padding(NativeAgentSpacing.lg).navigationTitle("Research").macFaceStyle()
+            .padding(NativeAgentSpacing.lg).scrollsInPlace().navigationTitle("Research").sheetFaceStyle()
     }
 
     private var page: PartFace {
@@ -24,8 +24,8 @@ struct ResearchView: View {
         if let response {
             let gaps = response.gaps + response.unresponsiveEngines
             if !gaps.isEmpty {
-                sections.append(.init(id: "gaps", title: "Some search engines did not answer. Check the search service in Settings.",
-                    rows: gaps.enumerated().map { offset, gap in .init(id: "gap/\(offset)", title: gap, tone: .attention) }))
+                sections.append(.init(id: "gaps", title: "Some search engines didn't answer me",
+                    footer: "Check the search service in Settings.", rows: gaps.enumerated().map { offset, gap in .init(id: "gap/\(offset)", title: gap, tone: .attention) }))
             }
             sections.append(.init(id: "results", title: "Research results",
                 footer: response.results.isEmpty ? (gaps.isEmpty ? "I found no matches for \"" + submittedQuery + "\"."
@@ -36,8 +36,8 @@ struct ResearchView: View {
             }))
         } else {
             sections.append(.init(id: "not-run", style: .note, rows: [
-                .init(id: "not-run", title: "No search yet.",
-                      detail: "Type what to look up above. The search service is set in Settings.", tone: .quiet),
+                .init(id: "not-run", title: "I haven't looked anything up yet.",
+                      detail: "Type what to look up above and I'll search with the service set in Settings.", tone: .quiet),
             ]))
         }
         return PartFace(sections: sections)
@@ -72,7 +72,8 @@ struct ResearchView: View {
             case .success(let result):
                 response = result
                 submittedQuery = query
-                return .init(words: "I found \(result.results.count) results.", effects: .none, accepted: true,
+                let count = result.results.count
+                return .init(words: "I found \(count) \(count == 1 ? "result" : "results").", effects: .none, accepted: true,
                              committed: [.init(id: "query", value: .string(query))])
             case .failure(let failure):
                 return .interrupted(WireFailure(code: "research_failed", message: failure.message, cause: nil, effects: .none))

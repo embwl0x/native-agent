@@ -4,7 +4,7 @@ import DeskCore
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `PeerDataTaint.swift` | `PeerDataTaint`; `mark`; `elevate`; `steer` |
+// Blueprint: | `PeerDataTaint.swift` | Peer provenance, steering, task elevation and the caller trust rule |
 
 public final class PeerDataTaint: Sendable {
     private struct State {
@@ -150,19 +150,20 @@ public final class PeerDataTaint: Sendable {
             .compactMap { $0 }
     }
 
-    public static func trustedTurn(_ turn: Turn, trust: () -> TrustRead) -> Bool {
-        let candidates = trustedTurnCandidates(turn)
+    static func trustedCaller(_ candidates: [String], trust: () -> TrustRead) -> Bool {
         guard !candidates.isEmpty else { return false }
         if candidates.contains("self") { return true }
         let read = trust()
         return candidates.contains { read.ownerTrusts($0) }
     }
 
+    public static func trustedTurn(_ turn: Turn, trust: () -> TrustRead) -> Bool {
+        trustedCaller(trustedTurnCandidates(turn), trust: trust)
+    }
+
     public static func trustedTurn(_ turn: Turn) -> Bool {
         let candidates = trustedTurnCandidates(turn)
-        guard !candidates.isEmpty else { return false }
-        if candidates.contains("self") { return true }
-        return trustedTurn(turn, trust: { readTrust(turn.dataRoot, candidates) })
+        return trustedCaller(candidates) { readTrust(turn.dataRoot, candidates) }
     }
 
     public static let routeLabels: Set<String> = ["agent", "peer"]

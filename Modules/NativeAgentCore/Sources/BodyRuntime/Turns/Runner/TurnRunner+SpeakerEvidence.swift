@@ -41,8 +41,11 @@ extension TurnRunner {
     final class TurnAsk: Sendable {
         let heard: String
         let continuing: Bool
+        let answer: Experience.Obligation?
         private let runs: Mutex<Set<String>>
-        init(heard: String, continuing: Bool, run: String) { self.heard = heard; self.continuing = continuing; runs = Mutex([run]) }
+        init(heard: String, continuing: Bool, run: String, answer: Experience.Obligation?) {
+            self.heard = heard; self.continuing = continuing; self.answer = answer; runs = Mutex([run])
+        }
         func joined(_ run: String) { runs.withLock { _ = $0.insert(run) } }
         func allRuns(dataRoot: URL) async -> Set<String> {
             let own = runs.withLock { $0 }

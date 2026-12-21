@@ -12,34 +12,51 @@ extension QuietAdminActions {
         [
             ActionDescriptor(GetPersonaDocArgs.self, name: "get_persona_doc",
                 run: { context, input in
-                    try await context.client.impl_get_persona_doc(turn: context.turn, input: input)
+                    try await context.client.impl_get_persona_doc(input: input)
                 }, toolClass: .read,
                 description: """
-                    Read a canonical persona document on demand: SOUL.md, USER.md, AGENTS.md, VOICE.md, GROWTH.md or MEMORY.md. Documents above 64 \
-                    KiB report truncation; not a complete turn-context readout.
+                    Read a document of the self as I hold it in mind: SOUL, USER, AGENTS, VOICE, GROWTH, MEMORY, or surface:<surface> for that \
+                    surface's guidance. Documents above 64 KiB report truncation; not a complete turn-context readout.
                     """
             ),
             ActionDescriptor(PersonaReadArgs.self, name: "persona_read",
                 run: { context, input in
-                    try await context.client.impl_persona_read(turn: context.turn, input: input)
+                    try await context.client.impl_persona_read(input: input)
                 }, toolClass: .read,
-                description: "Read a canonical persona document by kind: \(PersonaEngine.personaReadKindHelp)."
+                description: """
+                    Read a document of the self as I hold it in mind, by kind: \(PersonaEngine.personaReadKinds.joined(separator: ", ")). \
+                    content_digest is the SHA-256 of the words read.
+                    """
             ),
             ActionDescriptor(PersonaWriteArgs.self, name: "persona_write",
                 run: { context, input in
                     try await context.client.impl_persona_write(input: input)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
-                description: "Replace my own persona document. USER.md is read-only, generated from Memories; use memory.commit for durable user facts."
+                description: """
+                    Replace a document of my own self, in mind, in one change. USER is not mine to write: it is the user's picture, its \
+                    generated part kept from pinned memories; use memory.commit for durable user facts. content_digest is the SHA-256 of the \
+                    words now held.
+                    """
             ),
             ActionDescriptor(PersonaAppendSectionArgs.self, name: "persona_append_section",
                 run: { context, input in
-                    try await context.client.impl_persona_append_section(input: input)
+                    try await context.client.impl_persona_append_section(turn: context.turn, invocation: context.invocation, input: input)
                 },
-                toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
+                toolClass: .write, capabilities: [.filesystemWrite, .memoryWrite, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Append a titled markdown section to my persona document. USER.md is read-only, generated from Memories; use memory.commit for \
+                    Append a titled markdown section to a document of my own self, in mind. USER is not mine to write; use memory.commit for \
                     durable user facts.
+                    """
+            ),
+            ActionDescriptor(PersonaRestArgs.self, name: "persona_rest",
+                run: { context, input in
+                    try await context.client.impl_persona_rest(turn: context.turn, invocation: context.invocation, input: input)
+                },
+                toolClass: .write, capabilities: [.filesystemWrite, .memoryWrite, .outsideAppDataWrite, .toolCall],
+                description: """
+                    Rest a passage of a document of my own self: it leaves what I hold in mind and becomes a memory I recall when it matters. \
+                    Different from removing it.
                     """
             ),
             ActionDescriptor(AgentIntrospectArgs.self, name: "agent_introspect",

@@ -52,7 +52,7 @@ struct DoneStep: View {
     let onComplete: () -> Void
     var body: some View {
         FaceView(face: PartFace(title: "I saved our names.", line: "I kept the personality documents already here.", sections: [
-            .init(id: "onboarding.done", rows: [.init(id: "onboarding.done", title: state.agentName,
+            .init(id: "onboarding.done", rows: [.init(id: "onboarding.done", title: state.agentName.isEmpty ? "Ready when you are." : "I'm \(state.agentName). Ready when you are.",
                 actions: [.init(id: "start", label: "Start", role: .primary, call: .init("onboarding.done"))])])
         ]), door: ClosureFaceDoor(open: { _ in }) { _ in onComplete(); return .init(effects: .none, accepted: true) }, session: state.forms)
     }
@@ -63,27 +63,28 @@ struct ProfileRepairStep: View {
     let onSave: (FaceActSubmission) async -> FaceActOutcome
     let onRecheck: () async -> Void
     var body: some View {
-        ScrollView {
-            FaceView(face: PartFace(title: "Tell me our names again.", line: "I can't find the file with our names. I kept the personality documents.", sections: [
-                .init(id: "onboarding.repair", footer: state.errorMessage, rows: [], block: .init(kind: "form", key: "onboarding.repair", fields: [
-                    .init(id: "user", label: "Your name", value: .string(state.userName), required: true),
-                    .init(id: "agent", label: "Agent name", value: .string(state.agentName), required: true)
-                ], submit: [.init(id: "save", label: "Save names", role: .primary, call: .init("onboarding.repair"),
-                    unavailable: state.isLoading ? "Saving your names…" : nil)])),
-                .init(id: "onboarding.recheck", rows: [.init(id: "onboarding.recheck", title: "Saved setup", actions: [
-                    .init(id: "read", label: "Check again", call: .init("onboarding.recheck"),
-                        unavailable: state.isLoading ? "Saving your names…" : nil)])])
-            ]), door: ClosureFaceDoor(open: { _ in }) { input in
-                if input.action == "read" { await onRecheck(); return .init(effects: .none, accepted: true) }
-                guard case .string(let agent)? = input.values?["agent"], case .string(let user)? = input.values?["user"] else {
-                    return .interrupted(WireFailure(code: "names_required", message: "Enter both names.", cause: nil, effects: .none))
-                }
-                if let issue = NativeAgentIdentity.nameValidationMessage(agent.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    return .interrupted(WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["agent": issue]))
-                }
-                if !input.checking { state.agentName = agent; state.userName = user }
-                return await onSave(input)
-            }, session: state.forms)
-        }
+        FaceView(face: PartFace(title: "Tell me our names again.", line: "I can't find the file with our names. I kept the personality documents.", sections: [
+            .init(id: "onboarding.repair", footer: state.errorMessage, rows: [], block: .init(kind: "form", key: "onboarding.repair", fields: [
+                .init(id: "user", label: "Your name", value: .string(state.userName), required: true),
+                .init(id: "agent", label: "Agent name", value: .string(state.agentName), required: true)
+            ], submit: [.init(id: "save", label: "Save names", role: .primary, call: .init("onboarding.repair"),
+                unavailable: state.isLoading ? "Saving your names…" : nil)])),
+            .init(id: "onboarding.recheck", rows: [.init(id: "onboarding.recheck", title: "Saved setup", actions: [
+                .init(id: "read", label: "Check again", call: .init("onboarding.recheck"),
+                    unavailable: state.isLoading ? "Saving your names…" : nil)])])
+        ]), door: ClosureFaceDoor(open: { _ in }) { input in
+            if input.action == "read" { await onRecheck(); return .init(effects: .none, accepted: true) }
+            guard case .string(let agent)? = input.values?["agent"], case .string(let user)? = input.values?["user"] else {
+                return .interrupted(WireFailure(code: "names_required", message: "Enter both names.", cause: nil, effects: .none))
+            }
+            if let issue = NativeAgentIdentity.userNameValidationMessage(user) {
+                return .interrupted(WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["user": issue]))
+            }
+            if let issue = NativeAgentIdentity.nameValidationMessage(agent.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return .interrupted(WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["agent": issue]))
+            }
+            if !input.checking { state.agentName = agent; state.userName = user }
+            return await onSave(input)
+        }, session: state.forms)
     }
 }

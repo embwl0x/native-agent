@@ -5,7 +5,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import CryptoKit
-// Blueprint: | `Parts+Reading.swift` | shared checked inventory and latest-version reads |
+// Blueprint: | `Parts+Reading.swift` | Resolve part call identities and exact retained reads from the checked inventory |
 
 extension Parts {
     public static func referenceID(_ given: String) -> String {
@@ -14,6 +14,11 @@ extension Parts {
 
     public func row(_ named: String, kind: AbilityStore.Kind? = .part) throws -> [String: JSONValue]? {
         try row(named, in: rows(kind: kind))
+    }
+
+    func callIdentity(_ named: String) throws -> (id: String, fingerprint: String?)? {
+        guard let row = try row(named, in: abilities.partCallRows()), let id = Self.string(row, "id") else { return nil }
+        return (id, Self.string(row, "codeFingerprint"))
     }
 
     private func row(_ named: String, in all: [[String: JSONValue]]) -> [String: JSONValue]? {
@@ -33,9 +38,9 @@ extension Parts {
         return try store.load(id: id, digest: digest)
     }
 
-    public func unknown(_ named: String, kind: AbilityStore.Kind? = .part, guidanceIDs: [String] = []) throws -> Outcome {
+    public func unknown(_ named: String, kind: AbilityStore.Kind? = .part) throws -> Outcome {
         let requested = Array(Self.referenceID(named).lowercased())
-        let ids = Set(try rows(kind: kind).compactMap { Self.string($0, "id") } + guidanceIDs)
+        let ids = Set(try rows(kind: kind).compactMap { Self.string($0, "id") })
         let distances: [(id: String, distance: Int)] = ids.map { (id: $0, distance: characterEditDistance(Array($0.lowercased()), requested)) }
         let ordered = distances.sorted { lhs, rhs in
             if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
@@ -65,25 +70,20 @@ extension Parts {
 
     public func read(_ named: String, offset: Int = 0, step: Int? = nil) async throws -> JSONValue {
         let selection = try abilities.withCatalog { snapshot
-            -> (row: [String: JSONValue], id: String, turn: AbilityStore.TurnProgramSelection?)? in
+            -> (row: [String: JSONValue], id: String, turn: AbilityStore.TurnProgramSelection?,
+                part: (file: AbilityStore.File, candidate: OwnedProgramStore.Candidate)?)? in
             guard let row = try self.row(named, in: rows(kind: nil, snapshot: snapshot)), let id = Self.string(row, "id") else { return nil }
-            guard row["kind"] == .string("turn"), row["status"] != .string("unavailable") else { return (row, id, nil) }
-            return (row, id, try abilities.turnProgram(id, in: snapshot))
+            guard row["status"] != .string("unavailable") else { return (row, id, nil, nil) }
+            if row["kind"] == .string("turn") { return (row, id, try abilities.turnProgram(id, in: snapshot), nil) }
+            guard row["kind"] == .string("ability"),
+                  let digest = Self.string(row, "candidateDigest") ?? Self.string(row, "codeFingerprint") else { return (row, id, nil, nil) }
+            guard let (_, file, candidate) = try store.retainedPart(id: id, digest: digest, in: snapshot) else {
+                throw SenseFailure(code: "integrity", message: "The ability version is no longer retained.")
+            }
+            return (row, id, nil, (file, candidate))
         }
-        guard let (row, id, turn) = selection else {
-            let entries = try InstalledSkillInventory.entries(dataRoot: root)
-            guard let guidance = InstalledSkillInventory.match(Self.referenceID(named), in: entries) else {
-                return .object(try unknown(named, kind: nil, guidanceIDs: entries.map(\.id)).fields
-                    .merging(["status": .string("not_found")]) { $1 })
-            }
-            guard guidance.status == "active", let body = guidance.body else {
-                throw ToolFailureError(guidance.description, effects: .none, owner: "persona",
-                    code: "skill_body_unavailable", status: .refused,
-                    instruction: "Repair the named guidance file, then read it again.", recovery: .inspect)
-            }
-            return .object(["status": .string("ok"), "id": .string(guidance.id), "built_in": .bool(true),
-                            "guidance": .string(body),
-                            "note": .string("Built-in guidance from the persona: read it; it is not an ability and does not run.")])
+        guard let (row, id, turn, part) = selection else {
+            return .object(try unknown(named, kind: nil).fields.merging(["status": .string("not_found")]) { $1 })
         }
         var read = row.filter { ["id", "kind", "version", "name", "description", "status", "unavailableReason", "triggers", "origin", "overrides",
             "disabledBy", "disabledReason",
@@ -100,8 +100,12 @@ extension Parts {
             }
         }
         var declares: [String: JSONValue] = [:]
-        for (key, field) in [("params", "params"), ("input_schema", "inputSchema"), ("actions", "actions"), ("reach", "reach"),
-                             ("wake", "wake"), ("face", "face"), ("resident", "resident")] { declares[key] = row[field] ?? .null }
+        if let part {
+            declares = Self.declared(part.file, part.candidate)
+        } else {
+            for (key, field) in [("params", "params"), ("input_schema", "inputSchema"), ("actions", "actions"), ("reach", "reach"),
+                                 ("wake", "wake"), ("face", "face"), ("resident", "resident")] { declares[key] = row[field] ?? .null }
+        }
         if row["kind"] == .string("sense") {
             declares.removeValue(forKey: "wake"); declares.removeValue(forKey: "resident"); declares["mode"] = row["mode"]
         }
@@ -118,7 +122,7 @@ extension Parts {
         read["converted_versions"] = .array(try (row["kind"] == .string("ability") ? store.conversions(id: id) : []).map { candidate in
             .object(["version": .string(candidate.digest), "converts": Self.fields(candidate.manifest)["converts"] ?? .array([])])
         })
-        let latest = row["kind"] == .string("ability") ? try latest(row) : nil
+        let latest = part?.candidate
         let file: AbilityStore.File?
         if row["kind"] == .string("turn") {
             guard let current = turn?.file else { throw PartError.invalid("The selected turn program is missing.") }
@@ -126,10 +130,16 @@ extension Parts {
         } else { file = latest == nil ? try abilities.files().first(where: { $0.id == id }) : nil }
         if let source = latest?.program.source ?? file?.body {
             if latest != nil || file?.pathExtension == "js" {
-                let version = try latest?.digest ?? (turn?.file).map(\.bodyDigest) ?? (file?.record["version"] ?? .null).serialize(pretty: false)
-                read["source"] = AbilityStore.sourcePage(source, version: version, offset: offset) {
-                    .object(["tool": .string("app"), "input": .object(["action": .string("ability.read"),
-                        "args": .object(["id": .string(id), "offset": .int(Int64($0))])])])
+                if let latest {
+                    read["source"] = Self.versionPage(latest.id, source: source, version: latest.digest, offset: offset)
+                } else if let current = turn?.file {
+                    read["source"] = Self.versionPage(id, source: source, version: current.bodyDigest, offset: offset)
+                } else {
+                    let version = try (file?.record["version"] ?? .null).serialize(pretty: false)
+                    read["source"] = AbilityStore.sourcePage(source, version: version, offset: offset) {
+                        .object(["tool": .string("app"), "input": .object(["action": .string("ability.read"),
+                            "args": .object(["id": .string(id), "offset": .int(Int64($0))])])])
+                    }
                 }
                 if let turn {
                     read["trial"] = turn.trial ?? .null
@@ -142,6 +152,60 @@ extension Parts {
             } else { read["guidance"] = .string(source) }
         }
         return .object(read)
+    }
+
+    func readVersion(_ named: String, version: String, offset: Int, turn: Turn?) throws -> JSONValue {
+        let id = Self.referenceID(named).lowercased()
+        if id == Self.turnID {
+            for slot in [AbilityStore.Slot.current, .previous] {
+                guard let file = try abilities.read(id: id, slot: slot), file.kind == .turn, file.bodyDigest == version else { continue }
+                return .object(["status": .string("ok"), "id": .string(id), "kind": .string(file.kind.rawValue), "name": .string(id),
+                    "source": Self.versionPage(id, source: file.body, version: version, offset: offset)])
+            }
+        }
+        let selected = try abilities.withCatalog { snapshot -> (candidate: OwnedProgramStore.Candidate, read: [String: JSONValue])? in
+            guard AbilityStore.isAbilityID(id), let (slot, file, candidate) = try store.retainedPart(id: id, digest: version, in: snapshot) else {
+                return nil
+            }
+            let manifest = Self.fields(candidate.manifest)
+            let declares = Self.declared(file, candidate)
+            var read: [String: JSONValue] = ["status": .string("ok"), "id": .string(file.id), "kind": .string(file.kind.rawValue),
+                "name": manifest["name"] ?? .string(file.id), "declares": .object(declares)]
+            read["description"] = manifest["description"]
+            if slot == .current, file.record["status"] == .string("active"), file.record["codeFingerprint"] == .string(candidate.digest),
+               let verbs = declares["answers"]?.objectValue, !verbs.isEmpty {
+                do {
+                    read["verb_links"] = try AppActions.answeredVerbLinks(Set(verbs.keys), part: file.id, snapshot: snapshot, dataRoot: root, turn: turn)
+                } catch {
+                    read["verb_links_error"] = .string(error.localizedDescription)
+                }
+            }
+            return (candidate, read)
+        }
+        guard let (candidate, fields) = selected else {
+            return .object(["status": .string("unavailable"), "reason": .string("ability_version_unavailable"), "id": .string(id),
+                "requested_version": .string(version), "effects": .string("none"),
+                "detail": .string("Ability \(id) has no retained version \(version). ability.read {id:\"\(id)\"} names the versions it retains.")])
+        }
+        var read = fields
+        read["source"] = Self.versionPage(candidate.id, source: candidate.program.source, version: candidate.digest, offset: offset)
+        return .object(read)
+    }
+
+    static func declared(_ file: AbilityStore.File, _ candidate: OwnedProgramStore.Candidate) -> [String: JSONValue] {
+        var declares = file.part.filter { ["reach", "wake", "face", "resident", "answers"].contains($0.key) }
+        declares["params"] = fields(candidate.manifest)["params"] ?? .null
+        declares["input_schema"] = candidate.program.schema
+        declares["actions"] = .array(candidate.program.dependencies.map(JSONValue.string))
+        return declares
+    }
+
+    static func versionPage(_ id: String, source: String, version: String, offset: Int) -> JSONValue {
+        AbilityStore.sourcePage(source, version: version, offset: offset) {
+            .object(["tool": .string("app"), "input": .object(["action": .string("ability.read-version"), "args": .object([
+                "id": .string(id), "version": .string(version), "offset": .int(Int64($0)),
+            ])])])
+        }
     }
 
     static func step(_ source: String, _ n: Int, steps: [OwnedProgram.Analysis.Step]) -> JSONValue {
@@ -182,16 +246,11 @@ extension Parts {
     }
 
     public func list(offset: Int = 0) throws -> JSONValue {
-        let rows = try rows(kind: nil).sorted { (Self.string($0, "id") ?? "") < (Self.string($1, "id") ?? "") }
-        let start = min(max(0, offset), rows.count)
-        let guidanceEntries = try InstalledSkillInventory.entries(dataRoot: root)
-        let guidance = guidanceEntries.map(\.id).sorted()
-        let guidanceGaps = guidanceEntries.filter { $0.status == "unavailable" }.map { entry in
-            JSONValue.object(["id": .string(entry.id), "detail": .string(entry.description)])
-        }
+        let (rows, page) = try abilities.listing(offset: offset, limit: 40)
+        let start = page.lowerBound
         var parts: [JSONValue] = []
-        var bytes = try JSONValue.array(guidance.map(JSONValue.string)).serializedData(pretty: false).count
-        for row in rows.dropFirst(start).prefix(40) {
+        var bytes = 0
+        for row in rows[page] {
             let id = Self.string(row, "id") ?? ""
             var item = row.filter { ["id", "kind", "version", "name", "description", "status", "unavailableReason"].contains($0.key) }
             item["run_counts"] = row["run_counts"]
@@ -210,13 +269,15 @@ extension Parts {
             parts.append(value); bytes += size
         }
         let end = start + parts.count
-        var result: [String: JSONValue] = ["status": .string("ok"), "abilities": .array(parts), "built_in_guidance": .array(guidance.map(JSONValue.string)),
-            "guidance_gaps": .array(guidanceGaps),
+        var result: [String: JSONValue] = ["status": .string("ok"), "abilities": .array(parts),
             "count": .int(Int64(parts.count)), "total": .int(Int64(rows.count)), "offset": .int(Int64(start)),
             "has_more": .bool(end < rows.count), "next_offset": end < rows.count ? .int(Int64(end)) : .null,
             "next_call": end < rows.count ? .object(["action": .string("ability.list"), "args": .object(["offset": .int(Int64(end))])]) : .null]
         if start == 0 {
-            let abilities = rows.filter { $0["kind"] == .string(AbilityStore.Kind.part.rawValue) }
+            let byKind = try Dictionary(grouping: rows) { try JSONRow(.object($0)).string("kind") }
+            result["kind_totals"] = .object(byKind.mapValues { .int(Int64($0.count)) })
+            result["state_totals_scope"] = .string("Abilities only. Pending versions and failed validations can overlap other states.")
+            let abilities = byKind[AbilityStore.Kind.part.rawValue] ?? []
             let pending = abilities.compactMap { row in
                 row["candidateDigest"]?.stringValue == nil ? nil : row["id"]?.stringValue
             }

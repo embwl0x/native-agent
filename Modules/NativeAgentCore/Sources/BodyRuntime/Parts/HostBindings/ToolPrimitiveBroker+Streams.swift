@@ -350,7 +350,8 @@ extension ToolPrimitiveBroker {
             throw SenseFailure(code: "sse_content_encoding", message: "SSE requires an uncompressed UTF-8 response.")
         }
         stream.events = try ServerEvents(head: head, bytes: bytes, eof: eof)
-        return .object(["id": .string(id), "status": .int(Int64(head.status))])
+        let headers = Parts.fetchHeaders(head.headers, name: { redactor.name($0) }) { redactor($0) }
+        return .object(["id": .string(id), "status": .int(Int64(head.status)), "headers": headers])
     }
 
     private func sendSocket(_ data: Data, metadata: NWProtocolWebSocket.Metadata, connection: NWConnection,

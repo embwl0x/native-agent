@@ -46,7 +46,7 @@ extension MacSyncEngine {
                 snapshotFacesDirty = false
                 snapshotWriteQueuedScope = SnapshotWriteScope.workActivity.including(snapshotWriteQueuedScope)
             }
-            if snapshotIntegrityReconcileQueued, isActive { requestSnapshotIntegrityPass() }
+            resumeSnapshotIntegrityPass()
             if isActive, let queuedScope = snapshotWriteQueuedScope {
                 snapshotWriteQueuedScope = nil
                 let queuedForceHeavy = snapshotWriteQueuedNeedsHeavy

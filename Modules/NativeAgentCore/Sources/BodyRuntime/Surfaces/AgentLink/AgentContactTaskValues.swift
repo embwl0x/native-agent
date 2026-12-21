@@ -106,6 +106,7 @@ struct AgentContactTurn: Sendable {
     let requestID: String
     let principal: AgentBridgePrincipal
     let parts: [AgentContactPart]
+    let attribution: MessageAttribution?
     var bindRun: @Sendable (String, String) async throws -> Void = { _, _ in }
     var inputCommitted: @Sendable () async -> Void = {}
     var accepted: EnqueuedUserMessage? = nil

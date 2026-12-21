@@ -113,7 +113,7 @@ extension TurnEngine {
     }
 
     func runToolDispatchRound(
-        providerCalls: [ParsedToolCall],
+        providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?],
         iterationRawText: String,
         ctx: TurnContext,
         surface: String,
@@ -159,7 +159,7 @@ extension TurnEngine {
         defer { carries.finish() }
         _ = AgentJobs.ReadWhole(turn: &active)
         let (toolResultBlocks, iterationRecords) = await dispatchIterationCalls(
-            providerCalls: providerCalls,
+            providerCalls: providerCalls, invocationIDs: invocationIDs, holds: holds,
             pairedIds: pairedIds,
             providerTools: providerTools,
             priorDispatches: dispatches,

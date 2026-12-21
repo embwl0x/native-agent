@@ -32,7 +32,6 @@ extension ContinuityField {
                 ? Self.affectiveSpreadMaxWhisper * Self.affectiveCongruence(source, node)
                 : 0
             node.activation = (node.activation + input * stored * 0.18 * (1 + whisper)).clamped01()
-            node.salience = (node.salience + input * stored * 0.10).clamped01()
             nodesByKey[otherKey] = node
             boosted.append((otherKey, stored))
         }

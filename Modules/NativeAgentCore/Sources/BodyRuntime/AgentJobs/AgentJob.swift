@@ -2,7 +2,7 @@ import Foundation
 import DeskCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AgentJob.swift` | Saved job commission, permissions, place and work outcome. |
+// Blueprint: | `AgentJob.swift` | Saved commission, Codex pickup evidence, shared progress and the identity of each request or ending. |
 
 public struct AgentJob: Codable, Sendable, Equatable {
     public enum State: String, Codable, Sendable {
@@ -84,6 +84,20 @@ public struct AgentJob: Codable, Sendable, Equatable {
         public var origin: SecurityOriginContext? = nil
     }
 
+    enum RelayDelivery: String, Codable, Sendable { case delivered, held }
+
+    enum Send: Codable, Sendable, Equatable {
+        case codex(thread: String, clientID: String)
+        case claude(session: String, relay: String, messageID: String?, boundary: ClaudeSessions.Sources.TranscriptBoundary?)
+
+        var session: String {
+            switch self {
+            case .codex(let thread, _): thread
+            case .claude(let session, _, _, _): session
+            }
+        }
+    }
+
     public var id: String
     public var lifeID: String?
     public var contact: String
@@ -116,15 +130,87 @@ public struct AgentJob: Codable, Sendable, Equatable {
     public var startedAt: Date
     public var updatedAt: Date
     public var endedAt: Date?
+    var judgments: [Judgment]? = nil
     var returnOwed: Bool? = nil
     var receivedIn: String? = nil
     var continued: Int? = nil
     var said: String? = nil
+    var codexThread: String? = nil
+    var codexTurn: String? = nil
+    var send: Send? = nil
+    var relayDelivery: RelayDelivery? = nil
+    var codexQueue: CodexQueue? = nil
+    var codexStopUnconfirmed: Bool? = nil
+
+    struct CodexQueue: Codable, Sendable, Equatable {
+        enum Review: String, Codable, Sendable { case pending, unconfirmed }
+        let id: String
+        var fileOnly: Bool
+        let pickupBy: Date?
+        var review: Review?
+
+        var advice: String {
+            fileOnly ? "Waiting for Codex to start. Opening that thread may be needed." : "Waiting for Codex to start."
+        }
+    }
+
+    enum Wait: String, Sendable {
+        case queued, unconfirmed, stopUnconfirmed = "stop_unconfirmed"
+
+        var label: String {
+            switch self {
+            case .queued: "queued, not yet started"
+            case .unconfirmed: "pickup unconfirmed"
+            case .stopUnconfirmed: "stop unconfirmed"
+            }
+        }
+    }
+
+    var codexWait: Wait? {
+        guard state == .working, case .codex? = send else { return nil }
+        if codexTurn != nil { return codexStopUnconfirmed == true ? .stopUnconfirmed : nil }
+        guard let codexQueue, codexQueue.review != .unconfirmed else { return .unconfirmed }
+        return .queued
+    }
+
+    var pickupOverdue: Bool { codexWait == .queued && codexQueue?.review == .pending }
+    var progressState: String { codexWait?.rawValue ?? state.rawValue }
+    var moving: Bool { state == .working && codexWait == nil }
+    var progressNote: String? {
+        switch codexWait {
+        case .queued: codexQueue.map { (pickupOverdue ? "Still queued at the pickup check. " : "") + $0.advice }
+        case .unconfirmed: "Pickup has not been confirmed. Do not resend."
+        case .stopUnconfirmed: "Codex shows an interruption without a confirmed stop. Still watching."
+        case nil: note
+        }
+    }
+
+    var dispatchEvidence: String? {
+        switch send {
+        case .claude:
+            switch relayDelivery {
+            case .delivered: "Relay confirmed delivery"
+            case .held: "Relay initially held the message"
+            case nil: nil
+            }
+        case .codex: codexTurn == nil ? nil : "Matched a Codex turn"
+        case nil: nil
+        }
+    }
 
     public static let own = "self"
     public var isOwn: Bool { contact == Self.own }
     public var agent: String { isOwn ? Self.own : "peer:" + contact }
-    var returnOnce: String { "job:" + id + ":" + state.rawValue + (continued.map { ":" + String($0) } ?? "") }
+    var readWith: JSONValue {
+        .object(["action": .string("agent.read"), "args": .object(["agent": .string(agent), "job": .string(id)])])
+    }
+    var currentBrief: String { said ?? brief }
+    var returnOnce: String {
+        let key = "job:" + id + ":" + state.rawValue
+        if pickupOverdue { return key + ":pickup" }
+        if send != nil, state == .needsYou, let request { return key + ":" + request.id }
+        return key + (continued.map { ":" + String($0) } ?? "")
+    }
 
     var provenance: AgentJobProvenance {
         .init(contact: name, peerID: isOwn ? nil : contact, job: id, brief: brief)

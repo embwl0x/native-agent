@@ -39,7 +39,7 @@ public enum ToolNameAliases {
         "bot_delete": "bot.delete", "bot_run_once": "bot.run_once", "bot_ask": "bot.ask",
         "shelf_read": "bot.replies", "shelf_entry": "bot.reply",
         "get_persona_doc": "persona.doc", "persona_read": "persona.read", "persona_write": "persona.write",
-        "persona_append_section": "persona.append",
+        "persona_append_section": "persona.append", "persona_rest": "persona.rest",
         "studio_consult": "studio.consult", "studio_consult_read": "studio.consult_read",
         "studio_journal": "studio.journal", "studio_journal_amend": "studio.amend", "studio_recall": "studio.recall",
         "studio_shelf_read": "studio.shelf", "studio_shelf_set": "studio.shelf_set", "studio_canon": "studio.canon",
@@ -83,6 +83,13 @@ public enum ToolNameAliases {
         "context_lookup": "capabilities.lookup", "request_interaction": "card.request",
         "artifact_find": "artifact.find", "work_context": "work.context",
     ]
+
+    public static let retiredActions: [String: String] = ["mind.pin_concern": "mind.care"]
+
+    public static func currentAction(_ id: String) -> String {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return retiredActions[key] ?? key
+    }
 
     public static let doorArgNames: [String: [String: String]] = [
         "list_dir": ["max_entries": "limit"], "grep": ["max_results": "limit"], "file_excerpt": ["max_lines": "limit"],

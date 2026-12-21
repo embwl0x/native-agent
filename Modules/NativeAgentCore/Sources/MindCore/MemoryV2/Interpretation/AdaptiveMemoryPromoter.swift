@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AdaptiveMemoryPromoter.swift` | Memory interpretation admission, held records and provenance-bound settlement |
+// Blueprint: | `AdaptiveMemoryPromoter.swift` | Admit owed turns, checking conversation kind only when it can change their share |
 
 public actor AdaptiveMemoryPromoter {
     public static let shared = AdaptiveMemoryPromoter()
@@ -116,13 +116,21 @@ public actor AdaptiveMemoryPromoter {
             envelope: TurnEnvelope.current(turn: turn, surface: surface).persistedMetadata(),
             elevatedSources: steer.elevated, originPrincipal: turn.originPrincipal,
             userSpeakerAttested: Self.attestedUserSpeaker(turn, standingAgent: standingAgentName, surface: surface) ? true : nil,
+            attribution: origin?.attribution ?? turn.messageAttribution,
             carriedSources: steer.sources, careWakes: origin?.careWakes, fileAccessCeiling: turn.fileAccessCeiling)
+        let attestedPerson = momentTurn.userSpeakerAttested == true && turn.envelope?.surface.trimmedNonEmpty != nil
         let recordingID = UUID()
         let turnID = turn.id
         let recording = Task<String?, Never> {
             defer { owedRecordings[recordingID] = nil }
-            let ownWork = await conversationKind(sessionId)?.isOwnWork == true && !Self.personSpoke(momentTurn)
-            let whole = Self.wholeMoment(careWake: momentTurn.isCareWake, ownWork: ownWork, messageID: momentTurn.messageId)
+            let careWake = momentTurn.isCareWake
+            let ownWork: Bool
+            if !careWake, momentTurn.messageId?.isEmpty == false, !attestedPerson, !Self.personSpoke(momentTurn) {
+                ownWork = await conversationKind(sessionId)?.isOwnWork == true
+            } else {
+                ownWork = false
+            }
+            let whole = Self.wholeMoment(careWake: careWake, ownWork: ownWork, messageID: momentTurn.messageId)
             guard let share = await self.share(whole: whole,
                                                settles: { await self.actedWhileOpen(momentTurn, dataRoot: door.dataRoot) != false }) else { return nil }
             var recorded = momentTurn
@@ -205,20 +213,19 @@ public actor AdaptiveMemoryPromoter {
         }
         guard let momentID,
               !Task.isCancelled, let memory else { return skipped }
-        let observation = await runMemoryManager(
+        return await interpretMemoryManager(
             memory: memory, userMessage: userMessage,
             assistantMessage: assistantMessage, sessionId: sessionId, surface: surface,
             origin: origin, turnId: turnId,
             momentID: momentID, turn: turn, senseReads: senseReads)
-        return observation
     }
 
     private static func wholeMoment(careWake: Bool, ownWork: Bool, messageID: String?) -> Bool {
         careWake || (!ownWork && messageID?.isEmpty == false)
     }
 
-    static func personSpoke(principal: String?, standingAgent: String?, envelope: TurnEnvelope?, surface: String) -> Bool {
-        principal == "person" && standingAgent == nil && envelope.map { $0.agent == nil } == true
+    static func personSpoke(principal: String?, standingAgent: String?, envelope: @autoclosure () -> TurnEnvelope?, surface: String) -> Bool {
+        principal == "person" && standingAgent == nil && envelope().map { $0.agent == nil && $0.otherSender == nil } == true
             && MemoryDataProvenance.author(surface: surface, peer: false) == "user"
     }
 
@@ -232,9 +239,9 @@ public actor AdaptiveMemoryPromoter {
             && envelope.workIdentity?.hasPrefix("mac_ui:") == true
     }
 
-    static func peerSpeaker(_ standingAgent: String?, _ words: String, userAttested: Bool) -> String? {
+    static func peerSpeaker(_ standingAgent: String?, _ words: String, envelope: TurnEnvelope?, userAttested: Bool) -> String? {
         if standingAgent == nil && userAttested { return nil }
-        return standingAgent ?? bridgeSender(words)
+        return standingAgent ?? envelope?.otherSender ?? bridgeSender(words)
     }
 
     static func reflectionClass(surface: String, session: String?, principal: String?, whole: Bool, peer: Bool, reply: String) -> String {
@@ -284,7 +291,7 @@ public actor AdaptiveMemoryPromoter {
             let personSpoke = Self.personSpoke(principal: turn.originPrincipal, standingAgent: standingAgent, envelope: turn.envelope, surface: surface)
             let whole = Self.wholeMoment(careWake: mind && !turn.careWakes.isEmpty && !reply.isEmpty,
                                          ownWork: kind?.isOwnWork == true && !personSpoke, messageID: turn.afterTurnOrigin?.messageId)
-            let peer = Self.peerSpeaker(standingAgent, user,
+            let peer = Self.peerSpeaker(standingAgent, user, envelope: turn.envelope,
                 userAttested: Self.attestedUserSpeaker(turn, standingAgent: standingAgent, surface: surface)) != nil
             let subject = Self.reflectionClass(surface: surface, session: session, principal: turn.originPrincipal, whole: whole, peer: peer, reply: reply)
             let reading = try await Self.emptyRoundReading(dataRoot: door.dataRoot, kind: "reflection", subject: subject,

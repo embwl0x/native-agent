@@ -30,8 +30,9 @@ public actor CognitiveSubstrate {
     var cachedTopicNovelty: (floorAt: Date, incomingAt: Date, unfamiliar: Double)?
     var careMigration: CognitiveCareMigration?
     var careRetiredMigration: JSONValue?
-    var careVectors: [UUID: (text: String, epoch: String, vector: [Float])] = [:]
+    var careVectors: [UUID: (source: CareEmbeddingSource, epoch: String, vector: [Float])] = [:]
     var falsifierVectors: [UUID: (text: String, epoch: String, vector: [Float])] = [:]
+    var conditionVectors: [String: (epoch: String, vector: [Float])] = [:]
     var carePersonAliases: [String: String] = [:]
     var carePeopleReadFailure: String?
     var selfKnowledge: CognitiveSelfKnowledge?
@@ -224,10 +225,6 @@ public actor CognitiveSubstrate {
         } catch { oweUserNameRead(error); return nil }
     }
 
-    var userAddress: String {
-        guard let name = checkedUserName() else { return "the user (saved name unavailable)" }
-        return name.isEmpty ? "you" : name
-    }
     public init(
         configuration: CognitiveConfiguration = .disabled,
         dependencies: CognitiveSubstrateDependencies = .live,
@@ -307,6 +304,7 @@ public actor CognitiveSubstrate {
         careRetiredMigration = nil
         careVectors.removeAll(keepingCapacity: false)
         falsifierVectors.removeAll(keepingCapacity: false)
+        conditionVectors.removeAll(keepingCapacity: false)
         selfKnowledge = nil
         selfPersonLines = [:]
         selfKnowledgeReadFailure = nil

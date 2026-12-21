@@ -4,7 +4,12 @@ This guide answers which turn evidence shows a personality contribution and
 which settings can change that contribution.
 
 Read `mind.why` through `app`. `NativeCognitionRuntime` reads retained turn
-evidence and reports gaps. The `lane` field identifies evidence such as
+evidence for today and yesterday. Each day's 2,000-row window selects this
+session's admissions, explanations and endings before applying the limit.
+The route and current disclosure checks still apply. A named turn can be
+read within the same two days even if its day's window filled. Missing
+explanations, missing endings and unreadable rows remain visible as gaps.
+The `lane` field identifies evidence such as
 `cue`, `memory` or `interpretation`. Use `setting.get` to read the saved choice
 and `setting.set` for a requested change.
 
@@ -26,8 +31,10 @@ scoped standing agreement), `ranked`, `association`, `withheld` (with its
 failure), `retold` (says what a chosen memory says), `lost_rank`, `rested`, `not_distinctive` or `below_floor`
 (`cosineFloor`). Read `relevance` as the relative match when measured,
 `reachability` as the weight `ContextFeedbackReducer` computes from recorded
-use buckets, and `rank` as the relevance (raised to the standout floor) times
-reachability that the selection used. `population` is the selector's
+use buckets, `rank` as the relevance (raised to the standout floor) times
+reachability that the selection used, and `reading` as the one query reading
+(`message`, `message_named`, `own_words` or `own_words_named`) its relevance
+and cosine came from. `population` is the selector's
 diagnostic comparison count. A row whose record cannot be read here keeps its
 fate with the record withheld.
 

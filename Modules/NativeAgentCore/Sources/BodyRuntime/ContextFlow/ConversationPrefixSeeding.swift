@@ -4,6 +4,7 @@ import Foundation
 import MindCore
 import CryptoKit
 import NativeAgentCore
+import NativeAgentShared
 import ProviderRouting
 import Synchronization
 // Blueprint: | `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on a whole-input-cache route that live text ends the instructions and the user words go out in their replay form |
@@ -29,12 +30,18 @@ enum ConversationPrefixSeeding {
         let currentUserIndex: Int
         let textToolCatalogRidesVolatileBlock: Bool
         let sentContext: SentTurnContext
+
+        func requireReplay() throws {
+            guard context.historyReplaySpec != nil else {
+                throw ProviderRoutingError.configurationFailed("This conversation's request has no replay builder.")
+            }
+        }
     }
 
     static func seed(_ ctx: TurnContext, textToolCatalogAppendix: String? = nil, providerSchemaNotice: String? = nil) -> Seed {
-        let held = Set(ctx.historyRowCharacters.keys)
+        let held = ctx.historyIdentities
         let receipts = ctx.historyReplaySpec?.historyReceipts?(held)
-        let historyLeads = ctx.historyReplaySpec?.historyLeads?(held.union(receipts?.historyIdentities ?? []))
+        let historyLeads = ctx.historyReplaySpec?.historyLeads?.select(excluding: held.union(receipts?.historyIdentities ?? [])).text
         let catalog = textToolCatalogAppendix
             ?? ctx.toolSchemas.map(\.volatileCatalogAppendix).filter { !$0.isEmpty }.joined(separator: "\n\n")
         let trailing = [receipts?.text, historyLeads, catalog, providerSchemaNotice].compactMap { $0 }.joined(separator: "\n\n")
@@ -90,17 +97,6 @@ enum ConversationPrefixSeeding {
             var result = self
             result.additionalMessages = messages
             return result
-        }
-        func plan(runID: String, userMessageID: String?, additionalCharacters: Int = 0) throws -> SessionContextPlan {
-            guard let replay = seed.context.historyReplaySpec else {
-                throw ProviderRoutingError.configurationFailed("This conversation's request has no replay builder.")
-            }
-            let (additional, overflow) = additionalCharacters.addingReportingOverflow(seed.context.privateWorkingMemory.count)
-            guard !overflow else { throw ProviderRoutingError.configurationFailed("The private context size is not representable.") }
-            return SessionContextPlan(replay: replay, currentRunID: runID, currentUserMessageID: userMessageID,
-                systemAndToolsCharacters: LLMMessage.inputCharacters([], system: seed.instructionsTail.isEmpty ? system : segments?.stable,
-                    tools: tools ?? []),
-                additionalCharacters: additional, model: seed.context.modelId, provider: seed.context.providerId)
         }
         var measurement: SessionContextRequest {
             get throws { try SessionContextRequest(messages: messages, system: system, tools: tools ?? [],
@@ -165,7 +161,7 @@ enum ConversationPrefixSeeding {
         for (index, block) in message.content.enumerated() {
             TurnEngine.updateFingerprint(&hasher, label: "b\(index)", block: block)
         }
-        return String(hasher.finalize().map { String(format: "%02x", $0) }.joined().prefix(12))
+        return SHA256Hex.encode(hasher.finalize(), prefixBytes: 6)
     }
 
     static let messageDigestCount = 6
@@ -173,7 +169,7 @@ enum ConversationPrefixSeeding {
     static func prefixFingerprint(
         stable: String,
         toolSchemaFingerprint: String,
-        messagesBeforeVolatile: [LLMMessage]
+        messagesBeforeVolatile: ArraySlice<LLMMessage>
     ) -> String {
         var hasher = SHA256()
         TurnEngine.updateFingerprint(&hasher, label: "stable", data: Data(stable.utf8))
@@ -185,7 +181,7 @@ enum ConversationPrefixSeeding {
                 TurnEngine.updateFingerprint(&hasher, label: "m\(index).b\(blockIndex)", block: block)
             }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 
     static func componentFingerprint(_ label: String, _ parts: [String]) -> String {
@@ -196,7 +192,7 @@ enum ConversationPrefixSeeding {
             hasher.update(data: Data("\(bytes.count):".utf8))
             hasher.update(data: bytes)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 
     static func tracePreview(_ text: String, limit: Int) -> String {
@@ -222,9 +218,9 @@ enum ConversationPrefixSeeding {
 
     static func telemetry(
         _ seed: Seed,
-        toolSchemaFingerprint: String
+        toolSchemaFingerprint: @autoclosure () -> String
     ) -> ConversationPrefixTelemetrySnapshot {
-        let before = Array(seed.messages.prefix(seed.currentUserIndex))
+        let before = seed.messages.prefix(seed.currentUserIndex)
         let digests = seed.messages.prefix(max(messageDigestCount, before.count)).map(messageDigest)
         let segments = seed.context.systemSegments
         let prefixToolFingerprint = seed.textToolCatalogRidesVolatileBlock
@@ -233,7 +229,7 @@ enum ConversationPrefixSeeding {
                     ToolDispatcher.alwaysOnCoreNames.contains($0.name)
                 }
             )
-            : toolSchemaFingerprint
+            : toolSchemaFingerprint()
         return ConversationPrefixTelemetrySnapshot(
             shapeVersion: "v2Prefix",
             prefixFingerprintSHA256: prefixFingerprint(
@@ -253,7 +249,7 @@ enum ConversationPrefixSeeding {
             historyContextWindow: seed.context.historyContextWindow,
             messageCount: seed.messages.count,
             messageDigests: Array(digests.prefix(messageDigestCount)),
-            prefixMessageDigests: Array(digests.prefix(before.count)),
+            prefixMessageDigests: digests.count == before.count ? digests : Array(digests.prefix(before.count)),
             stablePrefixFingerprintSHA256: Self.componentFingerprint(
                 "stablePrefix",
                 [segments?.stable ?? seed.context.systemPrompt ?? "", ""]

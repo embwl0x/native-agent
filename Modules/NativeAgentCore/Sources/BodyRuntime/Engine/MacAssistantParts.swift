@@ -5,7 +5,7 @@ import Foundation
 import PersistenceCore
 import SenseCore
 import MindCore
-// Blueprint: | `MacAssistantParts.swift` | Admit local assistant parts and project native recovery wording |
+// Blueprint: | `MacAssistantParts.swift` | Admit local assistant parts |
 
 enum MacAssistantParts {
     static func dueReminders(input: [String: JSONValue], dataRoot: URL, turn: Turn,
@@ -37,42 +37,6 @@ enum MacAssistantParts {
             case .success(let value): return value
             case .failure(let error): throw error
             }
-        }
-    }
-
-    static func recover(_ result: JSONValue, integration: String, dataRoot: URL) async -> JSONValue {
-        func project(_ value: JSONValue, words: [String: String]) -> (value: JSONValue, needsWords: Bool) {
-            let reply = ToolResult(value)
-            guard case .object(var fields) = reply.payload else { return (reply.payload, false) }
-            var needsWords = false
-            if fields["status"]?.stringValue == reply.status, reply.said("failed"), fields["integration"] == .string(integration),
-               case .string(let reason)? = fields["reason"] {
-                needsWords = true
-                if let message = words[reason] { fields["message"] = .string(message) }
-            }
-            if case .array(let items)? = fields["items"] {
-                fields["items"] = .array(items.map { item in
-                    let child = project(item, words: words); needsWords = needsWords || child.needsWords
-                    return child.value
-                })
-            }
-            if case .object(let actions)? = fields["actions"] {
-                fields["actions"] = .object(actions.mapValues { action in
-                    let child = project(action, words: words); needsWords = needsWords || child.needsWords
-                    return child.value
-                })
-            }
-            return (.object(fields), needsWords)
-        }
-        guard project(result, words: [:]).needsWords else { return result }
-        do {
-            let words = try await read(id: integration + "-recovery", dataRoot: dataRoot, as: [String: String].self)
-            return project(result, words: words).value
-        } catch {
-            guard case .object(var fields) = result else { return result }
-            fields["recovery_error"] = .object(["code": .string((error as? PartCallError)?.code ?? "failed"),
-                "message": .string(error.localizedDescription)])
-            return .object(fields)
         }
     }
 }

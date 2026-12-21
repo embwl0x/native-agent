@@ -40,7 +40,7 @@ struct TurnPreviewImage: View {
             } else if decodedData == data, let image {
                 Image(nsImage: image).resizable().accessibilityLabel(caption).opensThing(thing)
             } else if decodedData == data, let failure {
-                Text(failure).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                Text(failure).font(ShellType.caption).foregroundStyle(ShellInk.quiet)
             } else {
                 Color.clear.accessibilityLabel("Reading the screen preview…")
             }

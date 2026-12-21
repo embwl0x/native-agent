@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `ForPerson.swift` | Delivery queue, acceptance and destination-bound settlement; a matter keeps the destination it was first committed to; one reading of what is addressed to the user, an exact matter resolved durably by id |
+// Blueprint: | `ForPerson.swift` | Delivery and settlement at the original destination; restore once, share ordered matters, refresh Inbox cards and readers only on row changes and resolve exact matters durably by id |
 
 public actor ForPerson {
     public enum Reading: String, Sendable { case unread, read, archived, dismissed }
@@ -19,7 +19,8 @@ public actor ForPerson {
     public static let person = "person"
     public struct DidChange: NotificationCenter.AsyncMessage {
         public typealias Subject = ForPerson
-        public init() {}
+        public let initial: Bool
+        public init(initial: Bool = false) { self.initial = initial }
     }
     static let horizon: TimeInterval = 30 * 24 * 60 * 60
     static let bound = 500
@@ -37,17 +38,34 @@ public actor ForPerson {
 
     public nonisolated let root: URL
     private var reading: [String: Experience] = [:]
+    private var cachedMatters: [Experience]?
+    private var cachedItems: [InboxItemRecord]?
     private var byPhoneEvent: [String: String] = [:]
     private var windows = Windows()
     private var loaded: Task<Result<Void, Error>, Never>?
-    private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var loadFailed = false
+    private var observers: [UUID: (inboxOnly: Bool, continuation: AsyncStream<Void>.Continuation)] = [:]
 
     private init(root: URL) { self.root = root }
 
 
+    private func orderedMatters() -> [Experience] {
+        if let cachedMatters { return cachedMatters }
+        let matters = reading.values.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
+        cachedMatters = matters
+        return matters
+    }
+
+    private func inboxItems() -> [InboxItemRecord] {
+        if let cachedItems { return cachedItems }
+        let items = orderedMatters().filter(Self.isRow).compactMap(Self.card)
+        cachedItems = items
+        return items
+    }
+
     public func matters() async throws -> [Experience] {
         try await load()
-        return reading.values.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
+        return orderedMatters()
     }
 
     public func matter(_ id: String) async throws -> Experience? {
@@ -66,7 +84,13 @@ public actor ForPerson {
     }
 
     public func inbox() async throws -> [InboxItemRecord] {
-        try await matters().filter { Self.isRow($0) }.compactMap(Self.card)
+        try await load()
+        return inboxItems()
+    }
+
+    package func inboxReading() async throws -> (matters: [Experience], items: [InboxItemRecord]) {
+        try await load()
+        return (orderedMatters(), inboxItems())
     }
 
     package func inboxCard(_ handle: String, fromDeskRead: Bool = false) async throws -> InboxItemRecord? {
@@ -90,11 +114,11 @@ public actor ForPerson {
         return .conversation(session)
     }
 
-    public func changes() -> AsyncStream<Void> {
+    public func changes(inboxOnly: Bool = false, emitInitial: Bool = true) -> AsyncStream<Void> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            observers[id] = continuation
-            continuation.yield(())
+            observers[id] = (inboxOnly, continuation)
+            if emitInitial { continuation.yield(()) }
             continuation.onTermination = { _ in Task { await self.removeObserver(id) } }
         }
     }
@@ -275,26 +299,29 @@ public actor ForPerson {
                 let written = await store.written(addressedTo: Self.person)
                 do {
                     let initial = try await Self.initialReading(store)
-                    for matter in initial.reading { feed(matter) }
+                    for matter in initial.reading { feed(matter, restoring: true) }
+                    publish(initial: !loadFailed)
+                    loadFailed = false
                     for matter in initial.open where !Self.acceptsReservations(matter) && !Self.deliveryClosures(matter).isEmpty {
                         ExperienceStore.record(root, matter.id) { store in
                             guard let current = try await store.experience(matter.id), !Self.acceptsReservations(current) else { return }
                             try await store.append(Self.deliveryClosures(current), to: matter.id)
                         }
                     }
-                } catch { return .failure(error) }
+                } catch {
+                    loadFailed = true
+                    self.loaded = nil
+                    return .failure(error)
+                }
                 Task { for await matter in written { await self.feed(matter) } }
                 return .success(())
             }
         }
         guard let loaded else { return }
-        if case .failure(let error) = await loaded.value {
-            self.loaded = nil
-            throw error
-        }
+        try await loaded.value.get()
     }
 
-    private func feed(_ matter: Experience) {
+    private func feed(_ matter: Experience, restoring: Bool = false) {
         let earlier = reading[matter.id]
         if let earlier {
             if let heldSequence = earlier.sequence, let sequence = matter.sequence {
@@ -309,8 +336,18 @@ public actor ForPerson {
             reading[evicted] = nil
             byPhoneEvent[Self.phoneEvent(evicted)] = nil
         }
-        for observer in observers.values { observer.yield(()) }
-        NotificationCenter.default.post(ForPerson.DidChange())
+        if !restoring { publish(inboxChanged: Self.isRow(matter) || earlier.map(Self.isRow) == true) }
+    }
+
+    private func publish(initial: Bool = false, inboxChanged: Bool = true) {
+        cachedMatters = nil
+        if inboxChanged { cachedItems = nil }
+        if !initial {
+            for observer in observers.values where !observer.inboxOnly || inboxChanged {
+                observer.continuation.yield(())
+            }
+        }
+        NotificationCenter.default.post(ForPerson.DidChange(initial: initial), subject: self)
     }
 
     private func write(_ id: String, _ body: @escaping @Sendable (ExperienceStore) async throws -> Void) async throws {

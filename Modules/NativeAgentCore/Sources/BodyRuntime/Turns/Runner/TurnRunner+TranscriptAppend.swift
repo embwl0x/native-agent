@@ -130,6 +130,13 @@ extension TurnRunner {
         if !partial { record["threadKind"] = .string(sessionKind.rawValue) }
         if let runId { record["runId"] = .string(runId) }
         var metadata: [String: JSONValue] = ["untrusted_sources": .array(turn.steeringStamp().map(JSONValue.string))]
+        if role == "user", let attribution = turn.messageAttribution {
+            metadata["attribution"] = try JSONValue.fromEncodable(attribution)
+        } else if role == "assistant", canonicalAssistantCompletion || agentConversationSendID != nil || agentConversationSendByPerson {
+            let author: MessageAttribution.Speaker = agentConversationSendByPerson ? .owner
+                : turn.workingHelper.map { .helper(id: $0.id.uuidString) } ?? .myself
+            metadata["attribution"] = try JSONValue.fromEncodable(MessageAttribution(author, relay: .init(surface: messageSurface)))
+        }
         if role == "user", let query = turn.queryUserMessage {
             metadata["queryUserMessage"] = .string(query)
         }
@@ -148,6 +155,9 @@ extension TurnRunner {
         }
         if canonicalAssistantCompletion, role == "assistant" {
             metadata["completionState"] = .string(outcomeResult?.completionState == .incomplete ? "incomplete" : "completed")
+        }
+        if role == "assistant", outcomeObservation != nil {
+            metadata["lifeReading"] = try JSONValue.fromEncodable(outcomeResult?.lifeReading ?? Experience.LifeReading())
         }
         if let agentConversationSendID { metadata["dotClientUserMessageID"] = .string(agentConversationSendID) }
         if agentConversationSendByPerson { metadata["byPerson"] = .bool(true) }
@@ -274,15 +284,17 @@ extension TurnRunner {
             metadata["completionState"] = .string(result.completionState == .incomplete ? "incomplete" : "completed")
             metadata["terminalState"] = .string(result.resolvedTerminalReason(dataRoot: dataRoot).state.rawValue)
             if !turn.careWakes.isEmpty, result.afterReply?.recordsMemory == true { metadata["careMomentOwed"] = .bool(true) }
-            let writtenFiles = ChatWrittenFileArtifacts.files(from: result.toolDispatches)
-            if !writtenFiles.isEmpty {
-                metadata["outputFiles"] = .array(writtenFiles.map(\.reference))
-            }
-            let outcomeID = outcomeTurnID ?? turn.id
-            let accepted = (try? TurnCheckpoint.read(dataRoot: dataRoot, sessionId: safeSessionId, turnId: outcomeID))?.acceptedAt
-            if let world = await ChatWrittenFileArtifacts.world(from: result.toolDispatches,
-                    since: accepted ?? persistedAt.addingTimeInterval(-Double(result.elapsedMs) / 1000), dataRoot: dataRoot, turn: turn) {
-                metadata["world"] = world
+            if !result.toolDispatches.isEmpty {
+                let writtenFiles = ChatWrittenFileArtifacts.files(from: result.toolDispatches)
+                if !writtenFiles.isEmpty {
+                    metadata["outputFiles"] = .array(writtenFiles.map(\.reference))
+                }
+                let outcomeID = outcomeTurnID ?? turn.id
+                let accepted = (try? TurnCheckpoint.read(dataRoot: dataRoot, sessionId: safeSessionId, turnId: outcomeID))?.acceptedAt
+                if let world = await ChatWrittenFileArtifacts.world(from: result.toolDispatches,
+                        since: accepted ?? persistedAt.addingTimeInterval(-Double(result.elapsedMs) / 1000), dataRoot: dataRoot, turn: turn) {
+                    metadata["world"] = world
+                }
             }
         }
         if !metadata.isEmpty {
@@ -350,27 +362,22 @@ extension TurnRunner {
                 }
                 rows = read.rows
             }
-            let submitted = rows.filter { row in
-                guard case .object(let object) = row else { return false }
+            let submitted = rows.indices.filter { index in
+                guard case .object(let object) = rows[index] else { return false }
                 return object["role"] == .string("user")
                     && object["sessionId"] == .string(sessionId)
                     && object["runId"] == .string(runId)
             }
-            if !submitted.isEmpty {
-                guard submitted.count == 1, case .object(var row) = submitted[0], row["content"] == .string(content) else {
+            if let index = submitted.first {
+                guard submitted.count == 1, case .object(let row) = rows[index], row["content"] == .string(content) else {
                     throw ChatOrchestrationError
                         .underlying("This input run already has a different or repeated saved user row; repair its transcript before resuming")
                 }
-                if !awaitingConsumption, case .object(var saved)? = row["metadata"], saved["awaitingConsumption"] != nil,
-                   let index = rows.firstIndex(of: .object(row)) {
-                    saved.removeValue(forKey: "awaitingConsumption")
-                    row["metadata"] = .object(saved)
-                    var consumed = rows
-                    consumed[index] = .object(row)
-                    try ContactThread.replace(consumed, to: path)
-                }
                 guard let origin = try Self.afterTurnOrigin(in: rows, sessionId: sessionId, runId: runId) else {
                     throw ChatOrchestrationError.underlying("The saved input has no readable row identity; repair its transcript before resuming")
+                }
+                if !awaitingConsumption, case .object(let saved)? = row["metadata"], saved["awaitingConsumption"] != nil {
+                    try Self.clearQueueMarker(in: rows, index: index, at: path)
                 }
                 return (false, nil, origin)
             }
@@ -419,8 +426,17 @@ extension TurnRunner {
             }
             let place = rows[(index + 1)...].firstIndex { !ownRetryReceipt($0) } ?? rows.endIndex
             let priorTurnTraceID = Self.messageTurnTraceID(in: rows[index])
+            let answered = rows[index].objectValue
+            var replacement = messageRow
+            if let question = answered?["metadata"]?.objectValue?["questionRunId"]?.stringValue ?? answered?["runId"]?.stringValue,
+               case .object(var fields) = messageRow {
+                var metadata = fields["metadata"]?.objectValue ?? [:]
+                metadata["questionRunId"] = .string(question)
+                fields["metadata"] = .object(metadata)
+                replacement = .object(fields)
+            }
             var replaced = rows
-            replaced.insert(messageRow, at: place)
+            replaced.insert(replacement, at: place)
             replaced.remove(at: index)
             try ContactThread.replace(replaced, to: path)
             ChatTranscriptLineCountCache.shared.record(count: replaced.count, at: path)
@@ -502,11 +518,12 @@ extension TurnRunner {
             createdAt: createdAt,
             messageId: messageId,
             origin: originProvenance,
+            sender: role == "user" ? TurnEnvelope.fromPersistedMetadata(metadata["envelope"])?.otherSender : nil,
             recalledMemoryIds: recalledMemoryIds,
             mechanicalRow: mechanicalRow
         ) }
         return role == "user" ? AfterTurnOrigin(sessionId: sessionId, runId: runId,
-            messageId: messageId, occurredAt: persistedAt, userMessage: content) : nil
+            messageId: messageId, occurredAt: persistedAt, userMessage: content, attribution: turn.messageAttribution) : nil
     }
 
     final class TranscriptAppend {

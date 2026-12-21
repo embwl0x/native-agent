@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import NativeAgentShared
-// Blueprint: | `ChatComposerSettings.swift` | Native composer menus, context receipt and view-held control requests with checked feedback |
+// Blueprint: | `ChatComposerSettings.swift` | Native composer menus, context receipt and view-held control requests with checked feedback; its Mac-control and conversation observations and settings refresh run only while its window is seen (ordered in and not occluded), its menu anchors and its registration as the composer `QuietSelfAdmin` serves only while its window is ordered in, and an admitted control request keeps its lifetime |
 
 enum ChatComposerCard: String, Hashable, CaseIterable {
     case model, effort = "think", trust, context
@@ -19,7 +19,13 @@ struct ComposerSessionRefresh: ViewModifier {
 
 struct ChatComposerSettings: View {
     @Environment(AppModel.self) var appModel
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
+    @State private var windowPresence = WindowPresence()
+    #if DEBUG
+    @State private var capturedCard = false
+    #endif
+    private var live: Bool { chatPageIsVisible && windowPresence.ordered && !quietOffscreenRead }
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(ComposerShellState.self) var cardState: ComposerShellState?
 
@@ -63,6 +69,7 @@ struct ChatComposerSettings: View {
         let request = cardState?.controlCommands.first
         let issue = cardState?.controlIssues.first
         FacePreferences(keys: [ShotgunController.enabledKey]) { preferenceContent }
+            .background { AgentMarkWindowWatch { windowPresence = $0 } }
             .task(id: ControlTask(scope: scope, request: request?.id)) {
                 guard scope.live, !Task.isCancelled, let request, let cardState,
                       request.session == scope.session, cardState.controlCommands.contains(where: { $0.id == request.id }) else { return }
@@ -78,8 +85,21 @@ struct ChatComposerSettings: View {
             .onChange(of: scope) { _, _ in
                 if !quietOffscreenRead { cardState?.endControls() }
             }
+            .onChange(of: windowPresence.ordered, initial: true) { _, ordered in
+                guard !quietOffscreenRead, let cardState else { return }
+                if ordered { QuietSelfAdmin.shared.attach(cards: cardState) } else { QuietSelfAdmin.shared.detachComposer(cards: cardState) }
+            }
+            #if DEBUG
+            .onChange(of: live, initial: true) { _, live in
+                guard live, !capturedCard, let cardState, let card = composerCardRequestedForCapture() else { return }
+                capturedCard = true
+                DispatchQueue.main.async { cardState.open(card) }
+            }
+            #endif
             .onDisappear {
-                if !quietOffscreenRead { cardState?.endControls() }
+                guard !quietOffscreenRead else { return }
+                cardState?.endControls()
+                if let cardState { QuietSelfAdmin.shared.detachComposer(cards: cardState) }
             }
             .alert("Chat control could not be changed", isPresented: Binding(
                 get: { issue != nil },
@@ -98,7 +118,7 @@ struct ChatComposerSettings: View {
         return HStack(spacing: 0) {
             if let handoffProblem {
                 Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(NativeAgentShell.trouble)
+                    .foregroundStyle(ShellInk.trouble)
                     .help(handoffProblem)
                     .accessibilityLabel(handoffProblem)
                     .padding(.trailing, NativeAgentSpacing.md)
@@ -119,15 +139,15 @@ struct ChatComposerSettings: View {
             }
             if !hudSurfaced {
                 ViewThatFits(in: .horizontal) {
-                    Toggle("Shotgun", isOn: $shotgunEnabled).fixedSize()
-                    Toggle("Shotgun", isOn: $shotgunEnabled).labelsHidden()
+                    HeldControlSize { Toggle("Shotgun", isOn: $shotgunEnabled).fixedSize() }
+                    HeldControlSize { Toggle("Shotgun", isOn: $shotgunEnabled).labelsHidden() }
                 }
                 .layoutPriority(-1)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .tint(FaceSwitchTint.on)
                 .font(ShellType.label)
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 .help("""
                     On: when I start driving the Mac, this window steps aside into Shotgun, a small chat you can keep typing in. Off: I work in the \
                     background and this window stays put. Its shortcut (Settings) or View ▸ Show Shotgun shows it either way.
@@ -147,7 +167,7 @@ struct ChatComposerSettings: View {
                 } label: {
                     Text("Fast")
                         .font(ShellType.label)
-                        .foregroundStyle(NativeAgentShell.text)
+                        .foregroundStyle(ShellInk.text)
                 }
                 .buttonStyle(.shellPlain)
                 .background(NativeAgentShell.softFill, in: RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous))
@@ -198,11 +218,12 @@ struct ChatComposerSettings: View {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .font(ShellType.label)
-        .foregroundStyle(NativeAgentShell.secondary)
 
-        .liveTask { await appModel.refreshChatFace(.settings) }
-        .modifier(FaceObservation(demand: .key(.macControl)))
-        .modifier(ComposerSessionRefresh(sessionID: appModel.activeChatSessionId, live: chatPageIsVisible))
+        .liveTask(id: windowPresence.seen) { [seen = windowPresence.seen] in
+            if seen { await appModel.refreshChatFace(.settings) }
+        }
+        .modifier(FaceObservation(demand: windowPresence.seen ? .key(.macControl) : nil))
+        .modifier(ComposerSessionRefresh(sessionID: appModel.activeChatSessionId, live: chatPageIsVisible && windowPresence.seen))
         .onChange(of: focusWordToken) { _, _ in focusedWord = .model }
         .alert("Enable Full Mac access?", isPresented: Binding(
             get: { confirmationSession != nil },
@@ -243,7 +264,7 @@ struct ChatComposerSettings: View {
     private var separator: some View {
         Text("·")
             .font(ShellType.label)
-            .foregroundStyle(NativeAgentShell.secondary)
+            .foregroundStyle(ShellInk.quiet)
             .padding(.horizontal, NativeAgentSpacing.xs)
             .fixedSize()
             .accessibilityHidden(true)
@@ -265,7 +286,7 @@ struct ChatComposerSettings: View {
         .buttonFocusable()
         .focused($focusedWord, equals: .context)
         .background(ComposerMenuAnchor(card: .context, state: cardState,
-                                      live: chatPageIsVisible && !quietOffscreenRead,
+                                      live: live,
                                       build: { NSMenu() }))
         .accessibilityIdentifier("chat.composer.context")
         .popover(isPresented: Binding(
@@ -275,7 +296,7 @@ struct ChatComposerSettings: View {
             if let state = cardState {
                 ComposerContextReceiptCard(sessionId: appModel.activeChatSessionId, shell: state)
                     .padding(NativeAgentSpacing.md)
-                    .frame(width: 320 + NativeAgentSpacing.md * 2)
+                    .frame(width: NativeAgentShellLayout.popoverWidth + NativeAgentSpacing.md * 2)
             }
         }
         .accessibilityHint(isActive(.context)
@@ -363,7 +384,7 @@ struct ChatComposerSettings: View {
         .buttonFocusable()
         .focused($focusedWord, equals: card)
         .background(ComposerMenuAnchor(card: card, state: cardState,
-                                      live: chatPageIsVisible && !quietOffscreenRead,
+                                      live: live,
                                       build: { makeMenu(card) }))
         .help(help)
         .accessibilityIdentifier(identifier)

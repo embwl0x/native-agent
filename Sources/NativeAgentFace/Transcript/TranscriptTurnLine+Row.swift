@@ -2,7 +2,7 @@ import AppKit
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `TranscriptTurnLine+Row.swift` | The turn line's one row at the transcript's type: the agent's living mark, words that slide in place, elapsed time that stops once the turn stalls, the trail of finished steps, the running step's glimpse, the opener and Stop; words and Stop keep their room as the row narrows |
+// Blueprint: | `TranscriptTurnLine+Row.swift` | The turn line's one row at the transcript's type: the agent's living mark, words that slide in place and say "No movement" once the turn stalls, when the elapsed time leaves, the trail of finished steps, the running step's glimpse, the opener and Stop; words and Stop keep their room as the row narrows |
 
 struct TranscriptTurnLineRow: View {
     let reading: TranscriptTurnLineReading
@@ -10,14 +10,15 @@ struct TranscriptTurnLineRow: View {
     let scale: CGFloat
     @Binding var opened: Int?
     @Environment(AppModel.self) private var appModel
-    @Environment(\.chatPageIsVisible) private var active
+    @Environment(\.chatStage) private var chatStage
+    private var active: Bool { chatStage.shown }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let line = TranscriptTurnType.line(TranscriptLook.Mac.bodySize, scale: scale)
         Group {
-            if active, let clock = reading.clock, !reading.stalled(at: Date()) {
-                TimelineView(TranscriptTurnClock(from: clock.startedAt, until: reading.stallsAt)) { context in
+            if active, let clock = reading.clock, !reading.still(at: Date()) {
+                TimelineView(TranscriptTurnClock(from: clock.startedAt, until: reading.activity.stallsAt)) { context in
                     row(at: context.date, line: line)
                 }
             } else {
@@ -29,38 +30,37 @@ struct TranscriptTurnLineRow: View {
 
     private func row(at instant: Date, line: CGFloat) -> some View {
         let quiet = TranscriptTurnType.font(TranscriptLook.Mac.labelSize, scale: scale)
-        let stalled = reading.stalled(at: instant)
         let floor = TranscriptLook.Mac.bodySize * scale * 5
         return ViewThatFits(in: .horizontal) {
-            layout(line: line, floor: floor) {
-                meta(at: instant, stalled: stalled)
+            layout(at: instant, line: line, floor: floor) {
+                meta(at: instant)
                 TranscriptTurnTrail(marks: reading.trail, hidden: reading.trailHidden, condensed: false)
                 TranscriptTurnGlimpse(session: session, height: max(12, line - 4))
             }
-            layout(line: line, floor: floor) {
-                meta(at: instant, stalled: stalled)
+            layout(at: instant, line: line, floor: floor) {
+                meta(at: instant)
                 TranscriptTurnTrail(marks: reading.trail, hidden: reading.trailHidden, condensed: true)
                 TranscriptTurnGlimpse(session: session, height: max(12, line - 4))
             }
-            layout(line: line, floor: floor) {
-                meta(at: instant, stalled: stalled)
+            layout(at: instant, line: line, floor: floor) {
+                meta(at: instant)
                 TranscriptTurnTrail(marks: reading.trail, hidden: reading.trailHidden, condensed: true)
             }
-            layout(line: line, floor: floor) {
-                meta(at: instant, stalled: stalled)
+            layout(at: instant, line: line, floor: floor) {
+                meta(at: instant)
             }
-            layout(line: line, floor: floor) {
+            layout(at: instant, line: line, floor: floor) {
                 EmptyView()
             }
         }
         .font(quiet)
     }
 
-    private func layout<Extras: View>(line: CGFloat, floor: CGFloat, @ViewBuilder extras: () -> Extras) -> some View {
+    private func layout<Extras: View>(at instant: Date, line: CGFloat, floor: CGFloat, @ViewBuilder extras: () -> Extras) -> some View {
         HStack(spacing: NativeAgentSpacing.sm) {
             AgentMarkAlive(session: session, animates: active)
                 .frame(width: TranscriptTurnType.mark, height: TranscriptTurnType.mark)
-            words
+            words(at: instant)
                 .frame(minWidth: floor, idealWidth: floor, maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(1)
             extras()
@@ -77,16 +77,22 @@ struct TranscriptTurnLineRow: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .rotationEffect(.degrees(opened == nil ? 0 : 90))
-                    .frame(width: 20, height: line)
-                    .contentShape(Rectangle())
+                    .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: opened == nil)
+                    .frame(width: Self.openerWidth, height: line)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(NativeAgentShell.secondary)
+            .buttonStyle(.shellGlyph)
+            .padding(.horizontal, min(0, (Self.openerWidth - NativeAgentShellLayout.controlHeight) / 2))
+            .padding(.vertical, Self.controlTrim(line))
             .fixedSize()
-            .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: opened == nil)
             .help(opened == nil ? "Show the steps I have taken so far" : "Hide the steps")
             .accessibilityLabel(opened == nil ? "Show the steps so far" : "Hide the steps")
         }
+    }
+
+    private static let openerWidth: CGFloat = 20
+
+    private static func controlTrim(_ line: CGFloat) -> CGFloat {
+        min(0, (line - NativeAgentShellLayout.controlHeight) / 2)
     }
 
     private func stop(line: CGFloat) -> some View {
@@ -95,10 +101,10 @@ struct TranscriptTurnLineRow: View {
             Text("Stop")
                 .fontWeight(.semibold)
                 .frame(minHeight: line)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(reading.stopping ? NativeAgentShell.tertiary : NativeAgentShell.secondary)
+        .buttonStyle(.shellPlain)
+        .padding(.horizontal, -ShellPlainButtonStyle.wordPad)
+        .padding(.vertical, Self.controlTrim(line))
         .disabled(reading.stopping)
         .fixedSize()
         .help(reading.stopping ? "Stop already asked" : "Stop what I am doing")
@@ -112,42 +118,35 @@ struct TranscriptTurnLineRow: View {
                                               removal: .move(edge: .top).combined(with: .opacity))
     }
 
-    private var words: some View {
+    private func words(at instant: Date) -> some View {
+        let doing = reading.doing(at: instant)
+        let said = reading.words(at: instant)
         let after = [reading.count, reading.aside].compactMap { $0 }.joined(separator: " · ")
         return ZStack(alignment: .leading) {
-            Text("\(Text(reading.doing).foregroundStyle(NativeAgentShell.text))\(Text(after.isEmpty ? "" : " · " + after).foregroundStyle(NativeAgentShell.secondary))")
+            Text("\(Text(doing).foregroundStyle(ShellInk.text))\(Text(after.isEmpty ? "" : " · " + after).foregroundStyle(ShellInk.quiet))")
                 .font(TranscriptTurnType.font(TranscriptLook.Mac.bodySize, scale: scale))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .id(reading.doing)
+                .id(doing)
                 .transition(swap)
         }
         .clipped()
-        .animation(NativeAgentMotion.crossfade, value: reading.doing)
-        .help(reading.words)
+        .animation(NativeAgentMotion.crossfade, value: doing)
+        .help(said)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(reading.words)
+        .accessibilityLabel(said)
     }
 
     @ViewBuilder
-    private func meta(at instant: Date, stalled: Bool) -> some View {
-        if stalled, let since = reading.stillSince, let clock = reading.clock {
-            let full = "No movement since " + since.formatted(date: .omitted, time: .standard)
-                + "; the turn began at " + clock.startedAt.formatted(date: .omitted, time: .standard)
-            Text("no movement")
-                .foregroundStyle(NativeAgentShell.secondary)
-                .lineLimit(1)
-                .fixedSize()
-                .help(full)
-                .accessibilityLabel(full)
-        } else if let elapsed = reading.elapsed(at: instant) {
+    private func meta(at instant: Date) -> some View {
+        if !reading.still(at: instant), let elapsed = reading.elapsed(at: instant) {
             Text(MacChatTurnCardFormat.duration(elapsed))
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 .monospacedDigit()
                 .lineLimit(1)
                 .fixedSize()
-                .accessibilityLabel(MacChatTurnCardFormat.elapsedPhrase(elapsed, isTerminal: false))
+                .accessibilityLabel(MacChatTurnCardFormat.elapsedPhrase(elapsed))
                 .accessibilityAddTraits(.updatesFrequently)
         }
     }
@@ -163,13 +162,13 @@ private struct TranscriptTurnTrail: View {
             Group {
                 if condensed {
                     Text(summary)
-                        .foregroundStyle(NativeAgentShell.secondary)
+                        .foregroundStyle(ShellInk.quiet)
                         .monospacedDigit()
                 } else {
                     HStack(spacing: NativeAgentSpacing.xs) {
                         if hidden > 0 {
                             Text("+\(hidden)")
-                                .foregroundStyle(NativeAgentShell.secondary)
+                                .foregroundStyle(ShellInk.quiet)
                                 .monospacedDigit()
                         }
                         ForEach(marks) { mark in
@@ -196,12 +195,12 @@ private struct TranscriptTurnTrail: View {
     @ViewBuilder
     private func shape(_ kind: TranscriptTurnLineReading.Mark.Kind) -> some View {
         switch kind {
-        case .ok: Circle().fill(NativeAgentShell.secondary)
-        case .doing: Circle().fill(NativeAgentShell.text)
-        case .pending: Circle().strokeBorder(NativeAgentShell.tertiary, lineWidth: 1)
-        case .refused: Circle().strokeBorder(NativeAgentShell.secondary, lineWidth: 1.2)
-        case .failed: TranscriptTurnCross().stroke(NativeAgentShell.secondary, style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
-        case .unconfirmed, .dropped: Capsule().fill(NativeAgentShell.tertiary).frame(height: 1.5)
+        case .ok: Circle().fill(ShellInk.quiet)
+        case .doing: Circle().fill(ShellInk.text)
+        case .pending: Circle().strokeBorder(ShellInk.faint, lineWidth: 1)
+        case .refused: Circle().strokeBorder(ShellInk.quiet, lineWidth: 1.2)
+        case .failed: TranscriptTurnCross().stroke(ShellInk.quiet, style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
+        case .unconfirmed, .dropped: Capsule().fill(ShellInk.faint).frame(height: 1.5)
         }
     }
 

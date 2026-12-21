@@ -1,12 +1,6 @@
 import Foundation
 import PersistenceCore
-import CryptoKit
-import NativeAgentCore
-import Darwin
-import os
-import NativeAgentShared
-import Observation
-// Blueprint: | `TurnTraceGrouping.swift` | Stable grouping and exact metrics with coverage gaps |
+// Blueprint: | `TurnTraceGrouping.swift` | Stable turn grouping and checked trace measurements |
 
 public struct TurnTraceGroup: Identifiable, Sendable {
     public let id: String
@@ -17,9 +11,6 @@ public struct TurnTraceGroup: Identifiable, Sendable {
     public let lastAt: Date
     public var eventCount: Int { events.count }
     public var wallMs: Int { max(0, Int(lastAt.timeIntervalSince(startedAt) * 1000)) }
-    public let llmTokens: Int?
-    public let ttftMs: Int?
-    public let measurementError: String?
 }
 
 public enum TurnTraceGrouping {
@@ -39,17 +30,13 @@ public enum TurnTraceGrouping {
             guard let started = sorted.first?.ts, let last = sorted.last?.ts else { continue }
             let surface = sorted.lazy.compactMap { $0.surface }.first
             let session = sorted.lazy.compactMap { $0.sessionId }.first
-            let (tokens, ttft, measurementError) = llmSummary(sorted)
             cards.append(TurnTraceGroup(
                 id: turnId,
                 surface: surface,
                 sessionId: session,
                 events: sorted,
                 startedAt: started,
-                lastAt: last,
-                llmTokens: tokens,
-                ttftMs: ttft,
-                measurementError: measurementError
+                lastAt: last
             ))
         }
         return cards.sorted {
@@ -57,39 +44,9 @@ public enum TurnTraceGrouping {
             return $0.id > $1.id
         }
     }
-
-    private static func llmSummary(_ events: [TurnTraceEvent]) -> (tokens: Int?, ttftMs: Int?, error: String?) {
-        var tokenTotal: Int64 = 0
-        var sawTokens = false
-        var ttft: Int? = nil
-        for ev in events where ev.kind == "llm.call" {
-            guard case .object(let p) = ev.payload else { continue }
-            do {
-                let tokens = try TraceMeasurement.tokens(p)
-                for (key, count) in [("inputTokens", tokens.input), ("outputTokens", tokens.output)] {
-                    if let n = count {
-                        tokenTotal = try TraceMeasurement.add(tokenTotal, n, field: key)
-                        sawTokens = true
-                    }
-                }
-                if ttft == nil, let n = try TraceMeasurement.value(p["ttftMs"], field: "ttftMs") {
-                    ttft = Int(exactly: n)
-                }
-            } catch {
-                return (nil, nil, error.localizedDescription)
-            }
-        }
-        return (sawTokens ? Int(exactly: tokenTotal) : nil, ttft, nil)
-    }
-
 }
 
 enum TraceMeasurement {
-    static func tokens(_ payload: [String: JSONValue]) throws -> (input: Int64?, output: Int64?) {
-        (input: try value(payload["inputTokens"], field: "inputTokens"),
-         output: try value(payload["outputTokens"], field: "outputTokens"))
-    }
-
     static func value(_ value: JSONValue?, field: String) throws -> Int64? {
         guard let value, value != .null else { return nil }
         guard case .int(let n) = value, n >= 0 else {

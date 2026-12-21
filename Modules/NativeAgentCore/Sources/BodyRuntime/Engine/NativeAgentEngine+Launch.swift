@@ -39,6 +39,9 @@ private struct EngineDerivedStateInvalidationSink: DerivedStateInvalidationSink 
         }) {
             NotificationCenter.default.post(AgentPeerStore.TrustDidChange(fileURL: nil))
         }
+        if changes.contains(where: { $0.namespace == "persona" }) {
+            await NativeAgentEngine.forRoot(dataRoot).pages.refresh(page: "personality")
+        }
         await DerivedPersonaPinInvalidationSink(dataRoot: dataRoot).sourceDidChange(changes)
     }
 }
@@ -272,7 +275,6 @@ extension NativeAgentEngine {
             await AgentJobs.resume(service: jobs, register: AppToolExecutor.jobRegistrar(dataRoot: jobs.dataRoot))
         }
         retainLaunchWork { await reconcileTranscriptsAtLaunch(dataRoot: dataRoot) }
-        retainLaunchWork { _ = await ChatHistoryIndex.shared(dataRoot: dataRoot).absorbAll() }
         retainLaunchWork { _ = AgentHostCommandLines.loginEnvironment }
         retainLaunchWork {
             guard !Task.isCancelled else { return }
@@ -404,27 +406,62 @@ extension NativeAgentEngine {
             await storageUnavailable()
             return false
         }
+        await bearRequiredSelf(dataRoot: dataRoot, logger: logger)
         await MemoryStore.shared.repairSupersededProposals()
-        if let generator = await MemoryStore.shared.bindUserMDGenerator(
-            dataRoot: dataRoot,
-            personaRoot: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        ) {
+        if let generator = await MemoryStore.shared.bindUserMDGenerator(dataRoot: dataRoot) {
             do {
-                _ = try await generator.regenerate()
+                try await generator.regenerate()
             } catch UserMDGeneratorError.onboardingIncomplete {
             } catch {
-                logger.error("MemoryV2 USER.md reconciliation failed: \(String(describing: error), privacy: .public)")
+                logger.error("MemoryV2 USER regeneration failed: \(String(describing: error), privacy: .public)")
             }
         }
         return true
     }
 
+    private static func bearRequiredSelf(dataRoot: URL, logger: Logger) async {
+        let storage: MemoryStorage
+        let held: [String: [String: String]]
+        do {
+            storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+            held = SelfInMind.texts(try await storage.selfInMind())
+        } catch {
+            logger.error("The self in mind could not be read at launch: \(String(describing: error), privacy: .public)")
+            return
+        }
+        let persona = PersonaEngine(root: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+        let missing = PersonaEngine.personalityDocSpecsFixed.map(\.id).filter { held[SelfInMind.canonical]?[$0] == nil }
+        guard !missing.isEmpty else { return }
+        do {
+            try await DurableFiles.withFileLock(dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionIntentPath)) {
+                guard try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: dataRoot) else { return }
+                for id in missing {
+                    guard let genesis = try await persona.genesisDocument(id: id) else { continue }
+                    try await storage.changeSelf(document: id, by: .agent, origin: "genesis", reason: "born") { $0 ?? genesis }
+                }
+            }
+        } catch {
+            logger.error("The self's missing documents were not born in mind: \(String(describing: error), privacy: .public)")
+        }
+    }
+
     public static func reconcileTranscriptsAtLaunch(dataRoot: URL) async {
         let logger = Logger(subsystem: "com.nativeagent.app", category: "chat-reconciliation")
+        let history = ChatHistoryIndex.shared(dataRoot: dataRoot)
+        let inventory: ChatHistoryIndex.LaunchInventory
+        do {
+            inventory = try history.prepareLaunch()
+        } catch is CancellationError { return }
+        catch {
+            OrganPulse.record("history_index", .failed, note: "transcripts unlisted: \(error.localizedDescription)")
+            logger.error("Chat reconciliation refused: \(String(describing: error), privacy: .public)")
+            return
+        }
+        async let repairs: Void = history.repairHistory(inventory)
         do {
             let report = try await ChatSessionIndexReconciler(
                 dataRoot: dataRoot
-            ).reconcile()
+            ).reconcile(inventory)
             OrganPulse.record("launch.chat_index", found: report.sessionsRecovered + report.staleRowsRepaired + report.corruptTranscripts,
                               note: """
                                   recovered \(report.sessionsRecovered), repaired \(report.staleRowsRepaired), corrupt \(report.corruptTranscripts) of \
@@ -442,6 +479,7 @@ extension NativeAgentEngine {
         } catch {
             logger.error("Chat reconciliation refused: \(String(describing: error), privacy: .public)")
         }
+        await repairs
     }
 
     public static func reconcileConnectorCredentialsAtLaunch(dataRoot: URL) async {

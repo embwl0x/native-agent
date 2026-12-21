@@ -85,6 +85,10 @@ extension AbilityStore {
             "enum": .array(verbs.keys.sorted().map(JSONValue.string))])]), "required": .array([.string("verb")]),
             "additionalProperties": .bool(true)])
     }
+    public static func facePage(_ name: String) -> String {
+        let resolved = AppDoorNames.resolve(name)
+        return AppDoorNames.partPages.contains(resolved) ? resolved : name
+    }
     public static func normalizedID(_ given: String) -> String {
         given.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .replacingOccurrences(of: #"[^a-z0-9_-]+"#, with: "-", options: .regularExpression)
@@ -154,7 +158,7 @@ extension AbilityStore {
             guard case .string(let name) = page else {
                 throw headerFailure("face.page", accepted: "an app page, or with projection a page id of the agent's own")
             }
-            if !AppDoorNames.partPages.contains(name) {
+            if !AppDoorNames.partPages.contains(facePage(name)) {
                 guard face["projection"] == .bool(true) else {
                     throw headerFailure("face.page", accepted: AppDoorNames.partPages.sorted().joined(separator: ", "),
                         detail: "Unknown face.page \(name). Select an accepted page, or declare projection:true to make the part a page of its own.")

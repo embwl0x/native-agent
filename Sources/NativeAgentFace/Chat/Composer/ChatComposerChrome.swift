@@ -90,18 +90,18 @@ struct AttachmentChip: View {
             if let failure {
                 Text(failure)
                     .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.trouble)
+                    .foregroundStyle(ShellInk.trouble)
                     .lineLimit(1)
             } else if attachment.isPreparing {
                 Text("Preparing…")
                     .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
             } else if attachment.byteCount > 0 {
                 Text(ByteCountFormatter.string(fromByteCount: Int64(attachment.byteCount), countStyle: .file))
                     .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
             }
-            ShellCloseGlyph(label: "Remove attachment") { onRemove() }
+            ShellCloseGlyph(label: "Remove attachment " + attachment.name) { onRemove() }
         }
         .padding(.horizontal, NativeAgentSpacing.sm)
         .padding(.vertical, NativeAgentSpacing.xs)
@@ -191,7 +191,6 @@ func composerCardRequestedForCapture() -> ChatComposerCard? {
 #endif
 
 struct MacChatComposerControlStrip<InputContent: View>: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
 
@@ -274,7 +273,7 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: NativeAgentSpacing.xs) {
-                Menu {
+                HeldControlSize { Menu {
                     Button {
                         if screenCaptureAllowed { onCaptureScreen() }
                         else { SettingsLink.open(.trust) }
@@ -289,30 +288,15 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
                         Label("Attach an image or file…", systemImage: "paperclip")
                     }
                 } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "plus")
-                            .font(ShellType.bodyMedium)
-                            .foregroundStyle(NativeAgentShell.secondary)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                        if pendingAttachmentCount > 0 {
-                            Text("\(pendingAttachmentCount)")
-                                .font(ShellType.captionMedium)
-                                .foregroundStyle(NativeAgentShell.room)
-                                .contentTransition(reduceMotion ? .identity : .numericText(value: Double(pendingAttachmentCount)))
-                                .animation(
-                                    Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
-                                    value: pendingAttachmentCount
-                                )
-                                .padding(3)
-                                .background(NativeAgentShell.text, in: Circle())
-                                .offset(x: 4, y: -2)
-                        }
-                    }
+                    Image(systemName: "plus")
+                        .font(ShellType.bodyMedium)
+                        .foregroundStyle(ShellInk.quiet)
+                        .frame(width: NativeAgentShellLayout.glyphButtonSize, height: NativeAgentShellLayout.glyphButtonSize)
+                        .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .fixedSize()
+                .fixedSize() }
                 .help("Screen capture and attachments")
                 .accessibilityLabel(optionsAccessibilityLabel)
                 .ownControl(.attach)
@@ -321,12 +305,12 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
                     if isListening {
                         Image(systemName: "mic.fill")
                             .font(ShellType.bodyMedium)
-                            .foregroundStyle(NativeAgentShell.text)
-                            .frame(width: 32, height: 32)
+                            .foregroundStyle(ShellInk.text)
+                            .frame(width: NativeAgentShellLayout.glyphButtonSize, height: NativeAgentShellLayout.glyphButtonSize)
                     } else {
                         Image(systemName: "mic")
                             .font(ShellType.bodyMedium)
-                            .frame(width: 32, height: 32)
+                            .frame(width: NativeAgentShellLayout.glyphButtonSize, height: NativeAgentShellLayout.glyphButtonSize)
                     }
                 }
                 .buttonStyle(.shellGlyph)
@@ -337,14 +321,14 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
 
                 if isListening || isStopping {
                     if isStopping {
-                        Text("Waiting for transcript")
+                        Text("Waiting on the transcript…")
                             .font(ShellType.label)
-                            .foregroundStyle(NativeAgentShell.secondary)
+                            .foregroundStyle(ShellInk.quiet)
                     }
                     Button(action: onDiscardVoice) {
                         Image(systemName: "xmark")
                             .font(ShellType.bodyMedium)
-                            .frame(width: 32, height: 32)
+                            .frame(width: NativeAgentShellLayout.glyphButtonSize, height: NativeAgentShellLayout.glyphButtonSize)
                     }
                     .buttonStyle(.shellGlyph)
                     .help("Discard voice input")
@@ -395,25 +379,11 @@ struct MacChatComposerControlStrip<InputContent: View>: View {
                 style: .continuous
             )
         )
-        .overlay {
-            RoundedRectangle(
-                cornerRadius: NativeAgentShellLayout.composerRadius,
-                style: .continuous
-            )
-            .strokeBorder(NativeAgentShell.text, lineWidth: isFocused ? 2 : 0)
-            .animation(reduceMotion ? nil : NativeAgentMotion.quick, value: isFocused)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
+        .shellFocusRing(
+            RoundedRectangle(cornerRadius: NativeAgentShellLayout.composerRadius, style: .continuous),
+            focused: isFocused
+        )
         .overlay { ThinkingGlow(kind: .rim, cornerRadius: NativeAgentShellLayout.composerRadius, sessionId: sessionId) }
-        #if DEBUG
-        .onAppear {
-            if showsConversationSettings, let card = composerCardRequestedForCapture(),
-               let state = composerCardState {
-                state.open(card)
-            }
-        }
-        #endif
         .onChange(of: isFocused) { _, focused in
             if focused { composerCardState?.dismiss() }
         }
@@ -457,9 +427,9 @@ private struct MacChatComposerSendButton: View {
                 Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion),
                 value: [stops, lit]
             )
-            .frame(width: 36, height: 36)
+            .frame(width: NativeAgentShellLayout.sendButtonSize, height: NativeAgentShellLayout.sendButtonSize)
             .background(lit ? NativeAgentShell.pressedFill : NativeAgentShell.quietFill, in: Circle())
-            .foregroundStyle(lit ? NativeAgentShell.text : NativeAgentShell.tertiary)
+            .foregroundStyle(lit ? ShellInk.text : ShellInk.faint)
         }
         .buttonStyle(.shellGlyph)
         .shellKeyboardTarget(.send)
@@ -491,6 +461,10 @@ struct ChatComposerTray: View {
 
     static let gap: CGFloat = 6
     static let radius = ShellRadius.plate
+
+    static func countLine(_ count: Int) -> String? {
+        count >= 2 ? "\(count) attachments" : nil
+    }
 
     private struct Contents: Equatable {
         var attachments: [String]
@@ -555,10 +529,10 @@ struct ChatComposerTray: View {
                             }
                         }
                     }
-                    if attachments.count >= 2 {
-                        Text("I'll treat these as one combined input.")
+                    if let line = Self.countLine(attachments.count) {
+                        Text(line)
                             .font(ShellType.caption)
-                            .foregroundStyle(NativeAgentShell.secondary)
+                            .foregroundStyle(ShellInk.quiet)
                     }
                 }
                 .transition(.opacity)

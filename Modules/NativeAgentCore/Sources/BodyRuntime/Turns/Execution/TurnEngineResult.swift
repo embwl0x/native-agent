@@ -34,7 +34,6 @@ public struct TurnEngineResult: Sendable {
     }
 
     public struct LoopCounters: Sendable {
-        public internal(set) var providerAttemptCount = 0
         public internal(set) var failedProviderAttemptCount = 0
         public internal(set) var providerRoundCount = 0
         public internal(set) var toolRoundCount = 0
@@ -100,6 +99,7 @@ public struct TurnEngineResult: Sendable {
     public let cognitiveContextDelivered: Bool
     public internal(set) var afterReply: AfterReply?
     var quietReflection: String?
+    var lifeReading = Experience.LifeReading()
     public let workingCommentaryCharacters: Int?
 
     public init(

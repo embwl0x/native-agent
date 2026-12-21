@@ -12,7 +12,14 @@ reply presentation. Cached Mac readings can remain visible when the Mac is
 away. New replies and actions need NativeAgent open on the awake Mac.
 
 A transcript refresh settles a pending send when the Mac has saved a terminal
-reply for that exact run. The phone saves the sequence with partial reply text
+reply for that exact run. Only the run's own evidence closes a send: that reply,
+or the Mac's signed receipt naming the turn that read it. Row order proves
+nothing; another run's answer leaves the wait open. A saved reply reads as live
+delivery sends it: a turn that ended waiting on the user, interrupted or
+stopped is incomplete, a failed one failed. **Steer** offers a queued message
+to the Mac's open turn: words through the steering action, a message carrying
+a photo or file as its own signed chat message, which the Mac's turn admission
+reads into the open turn the same way. The phone saves the sequence with partial reply text
 so a delayed older update cannot replace it after relaunch. Older saved text
 without a sequence can still receive a streaming update that preserves those words.
 [Navigation](WHERE_THINGS_ARE.md#iphone-and-ipad) · [Control](SETTINGS.md#iphone--control)
@@ -160,6 +167,21 @@ incoming messages and routes admitted chat into the Mac body through
 surfaces. Reply identity correlates the answer to the original send.
 The phone receives chat progress and notices through the same CloudKit
 message path as replies.
+While the agent works, the phone renders the turn's one presentation, the
+`TurnPresentationState` Telegram's card renders: the Mac folds the turn's events
+through `TurnPresentationReducer` and sends its `presenceLine` as a `writing`
+movement only when the line changes. The line says the Mac heard the message,
+names the running step ("Opening Calendar") or the call being written, and puts
+"Waiting on you" first once a step filed an approval, in the reducer's sanitized
+words. From the turn's first words it is silent for good, a retry included. The
+forwarder sends it for the phone's own turns and the phone's session delivery for
+turns routed to the phone; that bound route owns its run, so the live turn relay,
+which serves the current Mac conversation's turns, sends nothing for it. A routed
+turn that ends with no saved reply after showing movement sends its live ending
+(final, cancelled or error) to the same device. The phone shows the line as the
+hint under the pending bubble, refuses it once the reply has words or an accepted
+sequence, clears it and the saved activity on accepted text, and settles it at the
+ending, offscreen included; the hint is never reply text.
 `MobileChatTerminal` classifies completed, incomplete, failed, and stopped
 endings. Silence leaves the corresponding wait open. The Mac records a signed
 Stop through `ChatCancelFlag`, including when it arrives before the chat.
@@ -189,6 +211,53 @@ that interval while signed foreground presence is less than 60 seconds old.
 It queries when the bell is unavailable. During an active drain, the timed
 read checks for controls by bell and query.
 `NAMacPresence` sets the Mac's independent 20-second bell and query beat.
+
+### Chat history pages
+
+The signed `chat_history_page` action accepts `sessionId`, `limit`, and an
+optional message ID. `beforeId` reads up to and excluding that row.
+`throughId` uses it as the inclusive boundary. With neither cursor the Mac
+reads the newest rows.
+The response includes `messages`, `hasOlder`, and the acknowledged
+`transcriptGeneration` when available. The phone uses that generation to
+reject a page older than the chat it already has.
+
+The Mac publishes one chat status for all paired readers. It keeps the
+per-chat Other Rooms arrays for existing phones and reuses each encoded
+chat for the 2 MiB file limit and the compressed status limit. Removing
+attachment previews only requires re-encoding chats with previews.
+
+The phone shares the redacted exchanges from the latest accepted chat
+snapshot. Each chat keeps the Mac's selection in its original window.
+Opening earlier history adds exchanges in the newly visible interval,
+excluding the chat itself. The phone adds nothing from outside that
+snapshot. A missing Other Rooms field, an unavailable or unlisted chat,
+or a page without the matching generation cannot extend the selection.
+A full refresh replaces the shared set even when an active conversation
+is retained. Changing the pairing clears it.
+
+Chat and the session list can arrive in either order. The phone keeps the
+published message boundary, generation and exchange IDs for each window
+in memory. When the list changes it checks which windows now belong to
+listed, unarchived conversations of the current pair and generation.
+Newly eligible chats regain their exchanges without another sync or file
+read. Losing eligibility removes the chat's exchanges and rechecks any
+earlier history that could have drawn on them.
+
+The Mac selects the page while it holds the transcript lock. Later
+appends and edits belong to the next reading. While the session index
+still names an earlier file version, the action returns the current page
+without a generation. A background snapshot requires a confirmed generation.
+Approval publication records the count and file version with the generation
+and advances the generation of any conversation that mirrors the card.
+
+On first use the reader checks the cached row fields and remembers cursor,
+run, group and card positions. A cold transcript needs a checked read.
+Subsequent pages reuse those positions and inspect new rows. The page
+includes the tool outcomes for each run's last reply and counts a tool
+group across page boundaries. Only the last card in a run of matching
+declines or failures appears, with its full repeat count. The Mac prepares
+previews for the selected messages and applies the 256 KiB response limit.
 
 ## Remote actions and snapshots
 
@@ -310,8 +379,12 @@ Telegram preserves the actual successful-poll evidence while retaining `observed
 at its launch read; a changed state advances time by at least one encoded unit
 (milliseconds for overview, seconds for organism's Date codec), even across a clock correction.
 The writer compares digests of the complete canonical sorted-key payload.
-Equal confirmed digests skip file reads. The armed file observer reconciles wire integrity and
-invalidates damaged files' digests before repair. There is no clock-exclusion map.
+Equal confirmed digests skip file reads. The armed file observer verifies all
+retained managed files at startup and whenever change coverage is uncertain.
+Otherwise it combines changed filenames across pending writes and checks only
+those files against their wire digests. A change to `snapshot_skips.json` alone
+checks the skip ledger without hashing snapshots. The observer invalidates
+damaged files' digests before repair. There is no clock-exclusion map.
 An unchanged, confirmed payload writes no snapshot, digest metadata or
 transport notice during an ordinary pass; integrity repair and requested
 republication keep their explicit demand. Valid committed state retains its producer clocks;
@@ -560,7 +633,8 @@ reported by the request, never treated as a posted alert.
 The APNS registration cache distinguishes absence from a malformed present
 record: unreadable bytes are retained and the failure is reported, without
 re-registering over that evidence. Phone announcement failures report through
-the connection/sync state and device log.
+the connection/sync state and device log: the sync notice says the phone could
+not confirm the Mac heard it, and Diagnostics lists the original cause.
 
 Ordinary notifications use the keyless `NANotification.visible` CloudKit query
 subscription, with title/body built from the record even when iOS cannot run

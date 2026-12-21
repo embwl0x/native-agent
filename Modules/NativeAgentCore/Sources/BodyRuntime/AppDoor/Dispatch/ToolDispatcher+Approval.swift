@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `ToolDispatcher+Approval.swift` | Resolve checked tool admission and approval |
+// Blueprint: | `ToolDispatcher+Approval.swift` | Resolve checked tool admission and approval; a native action's arguments are decoded as its run decodes them before any preflight, so a preview and an approval refuse what the run would |
 
 extension ToolDispatcher {
     public func preApprovalRefusal(
@@ -28,8 +28,9 @@ extension ToolDispatcher {
         } catch { return ChatToolOutcome.failure(error: error, effects: .none) }
         if let refusal = await argumentRefusal(tool: tool, input: input, turn: turn, execution: invocation.callExecution) { return refusal }
         do {
-            if let action = ActionCatalog.current.tools[tool],
-               let check = action.bound(input, invocation: invocation).preflight,
+            let bound = ActionCatalog.current.tools[tool]?.bound(input, invocation: invocation)
+            _ = try bound?.arguments()
+            if let check = bound?.preflight,
                let refusal = try await check(ActionContext(client: self, turn: turn, invocation: invocation, tool: tool,
                    surface: surface, deskState: nil, transportMetadata: input.filter { $0.key.hasPrefix("__") })) { return refusal }
         } catch { return ChatToolOutcome.failure(error: error, effects: .none) }

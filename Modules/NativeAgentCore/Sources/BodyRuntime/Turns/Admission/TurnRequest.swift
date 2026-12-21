@@ -28,6 +28,7 @@ public struct TurnRequest: Sendable {
     public var verifiedChatID: String??
     public var verifiedUserID: String??
     public var replyRoute: ChatToolSessionContext.ReplyRoute??
+    public var attribution: MessageAttribution?
     public var origin: ChatMessageOrigin??
     public var pinnedRunID: String??
     public var codexCompletion: CodexCompletionTranscriptBinding??
@@ -50,6 +51,7 @@ public struct TurnRequest: Sendable {
         verifiedUserID: String?? = nil,
         replyRoute: ChatToolSessionContext.ReplyRoute? = nil,
         origin: ChatMessageOrigin?? = nil,
+        attribution: MessageAttribution? = nil,
         pinnedRunID: String?? = nil,
         codexCompletion: CodexCompletionTranscriptBinding?? = nil,
         replacementAssistantMessageID: String?? = nil,
@@ -78,6 +80,7 @@ public struct TurnRequest: Sendable {
         self.verifiedUserID = verifiedUserID
         self.replyRoute = replyRoute.map { Optional($0) }
         self.origin = origin
+        self.attribution = attribution
         self.pinnedRunID = pinnedRunID
         self.codexCompletion = codexCompletion
         self.replacementAssistantMessageID = replacementAssistantMessageID
@@ -107,6 +110,14 @@ public struct TurnRequest: Sendable {
         if let replyRoute { turn.envelope = turn.envelope.map { $0.withDeliveryRoute(replyRoute) } }
         if let verifiedSessionID { turn.verifiedSessionID = verifiedSessionID }
         if let origin { turn.origin = origin }
+        turn.messageAttribution = attribution
+        if attribution == nil, !suppressUserAppend, (replacementAssistantMessageID ?? nil) == nil {
+            if case .some(.some(let source)) = origin, source.agent == "self", source.authored == .agent, source.replyTo == nil {
+                turn.messageAttribution = MessageAttribution(.myself, relay: .init(surface: source.surface))
+            } else if parent == nil || surface == "telegram" {
+                turn.messageAttribution = MessageAttribution.direct(turn: turn, surface: surface)
+            }
+        }
         turn.rows.threadKind = threadKind
         turn.rows.ownedSessionID = ownedSessionID
         if let codexCompletion { turn.rows.codexCompletion = codexCompletion }

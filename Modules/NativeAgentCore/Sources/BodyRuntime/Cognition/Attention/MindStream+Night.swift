@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MindStream+Night.swift` | Night and rest admission, cognition settlement and handoff. |
+// Blueprint: | `MindStream+Night.swift` | Night and rest admission, cognition settlement and handoff; every night runs on the mind's own turn, whoever asked for it; its dreams reach the mind through the record, as the owed happenings their publication posts, never handed over in memory. |
 
 extension MindStream {
     public func rest(_ attended: Attended) async {
@@ -30,15 +30,14 @@ extension MindStream {
         case failed(cause: String)
     }
 
-    public func night(attended: Attended? = nil, request: Turn? = nil,
-                      run: @escaping @Sendable (Turn, Date) async -> JSONValue) async -> NightOutcome {
+    public func night(attended: Attended? = nil, run: @escaping @Sendable (Turn, Date) async -> JSONValue) async -> NightOutcome {
         guard !closed else {
             if let attended { await giveBack(attended) }
             return .failed(cause: "The mind is closed; no night begins.")
         }
         let id = UUID()
         let task = Task<NightOutcome, Never> {
-            let outcome = await self.admitNightWork(attended: attended, request: request, run: run)
+            let outcome = await self.admitNightWork(attended: attended, run: run)
             self.retire(id)
             return outcome
         }
@@ -48,8 +47,7 @@ extension MindStream {
         return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
-    private func admitNightWork(attended: Attended?, request: Turn?,
-                                run: @escaping @Sendable (Turn, Date) async -> JSONValue) async -> NightOutcome {
+    private func admitNightWork(attended: Attended?, run: @escaping @Sendable (Turn, Date) async -> JSONValue) async -> NightOutcome {
         while let admission = nightAdmission, !closed, !Task.isCancelled {
             await admission.park()
         }
@@ -69,7 +67,7 @@ extension MindStream {
         nightAdmission = admission
         defer { nightAdmission = nil; admission.resume() }
         let beganAt = Date()
-        let parent = request ?? Turn(dataRoot: dataRoot, id: attended?.happeningIDs.first ?? Turn.mintID(), session: Attention.stream)
+        let parent = Turn(dataRoot: dataRoot, id: attended?.happeningIDs.first ?? Turn.mintID(), session: Attention.stream)
         let owner: NativeCognitionRuntime
         var batch: Attention.Batch?
         do {
@@ -140,8 +138,8 @@ extension MindStream {
                 } catch { await self.oweNightSettlement(batch, error: error) }
             }
         }
-        if night.objectValue?["attend"] == .bool(true) {
-            await think(Attended(node: nil, drive: nil, happenings: [], readings: nil, mode: "night", night: night))
+        if case .object(let read) = night, read["attend"] == .bool(true) {
+            await think(Attended(node: nil, drive: nil, happenings: [], readings: nil, mode: "night", night: .object(read)))
         }
         await settle {
             await owner.woke("the night settled")

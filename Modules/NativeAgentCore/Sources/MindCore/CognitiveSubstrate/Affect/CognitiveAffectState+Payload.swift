@@ -2,12 +2,15 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `CognitiveAffectState+Payload.swift` | Checked affect and named-feeling payload codec |
+// Blueprint: | `CognitiveAffectState+Payload.swift` | Affect checkpoint with active memory cooldowns and named-feeling codec |
 
 extension CognitiveAffectState {
     func toJSON(
-        lastUserPresenceAt: Date? = nil,
-        lastWarmPresenceAt: Date? = nil
+        lastUserPresenceAt: Date?,
+        lastWarmPresenceAt: Date?,
+        refeltNodes: [UUID: Date],
+        refeltRecords: [String: Date],
+        at now: Date
     ) -> JSONValue {
         var object: [String: JSONValue] = [
             "arousal": .double(arousal),
@@ -32,6 +35,15 @@ extension CognitiveAffectState {
         if let lastWarmPresenceAt {
             object["lastWarmPresenceAt"] = .double(lastWarmPresenceAt.timeIntervalSince1970)
         }
+        var nodes: [String: JSONValue] = [:]
+        for (id, date) in refeltNodes where CognitiveSubstrate.refeelActive(date, at: now) {
+            nodes[id.uuidString] = .double(date.timeIntervalSince1970)
+        }
+        let records: [String: JSONValue] = refeltRecords.compactMapValues { date in
+            CognitiveSubstrate.refeelActive(date, at: now) ? .double(date.timeIntervalSince1970) : nil
+        }
+        if !nodes.isEmpty { object["refeltNodes"] = .object(nodes) }
+        if !records.isEmpty { object["refeltRecords"] = .object(records) }
         return .object(object)
     }
 }

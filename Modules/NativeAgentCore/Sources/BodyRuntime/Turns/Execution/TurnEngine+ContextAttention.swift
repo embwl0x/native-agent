@@ -5,21 +5,24 @@ import MindCore
 // Blueprint: | `TurnEngine+ContextAttention.swift` | Read attention evidence and admit recall for the context build |
 
 extension TurnEngine {
-    func readAttentionAndRecallGate(_ gathering: ContextGathering, surface: String, recentTurns: [String], turn: Turn) async throws
+    func readAttentionAndRecallGate(_ gathering: ContextGathering, surface: String, sessionID: String?,
+                                    recentTurns: [String], turn: Turn) async throws
         -> (semanticQuery: String, queryEmbeddingTicket: ContextQueryEmbeddingTicket?, attention: AttentionInputs, suppressActiveIntent: Bool,
             contextFlowMode: ContextFlowMode, crossSessionRecall: Bool) {
         let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget
         let embeddingStartNs = DispatchTime.now().uptimeNanoseconds
+        let recallWords = gathering.recallSubject ?? queryMessage
         let semanticQuery = SessionHistoryPromptRenderer.semanticRecallQuery(
-            userMessage: queryMessage, recentTurns: recentTurns
+            userMessage: recallWords, recentTurns: recentTurns
         )
         gathering.trace.setCount("contextFlow.semanticQueryChars", semanticQuery.count)
         let queryEmbeddingTicket = gathering.rehearsing ? nil : await contextFlow?.beginQueryEmbedding(
-            semanticQuery, incoming: (turn: turn, ownWords: semanticQuery == queryMessage ? nil : queryMessage)
+            semanticQuery, incoming: (turn: turn, ownWords: semanticQuery == recallWords ? nil : recallWords)
         )
         let attentionStartNs = DispatchTime.now().uptimeNanoseconds
         gathering.trace.record(.queryEmbeddingStart, since: embeddingStartNs, until: attentionStartNs, of: .contextBase)
-        let attention = gathering.rehearsing ? AttentionInputs() : try resolvedAttentionInputs(now: clock(), message: queryMessage, trace: &gathering.trace)
+        let attention = gathering.rehearsing ? AttentionInputs() : try resolvedAttentionInputs(
+            now: clock(), sessionID: sessionID, message: queryMessage, trace: &gathering.trace)
         let modeStartNs = DispatchTime.now().uptimeNanoseconds
         gathering.trace.record(.contextFlowAttention, since: attentionStartNs, until: modeStartNs, of: .contextBase)
         let suppressActiveIntent = ContextSurface(rawValue: surface) == .workshop
@@ -43,7 +46,8 @@ extension TurnEngine {
         var cognitiveActivation: [ContextAtomID: Double] = [:]
         var suppressedAtomIDs: Set<ContextAtomID> = []
     }
-    private func resolvedAttentionInputs(now: Date, message: String, trace: inout ContextStageTrace) throws -> AttentionInputs {
+    private func resolvedAttentionInputs(now: Date, sessionID: String?, message: String,
+                                         trace: inout ContextStageTrace) throws -> AttentionInputs {
         try Task.checkCancellation()
         guard let cognitiveRuntime else { return AttentionInputs() }
         let signals = cognitiveRuntime.attentionSignals(at: now)
@@ -56,7 +60,9 @@ extension TurnEngine {
 
         var inputs = AttentionInputs()
         let attentionTermCount = signals.terms.keys.filter { !$0.isEmpty }.count
-        inputs.unresolvedQuestion = Self.nonEmpty(signals.unresolvedQuestion)
+        if let sessionID, signals.completionWindow?.sessionID == sessionID {
+            inputs.unresolvedQuestion = Self.nonEmpty(signals.unresolvedQuestion)
+        }
         inputs.activeTask = Self.nonEmpty(signals.activeTask)
         inputs.goal = Self.nonEmpty(signals.goal)
         inputs.residentWorkIntent = signals.residentWorkIntent

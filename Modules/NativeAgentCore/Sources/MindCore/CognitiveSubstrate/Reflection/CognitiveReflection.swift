@@ -41,17 +41,24 @@ public struct CognitiveReflectionJudgment: Codable, Sendable, Equatable {
                     debugDescription: "Invalid reflection care target: \(care) was not offered."))
             }
         }
-        guard affect.map({ $0.isFinite && (-1...1).contains($0) }) ?? true,
-              takeaway.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 240 }) ?? true,
-              question.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                  && $0.count <= CognitiveCare.openCharacters }) ?? true,
-              Set(sources).isSubset(of: Set(material.keys)),
-              (takeaway == nil && question == nil) || !sources.isEmpty else {
-            throw DecodingError.dataCorrupted(.init(codingPath: [],
-                debugDescription: """
-                    Invalid reflection judgment: affect must be -1...1 or null; a takeaway must be complete, at most 240 characters, and cite supplied \
-                    causes; a question must be at most 200 characters and cite supplied causes.
-                    """))
+        func refuse(_ why: String) -> DecodingError {
+            .dataCorrupted(.init(codingPath: [], debugDescription: "Invalid reflection judgment: " + why))
+        }
+        guard affect.map({ $0.isFinite && (-1...1).contains($0) }) ?? true else { throw refuse("affect must be -1...1 or null.") }
+        if let takeaway {
+            guard !takeaway.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw refuse("the takeaway is blank.") }
+            guard takeaway.count <= 240 else { throw refuse("the takeaway is \(takeaway.count) characters; at most 240.") }
+        }
+        if let question {
+            guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw refuse("the question is blank.") }
+            guard question.count <= CognitiveCare.openCharacters else {
+                throw refuse("the question is \(question.count) characters; at most \(CognitiveCare.openCharacters).")
+            }
+        }
+        let unknown = Set(sources).subtracting(material.keys).count
+        guard unknown == 0 else { throw refuse("\(unknown) of \(sources.count) cited sources were not among the supplied causes.") }
+        guard (takeaway == nil && question == nil) || !sources.isEmpty else {
+            throw refuse("a takeaway or question must cite at least one supplied cause.")
         }
     }
 }

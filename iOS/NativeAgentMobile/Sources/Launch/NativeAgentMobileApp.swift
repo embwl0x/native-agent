@@ -166,7 +166,9 @@ struct NativeAgentMobileApp: App {
             do {
                 _ = try await iCloudSyncEngine.shared.sendAction(.make(action: "pairDevice", payload: [:]), intentionalNewRequest: true)
             } catch {
-                iCloudSyncEngine.shared.syncError = "Phone announcement: \(error.localizedDescription)"
+                iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
+                    "I couldn't confirm your Mac heard from this iPhone. Check Connectors → iPhone on your Mac.",
+                    cause: "Phone announcement: \(error.localizedDescription)")
                 iCloudBridge.shared.syncStatus = "Phone announcement: \(error.localizedDescription)"
                 NSLog("[NativeAgentMobile] Phone announcement failed: %@", error.localizedDescription)
             }

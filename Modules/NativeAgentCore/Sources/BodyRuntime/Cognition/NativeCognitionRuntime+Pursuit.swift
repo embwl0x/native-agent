@@ -7,7 +7,7 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime+Pursuit.swift` | Observe and retain checked Desk context |
+// Blueprint: | `NativeCognitionRuntime+Pursuit.swift` | Observe Desk work and compare the previous and current readiness of parked steps |
 
 extension NativeCognitionRuntime {
     private static let maximumPursuitCandidates = 8
@@ -15,7 +15,7 @@ extension NativeCognitionRuntime {
     private func currentPursuitIntent(now: Date) -> (activeTask: String, goal: String)? {
         guard !isAdmissionClosed, pursuitReadRevision == DeskStore.currentRevision else { return nil }
         let best = pursuitCandidates
-            .filter { $0.isPursuit && !$0.status.isTerminal && $0.step?.causalWait == nil }
+            .filter { $0.isPursuit && $0.status != .blocked && $0.blockedReason.trimmedNonEmpty == nil && $0.nextMove == .event(.pursuit) }
             .prefix(Self.maximumPursuitCandidates)
             .compactMap { item in DeskPursuitChoice.score(for: item, now: now).map { (item, $0.total) } }
             .max { $0.1 < $1.1 }
@@ -228,13 +228,15 @@ extension NativeCognitionRuntime {
             causalReplays.formIntersection(declared.compactMap(Self.declaration))
             let parked: [MyQueue.Entry] = before.isEmpty ? [] : declared.filter { before[$0.item.handle] != nil }
             if !parked.isEmpty {
-                let was = DeskSequencing.compute(DeskState(items: pursuitCandidates, generatedTs: ""), now: pursuitCarriedContext?.now ?? now())
-                let plan = DeskSequencing.compute(DeskState(items: state.items, generatedTs: ""), now: snapshot.context?.now ?? now())
+                let was = DeskSequencing.compute(items: pursuitCandidates, now: pursuitCarriedContext?.now ?? now())
+                let plan = DeskSequencing.compute(state, now: snapshot.context?.now ?? now())
                 readied = parked.filter { entry in
                     guard plan.byHandle[entry.item.handle]?.isReady == true, let declaration = Self.declaration(entry) else { return false }
                     return was.byHandle[entry.item.handle]?.isReady != true || causalReplays.contains(declaration)
                 }
             }
+            let baselined = pursuitBaselined
+            pursuitBaselined = true
             pursuitCandidates = state.items
             pursuitCarriedContext = snapshot.context
             pursuitReadRevision = snapshot.revision
@@ -247,7 +249,7 @@ extension NativeCognitionRuntime {
                         signals.append((item.handle, item.status == .canceled ? .deskItemCancelled : .deskItemClosed))
                     }
                 } else if !wasCarried {
-                    signals.append((item.handle, .deskItemCreated))
+                    if baselined { signals.append((item.handle, .deskItemCreated)) }
                 } else if item.status == .blocked, before[item.handle]?.status != .blocked {
                     signals.append((item.handle, .deskItemBlocked))
                 }
@@ -312,7 +314,7 @@ extension NativeCognitionRuntime {
     }
 
     static func carries(_ item: DeskItem) -> Bool {
-        item.project == MyQueue.project || item.assignee == "agent"
+        MyQueue.carries(item)
     }
 
     static func deskDate(_ raw: String) -> Date? {

@@ -53,15 +53,15 @@ extension ContextPreparation {
         }
     }
 
-    func servedTurnsAgo(sessionID: String?, recentExchanges: [[String]]) -> [ContextAtomID: Int] {
+    func servedTurnsAgo(sessionID: String?, recentDeliveryKeys: [[String]]) -> [ContextAtomID: Int] {
         guard let sessionID else { return [:] }
         var distances: [String: Int] = [:]
-        for (distance, words) in recentExchanges.reversed().enumerated() {
-            for text in words {
-                let fingerprint = ContextStableID.digest(parts: [text])
-                distances[fingerprint] = min(distances[fingerprint] ?? distance, distance)
+        for (distance, keys) in recentDeliveryKeys.reversed().enumerated() {
+            for key in keys {
+                distances[key] = distances[key] ?? distance
             }
         }
+        guard !distances.isEmpty else { return [:] }
         var result: [ContextAtomID: Int] = [:]
         for stored in feedbackEvents.reversed() {
             let event = stored.event

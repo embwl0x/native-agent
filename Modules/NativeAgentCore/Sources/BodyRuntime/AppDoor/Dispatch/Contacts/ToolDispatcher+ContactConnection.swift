@@ -83,12 +83,27 @@ extension ToolDispatcher {
         if proposal.row.route == .grokBot {
             return try connectGrok(proposal: proposal, conversationLabel: conversationLabel, store: store)
         }
+        let inboundApproved = await claudeInboundApproved(turn: turn, row: proposal.row, name: name)
+        if proposal.row.isClaudeCodeLine { try Task.checkCancellation() }
         if let existing = proposal.existing, proposal.row.acp == nil {
             return try await reconnectHost(turn: turn, invocation: invocation, proposal: proposal, existing: existing,
-                                           executablePath: executablePath, store: store, surface: surface)
+                                           executablePath: executablePath, store: store, surface: surface, claudeInboundApproved: inboundApproved)
         }
         return try await connectHost(turn: turn, invocation: invocation, proposal: proposal, executablePath: executablePath,
-                                     store: store, surface: surface)
+                                     store: store, surface: surface, claudeInboundApproved: inboundApproved)
+    }
+
+    private func claudeInboundApproved(turn: Turn, row: AgentHostRow, name: String) async -> Bool {
+        guard row.isClaudeCodeLine else { return false }
+        guard let act = turn.personAct, case .card(let id) = act.by else { return true }
+        guard AgentHostConnection.isNamedConnect(tool: act.tool, input: act.input), act.input["name"]?.stringValue == name,
+              let record = try? await ApprovalInbox(root: dataRoot).get(id),
+              record.action == "agent_connect", record.approvalDecision == .approved,
+              AgentHostConnection.disclosedClaudeInbound(in: record.reason) == AgentHostConnection.claudeInboundDisclosure(row) else { return false }
+        switch record.resolutionProvenance {
+        case .local(decidedBy: "mac_ui")?, .signedIOS?, .telegram?: return true
+        default: return false
+        }
     }
 
     private func connectGrok(proposal: AgentHostConnection.Proposal, conversationLabel: String?, store: AgentPeerStore) throws -> JSONValue {
@@ -101,17 +116,19 @@ extension ToolDispatcher {
     }
 
     private func reconnectHost(turn: Turn, invocation: ChatToolInvocation, proposal: AgentHostConnection.Proposal,
-                               existing: AgentPeerContact, executablePath: String?, store: AgentPeerStore, surface: String) async throws -> JSONValue {
+                               existing: AgentPeerContact, executablePath: String?, store: AgentPeerStore, surface: String,
+                               claudeInboundApproved: Bool) async throws -> JSONValue {
         var existing = existing
         if proposal.row.format == .shellEnvironment {
             let result = try AgentHostConnection.ensureEnvironment(proposal: proposal, store: store)
             return Self.environmentSetupResult(proposal: proposal, contact: result.contact, store: store,
                 changed: result.repaired, repaired: result.repaired)
         }
-        let setup = try AgentHostConnection.connect(proposal: proposal, store: store)
+        let setup = try AgentHostConnection.connect(proposal: proposal, store: store, claudeInboundApproved: claudeInboundApproved)
         existing = setup.contact
         let repaired = setup.outcome.backupPath != nil
         let permissionsChanged = setup.permissionsChanged
+        let inboundChanged = Self.claudeInboundPublished(setup.claudeInbound)
         var programApproved = false
         if proposal.row.commandLine != nil,
            let path = proposal.executablePath, path == executablePath, existing.verifiedExecutablePath != path {
@@ -122,24 +139,29 @@ extension ToolDispatcher {
                     nextCall: ToolFailureError.call("app", ["action": .string("agent.contacts")]), recovery: .inspect)
             }
         }
-        var value: [String: JSONValue] = ["status": .string(repaired ? "configured" : "already_configured"),
+        var value: [String: JSONValue] = ["status": .string(repaired || inboundChanged ? "configured" : "already_configured"),
             "contact": Self.checkedPeerProjection(existing.id, store: store),
-                        "changed": .bool(repaired || permissionsChanged || programApproved),
+                        "changed": .bool(repaired || permissionsChanged || programApproved || inboundChanged),
                         "detail": .string(repaired
                             ? "Repaired \(proposal.row.displayName)'s connector entry and key on the same contact. Restart: \(proposal.row.restartNote)"
                             : programApproved
             ? """
-                Approved the \(proposal.row.displayName) program at \(executablePath ?? ""); a Full Mac launch runs exactly this file. Nothing \
-                else was changed.
+                Approved the \(proposal.row.displayName) program at \(executablePath ?? ""); a Full Mac launch runs exactly this file.\
+                \(setup.claudeInbound == nil ? " Nothing else was changed." : "")
                 """
-                            : "\(proposal.row.displayName) already has this app's entry and its own key. Nothing was changed.")]
+                            : "\(proposal.row.displayName) already has this app's entry and its own key."
+                                + (setup.claudeInbound == nil ? " Nothing was changed." : ""))]
         if existing.state != .connected, proposal.row.commandLine?.automaticMCPProbe == false {
-            value["detail"] = .string(Self.directCommandSetupDetail)
+            value["detail"] = .string(Self.directCommandSetupDetail(proposal.row))
         }
-        if permissionsChanged { value["detail"] = .string("""
-            Enabled only this connection's two messaging tools in \(proposal.row.displayName). Send a message to verify the return path; \
-            existing Ask/Deny rules and all other permissions are unchanged. Restart: \(proposal.row.restartNote)
-            """) }
+        if permissionsChanged {
+            let tools = proposal.row.isClaudeCodeLine ? "the MCP messaging tools for this connection" : "only this connection's two messaging tools"
+            let preserved = proposal.row.isClaudeCodeLine ? "Ask/Deny rules" : "Ask/Deny rules and all other permissions"
+            value["detail"] = .string("""
+                Enabled \(tools) in \(proposal.row.displayName). Send a message to verify the return path; \
+                existing \(preserved) are unchanged. Restart: \(proposal.row.restartNote)
+                """)
+        }
         if proposal.row.commandLine?.automaticMCPProbe == true,
            repaired || existing.state != .connected || existing.mcpReturnProof == nil {
             let probe = try await hostCommandRun(turn: turn, invocation: invocation, row: proposal.row, contact: existing,
@@ -154,11 +176,12 @@ extension ToolDispatcher {
             Self.includeConnectionProbe(probe, in: &value)
         }
         Self.sayReplaced(setup.outcome, in: &value)
+        if proposal.row.isClaudeCodeLine { Self.includeClaudeInbound(setup.claudeInbound, in: &value) }
         return .object(value)
     }
 
     private func connectHost(turn: Turn, invocation: ChatToolInvocation, proposal: AgentHostConnection.Proposal,
-                             executablePath: String?, store: AgentPeerStore, surface: String) async throws -> JSONValue {
+                             executablePath: String?, store: AgentPeerStore, surface: String, claudeInboundApproved: Bool) async throws -> JSONValue {
         var proposal = proposal
         if proposal.row.acp != nil {
             if !turn.userApprovedHost {
@@ -173,7 +196,7 @@ extension ToolDispatcher {
         } else if proposal.executablePath != executablePath {
             throw AgentCommunicationError.invalid("The agent executable changed since the approval card. Ask to connect again; nothing ran or changed.")
         }
-        let result = try AgentHostConnection.connect(proposal: proposal, store: store)
+        let result = try AgentHostConnection.connect(proposal: proposal, store: store, claudeInboundApproved: claudeInboundApproved)
         let row = proposal.row
         if row.format == .shellEnvironment {
             return Self.environmentSetupResult(proposal: proposal, contact: result.contact, store: store, changed: true)
@@ -221,13 +244,43 @@ extension ToolDispatcher {
         value.merge(fields) { _, current in current }
         if let probe { Self.includeConnectionProbe(probe, in: &value) }
         if row.commandLine?.automaticMCPProbe == false, !connected {
-            value["detail"] = .string(Self.directCommandSetupDetail)
+            value["detail"] = .string(Self.directCommandSetupDetail(row))
         }
         if fields["state_failure"] != nil { value["detail"] = fields["state_detail"] }
         if let backup = result.outcome.backupPath { value["backup_path"] = .string(backup) }
         Self.sayReplaced(result.outcome, in: &value)
+        if row.isClaudeCodeLine { Self.includeClaudeInbound(result.claudeInbound, in: &value) }
         return .object(value)
     }
+
+    private static func claudeInboundPublished(_ result: Result<Bool, any Error>?) -> Bool {
+        switch result {
+        case .success(true)?: return true
+        case .failure(let error)?:
+            switch error as? AgentHostConfigWriter.Failure {
+            case .cleanupFailed?, .receiptFailed?, .publicationUnconfirmed?: return true
+            default: return false
+            }
+        default: return false
+        }
+    }
+
+    private static func includeClaudeInbound(_ result: Result<Bool, any Error>?, in value: inout [String: JSONValue]) {
+        let detail: String
+        switch result {
+        case .success(true)?:
+            detail = "Turned on Claude Code's setting to accept messages from other sessions on this Mac."
+        case .failure(let error)?:
+            detail = "Could not finish turning on Claude Code's cross-session messaging setting (crossSessionInbound). "
+                + error.localizedDescription
+        case nil:
+            detail = "Approve a new Claude Code Connect card in Agents to turn on its cross-session messaging setting."
+        case .success(false)?:
+            return
+        }
+        value["detail"] = .string([value["detail"]?.stringValue, detail].compactMap { $0 }.joined(separator: " "))
+    }
+
     static func reopenHost(_ row: AgentHostRow, after result: JSONValue) async -> JSONValue {
         guard case .object(var value) = result else { return result }
         let settled = ["configured", "connected", "already_configured", "repaired"].contains(value["status"]?.stringValue ?? "")
@@ -354,10 +407,12 @@ extension ToolDispatcher {
         } onCancel: { watch.finish() }
     }
 
-    private static let directCommandSetupDetail = """
-        Contact saved with permission for its two MCP messaging tools only. agent.message returns the command's answer; conversation_id continues \
-        it. No callback was attempted. The separate MCP reply path stays unverified until an inbound message arrives.
+    private static func directCommandSetupDetail(_ row: AgentHostRow) -> String {
         """
+        Contact saved with permission for its two MCP messaging tools\(row.isClaudeCodeLine ? "" : " only"). agent.message returns the command's answer; \
+        conversation_id continues it. No callback was attempted. The separate MCP reply path stays unverified until an inbound message arrives.
+        """
+    }
     private static func environmentSetupResult(proposal: AgentHostConnection.Proposal, contact: AgentPeerContact,
                                                store: AgentPeerStore, changed: Bool, repaired: Bool = false) -> JSONValue {
         let prefix = "set -a && . " + AgentHostDirectory.shellQuoted(proposal.row.expandedConfigPath)

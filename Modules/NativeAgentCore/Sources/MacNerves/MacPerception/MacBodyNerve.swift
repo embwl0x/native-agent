@@ -219,7 +219,7 @@ public final class MacBodyNerve: Sendable {
     }
 
     package func captureFocus(_ pid: pid_t) async -> Focus {
-        let front = frontmostApplication?.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let source: JointObserver? = state.withLock { state in
             guard !Task.isCancelled, !state.stopped, front == pid else { return nil }
             if let worker = state.worker, worker.pid == pid, worker.focusUnavailable { state.retire() }

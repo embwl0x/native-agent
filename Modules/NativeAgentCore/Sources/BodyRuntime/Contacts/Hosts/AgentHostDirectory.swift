@@ -111,9 +111,10 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     private static let installations = Mutex([String: (AgentHostRow, Installation, [InstallationInput])]())
     static func installationsChanged() { installations.withLock { $0.removeAll() } }
 
-    static func refreshInstallations() -> Bool {
+    static func refreshInstallations(only host: String? = nil) -> Bool {
         installations.withLock { cache in
             let changed = cache.keys.filter { id in
+                if let host, host != id { return false }
                 let (row, binding, inputs) = cache[id]!
                 return row.installationInputs(binding) != inputs
             }
@@ -159,10 +160,11 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
                 environment["PATH"] = (directories + (login["PATH"] ?? "").components(separatedBy: ":")).joined(separator: ":")
             case .failure: environment = [:]
             }
-            let programs = Dictionary(uniqueKeysWithValues: programNames.compactMap { name in
+            var programs = Dictionary(uniqueKeysWithValues: programNames.compactMap { name in
                 AgentHostCommandLines.resolveExecutable(name, directories: directories,
                     home: FileManager.default.homeDirectoryForCurrentUser.path).map { (name, $0) }
             })
+            if isCodexBridge, programs["codex"] == nil { programs["codex"] = Self.desktopCodex(in: apps) }
             let evidence = apps.map { "application: " + $0.path } + programs.values.sorted().map { "executable: " + $0 }
                 + markers.filter(Self.isInstalledProgram).map { "installMarkers: " + $0 }
             let required = acp?.executable ?? commandLine?.executable
@@ -397,8 +399,11 @@ public enum AgentHostDirectory {
 
     public static func changesLine(row: AgentHostRow, command: String) -> String {
         let what = "One connection named \"\(entryName)\""
+        let preservation = row.isClaudeCodeLine
+            ? "The connector entry and the Claude Code settings named on this card are the only sections edited. "
+            : "Settings outside this connection are left byte for byte as they are. "
         return "\(what) in \(row.expandedConfigPath), running \(command) mcp. "
-            + "Settings outside this connection are left byte for byte as they are. Each owned edit keeps a timestamped "
+            + preservation + "Each owned edit keeps a timestamped "
             + """
                 backup beside the file, replaced when that section next changes and removed on disconnect. Because the entry holds this \
                 connection's key, that file\u{20}

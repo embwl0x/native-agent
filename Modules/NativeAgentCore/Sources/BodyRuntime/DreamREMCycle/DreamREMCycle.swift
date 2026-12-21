@@ -18,7 +18,6 @@ public actor DreamREMCycle {
         dreamMemoryDeltaProvider: DreamMemoryDeltaProvider? = nil,
         dreamSurpriseProvider: DreamSurpriseProvider? = nil,
         dreamFeltSummaryProvider: DreamFeltSummaryProvider? = nil,
-        dreamFeltOriginProvider: DreamFeltOriginProvider? = nil,
         dreamCareNightProvider: DreamCareNightProvider? = nil,
         dreamReceiptSink: DreamReceiptSink? = nil,
         dreamMoodSink: DreamDatedMoodSink? = nil,
@@ -35,11 +34,10 @@ public actor DreamREMCycle {
             dataRoot: dataRoot,
             personaRoot: personaRoot,
             llm: llm,
-            memoryDeltaProvider: dreamMemoryDeltaProvider ?? { _ in [] },
+            memoryDeltaProvider: dreamMemoryDeltaProvider ?? { _, _ in [] },
             surpriseProvider: dreamSurpriseProvider ?? { _, _ in "" },
             feltSummaryProvider: dreamFeltSummaryProvider ?? { nil },
-            feltOriginProvider: dreamFeltOriginProvider ?? { [] },
-            careNightProvider: dreamCareNightProvider ?? { _ in throw PersistenceCoreError.ioFailure("care night evidence provider is unavailable") },
+            careNightProvider: dreamCareNightProvider ?? { _, _ in throw PersistenceCoreError.ioFailure("care night evidence provider is unavailable") },
             receiptSink: dreamReceiptSink ?? { _, _, _ in throw PersistenceCoreError.ioFailure("dream receipt delivery is unavailable") },
             datedMoodSink: dreamMoodSink,
             mindEpoch: mindEpoch,
@@ -60,11 +58,11 @@ public actor DreamREMCycle {
     }
 
     public func runDream(trigger: DreamTrigger, delivery: DreamEffectSink? = nil,
-                         parent: Turn? = nil, beganAt: Date = Date()) async throws -> DreamReport {
+                         parent: Turn? = nil, beganAt: Date = Date(), night: DreamNightShare? = nil) async throws -> DreamReport {
         try requireLiveProviders()
         let report: DreamReport
         do {
-            report = try await dreamRunner.runNightlyDreamCycle(trigger: trigger, delivery: delivery, parent: parent, beganAt: beganAt)
+            report = try await dreamRunner.runNightlyDreamCycle(trigger: trigger, delivery: delivery, parent: parent, beganAt: beganAt, night: night)
         } catch let stopped as CancellationError {
             throw stopped
         } catch {

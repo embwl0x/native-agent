@@ -309,10 +309,10 @@ extension ClaudeBridgeReadout {
         let activeModel = routing?.preferences["chat"]?.model
         let activeProvider = routing?.activeProviders["chat"]
         let activePersona: String?
-        do { activePersona = try readActivePersona(dataRoot: dataRoot, preferred: port.preferredPersona) }
+        do { activePersona = try await readActivePersona(dataRoot: dataRoot, preferred: port.preferredPersona) }
         catch {
             activePersona = nil
-            readErrors.note(PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), error.localizedDescription)
+            readErrors.note(dataRoot.appendingPathComponent("memory/memory.sqlite"), error.localizedDescription)
         }
         let (activeSessionId, _) = readBridgeActiveSession(dataRoot: dataRoot, preferred: { port.preferredSessionID }, errors: readErrors)
         let recentInbox = await readRecentInbox(dataRoot: dataRoot, limit: 10, errors: readErrors)
@@ -381,10 +381,9 @@ extension ClaudeBridgeReadout {
         }
     }
 
-    public static func readActivePersona(dataRoot: URL, preferred: String?) throws -> String? {
-        if let s = preferred, !s.isEmpty { return s }
-        let root = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        return try PersonaCompiler.selectedPersonaID(root: root, personaOverride: nil)
+    public static func readActivePersona(dataRoot: URL, preferred: String?) async throws -> String? {
+        let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: dataRoot).selfInMind())
+        return try PersonaCompiler.selectedPersonaID(held: held, personaOverride: preferred.flatMap { $0.isEmpty ? nil : $0 })
     }
 
     public static func readBridgeActiveSession(

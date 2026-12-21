@@ -36,7 +36,8 @@ public enum DataRootDiskHygiene {
         var truncated = false
         var depthTruncated = false
         var directoryBytes: [String: Int64] = [:]
-        var fileBytes: [String: Int64] = [:]
+        let namedRoots = Set(residueRelativePrefixes.map { ($0 as NSString).lastPathComponent })
+        var rootFiles: [String: Int64] = [:]
         var hasOffendingChild: Set<String> = []
 
         @discardableResult
@@ -101,7 +102,11 @@ public enum DataRootDiskHygiene {
                         continue
                     }
                     subtree += size
-                    fileBytes[relativePath(of: entry, under: dataRoot)] = size
+                    if depth == 0 { rootFiles[entry.lastPathComponent] = size }
+                    else if namedRoots.contains(entry.lastPathComponent) {
+                        let path = relativePath(of: entry, under: dataRoot)
+                        if residueRelativePrefixes.contains(path) { rootFiles[path] = size }
+                    }
                     if size > defaultSingleFileThreshold {
                         offenders.append(DiskHygieneOffender(
                             relativePath: relativePath(of: entry, under: dataRoot),
@@ -132,6 +137,7 @@ public enum DataRootDiskHygiene {
             }
             .map { DiskHygieneOffender(relativePath: $0.key, sizeBytes: $0.value) }
             .sorted { $0.sizeBytes > $1.sizeBytes }
+        directoryBytes.merge(rootFiles) { directory, _ in directory }
         return DiskHygieneReport(
             largeFiles: offenders,
             totalBytes: total,
@@ -142,7 +148,7 @@ public enum DataRootDiskHygiene {
             readFailures: readFailures,
             largeDirectories: directoryOffenders,
             staticModelBytes: staticModelBytes,
-            storageBytes: directoryBytes.merging(fileBytes) { a, _ in a },
+            storageBytes: directoryBytes,
             startedAt: startedAt
         )
     }

@@ -19,7 +19,7 @@ public struct QuietToolPage: Sendable, Equatable {
         QuietToolPage(id: "today", title: "Today",
                   summary: "Today at a glance: notifications, approvals, proposals, recent work, and what is waiting."),
         QuietToolPage(id: "memories", title: "Memories",
-                  summary: "Saved facts, memories waiting for the user's review, and the knowledge graph."),
+                  summary: "Saved facts, learned window follow and Work pane Screen preferences, memories waiting for review, and the knowledge graph."),
         QuietToolPage(id: "desk", title: "Desk",
                   summary: "Projects, dependencies, schedules, pursuits, progress and outcomes. MY QUEUE holds what I promised or still owe the user. List it with desk.read query \"my queue\"."),
         QuietToolPage(id: "make", title: "Make",
@@ -83,8 +83,8 @@ public struct QuietToolPage: Sendable, Equatable {
                   summary: "Apple Music: what's playing, play, pause or skip, search the library, tracks and playlists."),
         QuietToolPage(id: "capabilities", title: "Capabilities",
                   summary: """
-                      What the agent can actually do, action by action: the senses, the chat tools and their access, the abilities the agent grew, \
-                      and the built-in guidance.
+                      What the agent can actually do, action by action: the senses, the chat tools and their access, and the abilities the agent \
+                      grew.
                       """),
         QuietToolPage(id: "diagnostics", title: "Diagnostics",
                   summary: "Doctor's latest check and what it found, Status, Runs log, Cognition (my current thoughts; page.show {\"page\":\"cognition\"} puts them on screen) and Inspector."),
@@ -92,8 +92,6 @@ public struct QuietToolPage: Sendable, Equatable {
         QuietToolPage(id: "knowledge", title: "Knowledge Graph", summary: "Entities, relationships and reviewed graph upkeep."),
         QuietToolPage(id: "cognition", title: "Cognition", summary: "The resident mind's reading, evidence and the user's controls."),
         QuietToolPage(id: "memory-upkeep", title: "Memory upkeep", summary: "Memory diagnostics and the user's upkeep controls."),
-        QuietToolPage(id: "skills", title: "Skills",
-                  summary: "Built-in guidance from the persona, to read. The user sees it on Capabilities."),
         QuietToolPage(id: "tools", title: "Tools",
                   summary: "Reusable abilities the agent makes and runs on demand: make, read, save, keep and manage them. The user sees them on Capabilities."),
         QuietToolPage(id: "settings", title: "Settings",

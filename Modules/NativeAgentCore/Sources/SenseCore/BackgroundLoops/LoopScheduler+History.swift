@@ -90,9 +90,12 @@ extension LoopScheduler {
         }
         let legacyOff = "off: "
         let wasOff = detail.once == nil && outcome == .held && note.hasPrefix(legacyOff)
+        let progress = try row["progress"].map {
+            try JSONDecoder().decode(OrganPulse.Progress.self, from: $0.serializedData(pretty: false))
+        }
         return OrganPulse(organ: String(detail.subject.dropFirst("organ:".count)), at: detail.at,
                           outcome: wasOff ? .off : outcome, note: wasOff ? String(note.dropFirst(legacyOff.count)) : note,
-                          yield: count, cadence: seconds)
+                          yield: count, cadence: seconds, progress: progress)
     }
 
     internal func flushLoopState() async {
@@ -147,6 +150,7 @@ extension LoopScheduler {
             var row: [String: JSONValue] = ["outcome": .string(pulse.outcome.rawValue), "note": .string(pulse.note)]
             row["yield"] = pulse.yield.map { .int(Int64($0)) }
             row["cadence"] = pulse.cadence.map(JSONValue.double)
+            if let progress = pulse.progress { row["progress"] = try .fromEncodable(progress) }
             detail = .init(source: "body", at: pulse.at, subject: "organ:" + pulse.organ, kind: "beat",
                            row: try JSONValue.object(row).serializedData(pretty: false), once: id)
         } catch {

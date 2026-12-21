@@ -12,7 +12,7 @@ package enum AgentScreen {
     package static func classify(workspace: WorkspaceOperation, _ name: String, dataRoot: URL, scope: String) async -> NameKind {
         switch await resolve(workspace: workspace, name, dataRoot: dataRoot, scope: scope, browserPages: []) {
         case nil: .unknown
-        case .page, .action(.open), .action(.openArrival): .read
+        case .page, .action(.open), .action(.openArrival), .action(.moreWork): .read
         case .action(.perform(_, _, _, _, let isEffect)): isEffect ? .effect : .read
         default: .effect
         }
@@ -68,6 +68,7 @@ package enum AgentScreen {
                 guard !locating else { return nil }
                 return .page(await todayRoom(workspace: workspace, dataRoot: dataRoot))
             }
+            if name == "desk" { return .action(.open(.area("ongoing"))) }
             if let action = try namedAction(workspace: workspace, name, dataRoot: dataRoot, scope: scope) {
                 if case .open(let place) = action, case .record = place { return open(place) }
                 return .action(action)

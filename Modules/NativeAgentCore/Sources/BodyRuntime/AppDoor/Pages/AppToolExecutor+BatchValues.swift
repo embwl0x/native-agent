@@ -5,7 +5,7 @@ import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
 import DeskCore
-// Blueprint: | `AppToolExecutor+BatchValues.swift` | Returned-value binding, checks and closing words: one judge for a batch's and a script's `then_say` |
+// Blueprint: | `AppToolExecutor+BatchValues.swift` | Returned-value binding, checks and closing words: one judge for a batch's and a script's `then_say` and for the words a script returns as `say` |
 
 extension AppToolExecutor {
     struct DoorClosingProof {
@@ -18,6 +18,7 @@ extension AppToolExecutor {
         var names: [String: Int]
         var previewedSteps: Set<Int> = []
         var steps: Int
+        var own = false
     }
 
     static func doorClosingSlots(_ base: [String: JSONValue], from source: String) -> [String: JSONValue] {
@@ -72,23 +73,23 @@ extension AppToolExecutor {
     @MainActor
     static func doorClosing(_ base: [String: JSONValue], _ proof: DoorClosingProof, turn: Turn) async -> JSONValue? {
         guard case .string(let words)? = base["then_say"] else { return nil }
-        let slots = base["with"]?.objectValue ?? [:]
+        let slots: [String: JSONValue] = proof.own ? [:] : base["with"]?.objectValue ?? [:]
         var filled: [String: String] = [:]
         var because: String?
         if proof.previewed {
             because = "this was a preview"
         } else if !proof.settled {
             because = "the deed did not come back as said"
-        } else if let unproven = proof.unproven {
+        } else if !proof.own, let unproven = proof.unproven {
             because = unproven
         } else if let permanent = proof.permanent {
             because = "\(permanent) cannot be undone"
-        } else if proof.onlyRead, !slots.keys.contains(where: { words.contains("{\($0)}") }) {
+        } else if !proof.own, proof.onlyRead, !slots.keys.contains(where: { words.contains("{\($0)}") }) {
             because = "the deed only read, and the words carry nothing it read: answer from the result"
         } else if let session = turn.verifiedSessionID ?? turn.session,
                   let arrival = await ChatTurnSteering.shared.waitingArrival(in: session) {
             because = "a \(arrival.subject) arrived"
-        } else if let open = doorClosingNames(words).first(where: { slots[$0] == nil }) {
+        } else if !proof.own, let open = doorClosingNames(words).first(where: { slots[$0] == nil }) {
             because = "slot \(open) is not bound: with names no call it reads"
         } else {
             let zone = TimeZone.current
@@ -116,8 +117,14 @@ extension AppToolExecutor {
                 if because != nil { break }
             }
         }
-        let rendered = doorFilled(words, filled)
+        let rendered = proof.own ? words : doorFilled(words, filled)
         if because == nil, rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { because = "the words came out blank" }
+        if because == nil, proof.own, rendered.utf8.count > ProviderToolResultPage.defaultMaxUTF8Bytes {
+            because = "the words are longer than one result page: answer from the result"
+        }
+        if because == nil, proof.own, TurnTraceRedactor.redactText(rendered) != rendered {
+            because = "the words carry what reads as a secret: answer from the result"
+        }
         if because == nil, TurnEngine.dispatchCancelSignalled(turn.cancelFlagPath) { because = "the turn was stopped" }
         var said: [String: JSONValue] = ["stands": .bool(because == nil)]
         said[because == nil ? "words" : "because"] = .string(because ?? rendered)
@@ -487,15 +494,15 @@ extension AppToolExecutor {
         return ((try? value.serialize(pretty: false))?.count ?? 0) > 300 ? .string(doorShown(value)) : value
     }
 
-    static func doorPlural(_ action: AppAction, _ args: [String: JSONValue], discovery: [String: JSONValue]) -> (String, [JSONValue])? {
-        guard let (key, values) = doorPlural(action, args.mapValues(OwnedProgram.Calls.Argument.value), discovery: discovery) else { return nil }
+    static func doorPlural(_ action: AppAction, _ args: [String: JSONValue], schema: JSONValue) -> (String, [JSONValue])? {
+        guard let (key, values) = doorPlural(action, args.mapValues(OwnedProgram.Calls.Argument.value), schema: schema) else { return nil }
         return (key, values.compactMap(\.value))
     }
 
-    static func doorPlural(_ action: AppAction, _ args: [String: OwnedProgram.Calls.Argument], discovery: [String: JSONValue]) -> (String, [OwnedProgram.Calls
-        .Argument])? {
+    static func doorPlural(_ action: AppAction, _ args: [String: OwnedProgram.Calls.Argument], schema: JSONValue)
+        -> (String, [OwnedProgram.Calls.Argument])? {
         typealias Argument = OwnedProgram.Calls.Argument
-        guard let properties = discovery["args_schema"]?.objectValue?["properties"]?.objectValue else { return nil }
+        guard let properties = schema.objectValue?["properties"]?.objectValue else { return nil }
         let eligible = AppActions.pluralKeys(action, properties: properties)
         let plural = args.compactMap { key, value -> (String, [Argument])? in
             let values: [Argument]?

@@ -14,7 +14,7 @@ extension FirstPartyModelDiscovery {
             stated = try await anthropicList(route: route, token: token, session: session, firstPage: firstPage)
         case "google":
             stated = try await googleList(token: token, session: session, firstPage: firstPage)
-        case "openai", "xai_oauth_direct", "meta":
+        case "openai", "xai_oauth_direct", "meta", "deepseek":
             let data: Data
             if let firstPage { data = firstPage } else {
                 guard let url = endpoint(route) else { throw URLError(.badURL) }
@@ -24,6 +24,7 @@ extension FirstPartyModelDiscovery {
             switch route {
             case "openai": stated = try openAIList(data)
             case "meta": stated = try metaList(data)
+            case "deepseek": stated = try deepSeekList(data)
             default: stated = try xAIList(data)
             }
         default:
@@ -62,6 +63,9 @@ extension FirstPartyModelDiscovery {
         guard (200..<300).contains(http.statusCode) else {
             if route == "anthropic_oauth_direct", http.statusCode == 401 || http.statusCode == 403 {
                 throw ModelListFailure("your Claude sign-in is not allowed to list models (HTTP \(http.statusCode))")
+            }
+            if route == "deepseek", http.statusCode == 402 {
+                throw ModelListFailure("insufficient DeepSeek balance (HTTP 402)")
             }
             throw ModelListFailure("it answered HTTP \(http.statusCode)")
         }

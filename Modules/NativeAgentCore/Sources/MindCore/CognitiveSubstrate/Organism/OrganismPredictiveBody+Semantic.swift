@@ -9,6 +9,7 @@ public enum OrganismSemanticExpectation {
     public static let reactionMetadataKey = "semanticReaction"
 
     public static let concernField = "concern"
+    static let mindEpochField = "mindEpoch"
     public static let reactionField = "reaction"
     public static let sessionField = "session"
     public static let turnField = "turn"
@@ -30,6 +31,11 @@ public enum OrganismSemanticExpectation {
         field(concernField, in: metadata, key: key)
     }
 
+    static func careID(forConcern concern: String) -> UUID? {
+        guard concern.hasPrefix("care:") else { return nil }
+        return UUID(uuidString: String(concern.dropFirst(5)))
+    }
+
     static func field(_ field: String, in metadata: [String: JSONValue], key: String) -> String? {
         metadata[key]?.objectValue?[field]?.trimmedString
     }
@@ -49,6 +55,11 @@ public struct OrganismSemanticScope: Codable, Sendable, Equatable {
     }
 
     public var isUsable: Bool { !sessionID.isEmpty && !turnID.isEmpty }
+}
+
+public struct OrganismSemanticCare: Codable, Sendable, Equatable {
+    public let id: UUID
+    public let mindEpoch: UInt64
 }
 
 extension OrganismPredictiveBody {
@@ -89,6 +100,14 @@ extension OrganismPredictiveBody {
         }
 
         let i = OrganismBodyConfidence.clamp(signal.intensity)
+        let semanticCare: OrganismSemanticCare?
+        if let careID = OrganismSemanticExpectation.careID(forConcern: rawLabel),
+           case .int(let epoch)? = signal.metadata[OrganismSemanticExpectation.mintMetadataKey]?
+               .objectValue?[OrganismSemanticExpectation.mindEpochField] {
+            semanticCare = OrganismSemanticCare(id: careID, mindEpoch: UInt64(bitPattern: epoch))
+        } else {
+            semanticCare = nil
+        }
         ledger.predictions[id] = OrganismPrediction(
             id: id,
             kind: .semanticExpectation,
@@ -98,7 +117,8 @@ extension OrganismPredictiveBody {
             confidence: 0.5 + 0.3 * i,
             uncertainty: 0.5 - 0.2 * i,
             lastUpdatedAt: signal.occurredAt,
-            semanticScope: scope
+            semanticScope: scope,
+            semanticCare: semanticCare
         )
     }
 

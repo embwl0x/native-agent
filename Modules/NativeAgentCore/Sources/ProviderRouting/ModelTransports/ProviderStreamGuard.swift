@@ -24,7 +24,7 @@ public enum ProviderStreamGuard {
                         var outputTokens: Int?
                         var mayHaveProducedOutput = false
                         defer { budget?.finishRequest(reportedOutputTokens: outputTokens, mayHaveProducedOutput: mayHaveProducedOutput) }
-                        let reconnecting = try await recovery.beforeRequest(call)
+                        try await recovery.beforeRequest(call)
                         let admitted = Mutex(false)
                         let sending = Mutex(false)
                         let rejected = Mutex(false)
@@ -84,7 +84,7 @@ public enum ProviderStreamGuard {
                                 try Task.checkCancellation()
                                 if held.replyWork?.isStopped == true { throw CancellationError() }
                             } onCancel: { attemptWork?.stop() }
-                            recovery.completed(reconnecting: reconnecting)
+                            recovery.completed()
                             terminalError = nil
                         } catch {
                             terminalError = Task.isCancelled || held.replyWork?.isStopped == true ? CancellationError() : error
@@ -103,12 +103,15 @@ public enum ProviderStreamGuard {
                         }
                         outputTokens = receipt.withLock { $0.wireUsage.outputTokens }
                         mayHaveProducedOutput = terminalError == nil || producedOutput || admitted.withLock { $0 }
-                            || (sending.withLock { $0 } && !rejected.withLock { $0 })
+                            || (sending.withLock { $0 } && !rejected.withLock { $0 }
+                                && !(terminalError.map(ProviderFailure.unreached) ?? false))
                         let failure = terminalError.map {
                             recovery.failed($0, admitted: admitted.withLock { $0 }, retryAfter: retryAfter.withLock { $0 })
                         }
-                        await recorder.recordEnd(call: held, provider: providerId, model: model,
-                            startedAt: startedAt, receipt: receipt, error: terminalError)
+                        if failure.map({ recovery.unsent($0) }) != true {
+                            await recorder.recordEnd(call: held, provider: providerId, model: model,
+                                startedAt: startedAt, receipt: receipt, error: terminalError)
+                        }
                         if let failure {
                             try Task.checkCancellation()
                             if call.replyWork?.isStopped == true { throw CancellationError() }

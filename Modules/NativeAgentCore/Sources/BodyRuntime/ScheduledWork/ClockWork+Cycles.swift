@@ -7,23 +7,11 @@ import DeskCore
 // Blueprint: | `ClockWork+Cycles.swift` | The dream and REM cards' wording and today's diary entries |
 
 extension ClockWork {
-    static func dreamEntriesForToday(dataRoot: URL, dateKey: String, written: Int) throws -> [DreamDiarySnippet] {
-        let files = try FileBackedDreamDiary(dataRoot: dataRoot).discover(in: .active, matching: .markdown)
-        let newest = try files
-            .filter { $0.name == "\(dateKey).md" || $0.name.hasPrefix("\(dateKey)_") }
-            .map { file in
-                let values = try file.url.resourceValues(forKeys: [.contentModificationDateKey])
-                guard let modified = values.contentModificationDate else {
-                    throw PersistenceCoreError.ioFailure("Dream metadata unavailable at \(file.url.path). Repair the diary file before publishing its receipt.")
-                }
-                return (file.url, modified)
-            }
-            .sorted { $0.1 > $1.1 }
-        return try newest.prefix(5).flatMap { url, _ in
-            let text = try String(contentsOf: url, encoding: .utf8)
-            let dreams = DreamNight(text).dreams.suffix(max(1, written)).reversed()
-            guard !dreams.isEmpty else { return [DreamDiarySnippet(path: url.path, title: "", summary: "")] }
-            return dreams.map { DreamDiarySnippet(path: url.path, title: $0.title ?? "", summary: $0.summary) }
+    static func dreamEntriesForToday(dataRoot: URL, dateKey: String, written: Int) async throws -> [DreamDiarySnippet] {
+        try await DreamDiary(dataRoot: dataRoot).entries(on: dateKey).prefix(5).flatMap { entry in
+            let dreams = DreamNight(entry.text).dreams.suffix(max(1, written)).reversed()
+            guard !dreams.isEmpty else { return [DreamDiarySnippet(title: "", summary: "")] }
+            return dreams.map { DreamDiarySnippet(title: $0.title ?? "", summary: $0.summary) }
         }
     }
 
@@ -39,7 +27,7 @@ extension ClockWork {
             if let detail = firstErrorDetailLine(errors) {
                 lines.append(detail)
             }
-            lines.append("No dream file was created. Repair remains owed; app mind.dream runs the pass again.")
+            lines.append("No dream was published. Repair remains owed; app mind.dream runs the pass again.")
             if sessionsProcessed > 0 {
                 lines.append("Recent conversations scanned: \(sessionsProcessed).")
             }
@@ -96,7 +84,7 @@ extension ClockWork {
             parts.append("\(archivedEntries) old dream entr\(archivedEntries == 1 ? "y" : "ies") archived.")
         }
         if growthMDEvicted {
-            parts.append("GROWTH.md was compacted before new proposals.")
+            parts.append("The oldest lessons in GROWTH came to rest as memories.")
         }
         return parts.joined(separator: " ")
     }
@@ -105,7 +93,6 @@ extension ClockWork {
         [
             dataRoot.appendingPathComponent("rem_proposals.jsonl").path,
             dataRoot.appendingPathComponent("rem_pins.json").path,
-            PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot).appendingPathComponent("GROWTH.md").path,
         ].filter { FileManager.default.fileExists(atPath: $0) }
     }
 

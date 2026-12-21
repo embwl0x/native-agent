@@ -167,7 +167,7 @@ extension AppToolExecutor {
             fields["pane_until"] = .string(until)
             said += (said.isEmpty ? "" : "\n") + (until == "turn"
                 ? "A pane shown with no until now leaves the HUD when the turn that showed it ends, unless the user has hold of it."
-                : "A pane shown with no until now stays until it is closed.") + " An until on pane.show still wins, and a re-show keeps the pane's own."
+                : "A pane shown with no until now stays until it is closed.") + " An explicit until wins. A re-show keeps closed or turn. A deadline lasts one showing."
         }
         if let glass {
             let shifts = GlassLook.standing != glass

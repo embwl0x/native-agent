@@ -11,7 +11,7 @@ public protocol MacChatSessionStore: AnyObject {
     func publishSessionIndexRead(_ sessions: [NativeAgentShared.ChatSession])
     func hasCachedTranscript(for sessionID: String) -> Bool
     func list() async throws -> [NativeAgentShared.ChatSession]
-    func create(title: String, sourceKey: String?) async throws -> NativeAgentShared.ChatSession
+    func create(title: String, sourceKey: String?, enforcingRetention: Bool) async throws -> NativeAgentShared.ChatSession
     func update(id: String, title: String?) async throws -> NativeAgentShared.ChatSession
 }
 
@@ -84,8 +84,9 @@ public final class MacChatSessionTransactions {
             ?? direct.first
     }
 
-    public func create(store: any MacChatSessionStore, title: String = "New Chat") async throws -> NativeAgentShared.ChatSession {
-        let session = try await store.create(title: title, sourceKey: "app")
+    public func create(store: any MacChatSessionStore, title: String = "New Chat",
+                       enforcingRetention: Bool = true) async throws -> NativeAgentShared.ChatSession {
+        let session = try await store.create(title: title, sourceKey: "app", enforcingRetention: enforcingRetention)
         publishOpenedSession(session, store: store)
         return session
     }
@@ -101,11 +102,12 @@ public final class MacChatSessionTransactions {
     }
 
     public func reconcileStartupSession(
-        store: any MacChatSessionStore, anchorSessionId: String? = nil, currentSelection: String? = nil
+        store: any MacChatSessionStore, anchorSessionId: String? = nil, currentSelection: String? = nil,
+        enforcingRetention: Bool = true
     ) async throws -> (session: NativeAgentShared.ChatSession, created: Bool) {
         if let session = existingMainSession(in: store.sessions, anchorSessionId: anchorSessionId,
                                              currentSelection: currentSelection) { return (session, false) }
-        let session = try await create(store: store)
+        let session = try await create(store: store, enforcingRetention: enforcingRetention)
         return (session, true)
     }
 

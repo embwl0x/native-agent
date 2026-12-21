@@ -4,39 +4,72 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPanes+Until.swift` | A pane's `until`, checked once at admission: closed or turn, given on the call, else the pane's own on a re-show, else the user's standing choice (`hud.set {pane_until}`, closed by default); turn settles the pane when the newest turn that showed it ends: its `turn.record` reads read once more and drawn, its interval reads stop, its signal-driven reads stay heard, and that presentation is published as leaving (not when the turn had already ended at the show), which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it) and hears its record's moves, and a read naming another turn is refused |
+// Blueprint: | `ConversationPanes+Until.swift` | A pane's `until`, checked once at admission: closed, turn or a deadline for this showing alone (duration or ISO time, settled through the same HUD hold check, cancelled on replacement or retirement), else the pane's closed or turn on a re-show, else the user's standing choice (`hud.set {pane_until}`, closed by default); turn settles the pane when the newest turn that showed it ends: its `turn.record` reads read once more and drawn, its interval reads stop, its signal-driven reads stay heard, and that presentation is published as leaving (not when the turn had already ended at the show), which the HUD lets go unless the user has hold of it; every `turn.record` read of a pane, resolved as the door resolves it, is bound to the showing turn (a re-show in a later turn rebinds it) and hears its record's moves, and a read naming another turn is refused |
 
 extension ConversationPanes {
-    static let untilValues = ["closed", "turn"]
+    enum Until: Sendable, Equatable {
+        case closed, turn, at(Date)
+    }
+
     static let untilKey = "nativeagent.paneUntil"
 
     static var standingUntil: String {
         UserDefaults.standard.string(forKey: untilKey) == "turn" ? "turn" : "closed"
     }
 
-    static let untilTeaching = "until takes closed (the pane stays until it is closed) or turn (it settles to its final state when "
-        + "this turn ends, then in the HUD it leaves unless the user has hold of it; in the Work pane it stays). A pane the user "
-        + "asked to see stays: pass closed. A pane you make to show your work as you go passes turn. With no until, a re-show "
-        + "keeps the pane's own (a turn pane then leaves with the newest turn that showed it) and a new pane takes the user's "
-        + "standing choice, closed unless they chose otherwise; when the user says they want panes gone once the work is done, or "
-        + "kept, set it with hud.set {pane_until}."
+    static let untilTeaching = "Use until:\"closed\" for a pane the user asked to see, until:\"turn\" for work in progress, "
+        + "or a future time like until:\"in 15 minutes\" or until:\"at <ISO time with offset>\" for this showing only. "
+        + "At turn end or the given time the HUD lets go unless the user holds the pane. In Work it stays."
 
-    static func untilRefusal(verb: String, view: String, input: [String: JSONValue]) -> PartCallError? {
+    static func admitUntil(verb: String, input: [String: JSONValue]) throws(PartCallError) -> Until? {
         guard let until = input["until"], until != .null else { return nil }
-        guard let word = until.stringValue, untilValues.contains(word) else {
-            return PartCallError(code: "bad_until", message: untilTeaching + " Nothing was shown.")
+        let result: Until
+        switch until {
+        case .string("closed"): result = .closed
+        case .string("turn"): result = .turn
+        default:
+            let word = JSONValue.trimmedStringOrEmpty(until)
+            let now = Date()
+            let end = AppToolExecutor.relativeSeconds(word).map { now.addingTimeInterval($0) }
+                ?? (word.hasPrefix("at ") ? NativeTimestampFormat.parseISO8601FractionalFirst(String(word.dropFirst(3))) : nil)
+            guard let end, end > now, (try? SchedulerJobNormalizer.checkedEpoch(end.timeIntervalSince1970)) != nil else {
+                throw PartCallError(code: "bad_until", message: untilTeaching + " Nothing was shown.")
+            }
+            result = .at(end)
         }
         let named = input["face"] != nil || input["code"] != nil || !JSONValue.trimmedStringOrEmpty(input["id"]).isEmpty
-        guard verb == "show_pane", view == "face", input["close"]?.boolValue != true, named else {
-            return PartCallError(code: "until_without_face", message: "until goes with pane.show view:\"face\" and the pane it shows, "
-                + "by its face or code or its id; " + untilTeaching + " Nothing was shown.")
+        guard verb == "show_pane", JSONValue.trimmedStringOrEmpty(input["value"]) == "face", input["close"]?.boolValue != true, named else {
+            throw PartCallError(code: "until_without_face", message: "until goes with pane.show view:\"face\" and the pane it shows, "
+                + "by its face or code or its id. " + untilTeaching + " Nothing was shown.")
         }
-        return nil
+        return result
     }
 
-    static func settling(_ until: JSONValue?, held: Pane?, turn: Turn) -> String? {
-        let word = until?.stringValue ?? held.map { $0.settlesWith == nil ? "closed" : "turn" } ?? standingUntil
-        return word == "turn" ? turn.id : nil
+    static func inherited(_ pane: Pane?) -> Until {
+        switch pane?.until {
+        case .closed?: .closed
+        case .turn?: .turn
+        case .at?, nil: standingUntil == "turn" ? .turn : .closed
+        }
+    }
+
+    func hold(_ pane: Pane) {
+        held[pane.key]?.expiry?.cancel()
+        var pane = pane
+        pane.expiry = nil
+        held[pane.key] = pane
+        remember(pane)
+        listenForEnds()
+    }
+
+    func startExpiry(session: String, id: String, shown: String) {
+        let key = PageFaceKey.pane(session, id)
+        guard let pane = held[key], pane.shown == shown, case let .at(end) = pane.until, pane.expiry == nil else { return }
+        held[key]?.expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow))) }
+            catch { return }
+            await self?.finish(key, shown: shown, leaves: true)
+        }
     }
 
     static func bound(_ reads: [String: LiveFaces.Read], to turn: Turn) throws -> [String: LiveFaces.Read] {
@@ -66,9 +99,14 @@ extension ConversationPanes {
     }
 
     static func untilWords(_ pane: Pane) -> String {
-        pane.settlesWith == nil ? "\nIt stays until it is closed."
-            : "\nIn the HUD it leaves when this turn ends, unless the user has hold of it (in the Work pane it settles and stays); "
-                + "until:\"closed\" keeps it open."
+        let when: String
+        switch pane.until {
+        case .closed: return "\nIt stays until it is closed."
+        case .turn: when = "when this turn ends"
+        case .at(let end): when = "at " + LiveFaces.stamp(end)
+        }
+        return "\nIn the HUD it leaves " + when + ", unless the user has hold of it (in the Work pane it settles and stays). "
+            + "Use until:\"closed\" to keep it open."
     }
 
     func listenForEnds() {
@@ -112,14 +150,20 @@ extension ConversationPanes {
                 current.results[name] = outcome.after(current.results[name])
                 current.drawnFrom = nil
             }
-            current.quiet = true
-            current.leaving = leaves
             held[key] = current
-            await serve(current)
-            guard held[key]?.instanceID == instance, held[key]?.settlesWith == turn, held[key]?.quiet == true else { continue }
-            await recompute(key, moved: true)
+            await finish(key, shown: current.shown, leaves: leaves)
         }
         listenForEnds()
+    }
+
+    private func finish(_ key: String, shown: String, leaves: Bool) async {
+        guard var current = held[key], current.shown == shown, !current.quiet else { return }
+        current.quiet = true
+        current.leaving = leaves
+        held[key] = current
+        await serve(current)
+        guard held[key]?.shown == shown else { return }
+        await recompute(key, moved: true)
     }
 
     static func ending(_ pane: Pane, instance: UUID, turn: String) -> Bool {

@@ -63,11 +63,6 @@ public struct AgentLocalHealth: Codable, Sendable, Equatable {
     }
 
     public static func url(_ root: URL) -> URL { root.appendingPathComponent("agents/local-health.json") }
-    public static func read(_ root: URL) -> [String: Self] {
-        do { return try checkedRead(root) }
-        catch { return ["local-health": Self(status: "unknown", detail: "agents/local-health.json is unreadable; saved observations are unavailable.",
-            checkedAt: Date(), authenticated: false)] }
-    }
     public static func checkedRead(_ root: URL) throws -> [String: Self] {
         do {
             return try JSONDecoder().decode([String: Self].self, from: Data(contentsOf: url(root)))

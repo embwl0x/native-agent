@@ -85,13 +85,13 @@ extension NativeCognitionRuntime {
         }
     }
 
-    public func integrateDreamReflection(_ receipt: CognitiveReflectionReceipt) async throws -> String? {
+    public func integrateDreamReflection(_ receipt: CognitiveReflectionReceipt, weight: Double) async throws -> String? {
         await bootstrap()
         if let bootstrapFailure { throw PersistenceCoreError.ioFailure(bootstrapFailure) }
         guard !isAdmissionClosed, await substrate.configurationSnapshot().persistenceEnabled else {
             throw PersistenceCoreError.ioFailure("dream reflection integration awaits saved inner life")
         }
-        try await settle { [self] in try await substrate.persistReflectionResultChecked(receipt) }
+        try await settle { [self] in try await substrate.persistReflectionResultChecked(receipt, weight: weight) }
         return await substrate.reflectionReceiptSnapshot().first { $0.id == receipt.id }?.integrationSkipped
     }
 
@@ -242,6 +242,17 @@ extension NativeCognitionRuntime {
         return outcome
     }
 
+    private func pendingPresentationChanges() async -> (storage: MemoryStorage, lines: [MemoryStorage.PresentationChange])? {
+        do {
+            let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
+            let lines = try await storage.presentationChanges()
+            return lines.isEmpty ? nil : (storage, lines)
+        } catch {
+            nativeLog("Could not read presentation changes for reflection: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
     @discardableResult
     private func executeReflection(
         request: CognitiveReflectionRequest,
@@ -297,9 +308,17 @@ extension NativeCognitionRuntime {
                 .with(\.admission, admission)
             var call = LLMCall(turn: turn, surface: request.surface, purpose: "reflection")
             call.session = nil
+            let changes = await pendingPresentationChanges()
+            let lines = changes?.lines.map(\.words) ?? []
             let raw = try await llm.complete(
-                prompt: request.prompt, system: system, model: nil,
+                prompt: (lines + [request.prompt]).joined(separator: "\n"), system: system, model: nil,
                 tools: nil, call: call)
+            if let changes {
+                await settle {
+                    do { try await changes.storage.receivedPresentationChanges(changes.lines) }
+                    catch { nativeLog("Could not acknowledge presentation changes: %@", error.localizedDescription) }
+                }
+            }
             result = try JSONValue.decodeCompletion(raw, as: CognitiveReflectionJudgment.self)
             try result.validate(material: request.material, cares: request.cares)
         } catch let error as CognitiveReflectionPersonaError {
@@ -396,15 +415,16 @@ extension NativeCognitionRuntime {
             let userMemoryCore = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot)
                 ? try await MemoryStore.userCoreForBackground(dataRoot: dataRoot)
                 : []
+            let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: dataRoot).selfInMind())
             packet = try await PersonaCompiler(engine: persona).compile(
-                surface: surface, userMemoryCore: userMemoryCore
+                surface: surface, userMemoryCore: userMemoryCore, held: held
             )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             throw CognitiveReflectionPersonaError.compileFailed(String(describing: error))
         }
-        let compiled = packet.compiledSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compiled = packet.compiledSystemPrompt
         guard !compiled.isEmpty else {
             throw CognitiveReflectionPersonaError.emptyCompiledPrompt(surface: surface)
         }

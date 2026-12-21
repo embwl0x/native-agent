@@ -268,7 +268,7 @@ struct KnowledgeGraphView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             AliveSearchField(prompt: "Search people, places and projects", text: $searchText)
-                .padding(.horizontal, AliveMetrics.pageInset).padding(.vertical, 8)
+                .padding(.horizontal, AliveMetrics.pageInset).padding(.vertical, NativeAgentSpacing.sm)
         }
         .task(id: input) { await read() }
         .task { await sync.refreshKnowledgeGraphSnapshot() }

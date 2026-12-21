@@ -170,7 +170,7 @@ public enum SystemPermissionPreflight {
                 currentDirectory: nil,
                 environment: ManagedProcess.agentEnvironment(),
                 standardInput: nil,
-                timeoutSeconds: nil
+                timeoutSeconds: 10
             )
         } catch is CancellationError {
             return nil
@@ -178,6 +178,10 @@ public enum SystemPermissionPreflight {
             return nil
         } catch {
             logger.error("Grant probe failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        if result.timedOut {
+            logger.error("The next-launch grant probe did not answer within 10 seconds.")
             return nil
         }
         guard result.exitCode == 0, !result.stdoutTruncated else { return nil }
@@ -588,12 +592,16 @@ extension SystemPermissionPreflight {
     }
 
     static func notificationStatus() async -> SystemPermissionStatus {
-        switch await UNUserNotificationCenter.current().notificationSettings().authorizationStatus {
-        case .authorized, .provisional: return .granted
-        case .notDetermined: return .notDetermined
-        case .denied: return .denied
-        default: return .unknown
+        let completion = ContinuationOnce<SystemPermissionStatus>()
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional: completion.resume(.granted)
+            case .notDetermined: completion.resume(.notDetermined)
+            case .denied: completion.resume(.denied)
+            default: completion.resume(.unknown)
+            }
         }
+        return await completion.wait(budget: OperationWaitBudget().capped(seconds: 3), cancellingWith: .unknown)
     }
 
     public static func settingsPath(_ capability: SystemPermissionCapability) -> String {

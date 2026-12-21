@@ -1,5 +1,6 @@
 import Foundation
-// Blueprint: | `ShelfEntry.swift` | Durable Shelf run evidence, provenance links, spend and results; a scheduled run's entry is stamped as one. |
+import NativeAgentShared
+// Blueprint: | `ShelfEntry.swift` | Durable helper results, scheduled observations, provenance, spend and private brief destination |
 
 public enum ShelfRunHealth: String, Codable, Sendable {
     case ok, nothingNew, partial, failed
@@ -40,11 +41,18 @@ public struct ShelfEntry: Codable, Equatable, Sendable, Identifiable {
     public var approvalID: String? = nil
     public var asked: Bool? = nil
     public var scheduled: Bool? = nil
+    public var coverageComplete: Bool? = nil
     public var conditionMet: Bool? = nil
     public var conditionNotificationTitle: String? = nil
+    struct AgentBrief: Codable, Equatable, Sendable {
+        let name: String
+        let access: ICloudChatFileAccessPolicy.Ceiling
+    }
+    var agentBrief: AgentBrief?
     public var sources: [String]? = nil
     public var actualReply: String { reply ?? findings }
     public var runtimeStatus: BotRunStatus { status ?? (runHealth == .failed ? .failed : runHealth == .partial ? .interrupted : .completed) }
+    var completedWithIncompleteCoverage: Bool { runtimeStatus == .completed && runHealth == .partial }
 
 
     public init(id: UUID = UUID(), botId: UUID, briefVersion: Int, runAt: Date,

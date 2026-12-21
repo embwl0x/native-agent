@@ -85,12 +85,17 @@ extension MemoryStore {
         }
         let index = try await storage.actionEmbeddingIndex(epoch: epoch)
         let dimensions = embedder?.dimensions
-        let vectors = texts.map { index.vectors[Self.actionTextHash($0)].flatMap { $0.count == dimensions ? $0 : nil } }
-        let unembeddable = Dictionary(uniqueKeysWithValues: texts.indices.compactMap { offset -> (Int, String)? in
-            guard let reason = index.failures[Self.actionTextHash(texts[offset])] else { return nil }
-            return (offset, reason)
-        })
-        let misses = vectors.indices.filter { vectors[$0] == nil && unembeddable[$0] == nil }.count
+        var vectors: [[Float]?] = []
+        vectors.reserveCapacity(texts.count)
+        var unembeddable: [Int: String] = [:]
+        var misses = 0
+        for (offset, text) in texts.enumerated() {
+            let hash = Self.actionTextHash(text)
+            let vector = index.vectors[hash].flatMap { $0.count == dimensions ? $0 : nil }
+            vectors.append(vector)
+            if let reason = index.failures[hash] { unembeddable[offset] = reason }
+            else if vector == nil { misses += 1 }
+        }
         if misses > 0, turn?.doorPreview == nil { requestActionIndexUpdate() }
         guard misses > Self.actionIndexMissesEmbeddedWithAsk else { return (epoch, vectors, unembeddable) }
         if let actionIndexFailure {

@@ -26,12 +26,16 @@ extension MemoryStorage {
             if let actionIndex, actionIndex.epoch == epoch, actionIndex.revision == revision { return actionIndex }
             return try await dbPool.read { db in
                 var vectors: [String: [Float]] = [:]
-                for row in try Row.fetchAll(db, sql: "SELECT text_hash, vector FROM action_embeddings WHERE epoch = ?", arguments: [epoch.rawValue]) {
+                let vectorRows = try Row.fetchCursor(db, sql: "SELECT text_hash, vector FROM action_embeddings WHERE epoch = ?",
+                                                     arguments: [epoch.rawValue])
+                while let row = try vectorRows.next()?.copy() {
                     guard let vector = try Self.decodeEmbedding(row.decode(forColumn: "vector")), vector.contains(where: { $0 != 0 }) else { continue }
                     vectors[try row.decode(forColumn: "text_hash")] = vector
                 }
                 var failures: [String: String] = [:]
-                for row in try Row.fetchAll(db, sql: "SELECT text_hash, reason FROM action_embedding_failures WHERE epoch = ?", arguments: [epoch.rawValue]) {
+                let failureRows = try Row.fetchCursor(db, sql: "SELECT text_hash, reason FROM action_embedding_failures WHERE epoch = ?",
+                                                      arguments: [epoch.rawValue])
+                while let row = try failureRows.next()?.copy() {
                     failures[try row.decode(forColumn: "text_hash")] = try row.decode(forColumn: "reason")
                 }
                 return ActionEmbeddingIndex(epoch: epoch, revision: revision, vectors: vectors, failures: failures)

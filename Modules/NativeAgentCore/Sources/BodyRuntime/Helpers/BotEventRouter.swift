@@ -33,7 +33,7 @@ public struct BotEventRouter: Sendable {
     private func deliverChecked(_ event: BotIncomingEvent, scope: BotRunScope) async throws -> [UUID] {
         let definitions = try BotDefinitionStore(dataRoot: dataRoot).list()
         let matched = definitions.filter { bot in
-            guard !bot.paused, let trigger = bot.eventTrigger else { return false }
+            guard bot.automaticHold == nil, let trigger = bot.eventTrigger else { return false }
             return trigger.wants(event)
         }
         guard !matched.isEmpty else { return [] }

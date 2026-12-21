@@ -1,5 +1,6 @@
 import Foundation
-// Blueprint: | `TurnEngineError.swift` | Typed turn failures and their recovery evidence |
+import MindCore
+// Blueprint: | `TurnEngineError.swift` | Typed turn failures and their recovery evidence; `beforeWork` is the cause of a turn that stopped before anything was sent |
 
 
 public enum TurnEngineError: Error, LocalizedError {
@@ -11,10 +12,19 @@ public enum TurnEngineError: Error, LocalizedError {
     case streamCancelled(partial: String, underlying: Error)
     case turnPartFailed(String)
 
+    public var beforeWork: String? {
+        switch self {
+        case .personaLoadFailed, .contextLoadFailed: return errorDescription
+        default: return nil
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .personaLoadFailed(let e):
-            return "persona load failed: " + ((e as? LocalizedError)?.errorDescription ?? String(describing: e))
+            if case .underlying(let cause)? = e as? MemoryV2Error { return "I couldn't read my persona, so I did not answer: " + cause }
+            return "I couldn't read my persona, so I did not answer: "
+                + ((e as? LocalizedError)?.errorDescription ?? String(describing: e))
         case .contextLoadFailed(let e):
             return "I couldn't load my context for this reply: "
                 + ((e as? LocalizedError)?.errorDescription ?? String(describing: e))

@@ -71,7 +71,7 @@ extension NativeCognitionRuntime {
         await restoreProviderLifecycleEvidence()
         await finishOwedCarriedSettlements()
         await startPursuitRefresh()
-        await refreshOrganismBodySchema(reason: "bootstrap")
+        await refreshOrganismBodySchema()
         await persistOrganismContinuity(reason: "bootstrap")
         await rescheduleResidualRepairDeadline()
         await rescheduleCognitionMaintenanceDeadline()
@@ -122,6 +122,7 @@ extension NativeCognitionRuntime {
             sourceWakes.peopleObservation, sourceWakes.clockObservation, sourceWakes.careObservation]
         for producer in producers { producer?.cancel() }
         for producer in producers { await producer?.value }
+        await handLivedStories(closing: true)
         await eventReplayTask?.value
         await replayTask?.value
         settleRhythmForSleep()

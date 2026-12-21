@@ -39,11 +39,11 @@ struct InboxNotesCapsule: View {
                 }
             }
         }
-        .sheet(item: $selectedItem) { item in
+        .pageSheet(item: $selectedItem) { item in
             InboxItemDetailSheet(
                 item: item,
                 actionFlight: actionFlight,
-                onClose: { selectedItem = nil }
+                onClose: { if selectedItem?.id == item.id { selectedItem = nil } }
             )
             .presentationDetents([.medium, .large])
         }

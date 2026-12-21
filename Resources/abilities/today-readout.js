@@ -135,7 +135,7 @@ function run(input) {
     byJob.forEach((group,job)=>{
         if (group.length<2) { did.push(...group); return; }
         const failures=group.filter(n=>n.failure), others=group.filter(n=>!n.failure);
-        const result=row("delegation:"+job,"My delegated work: "+group.length+" notes"+(failures.length ? ", "+failures.length+" failed" : ""),"",
+        const result=row("delegation:"+job,"Work I handed off: "+group.length+" notes"+(failures.length ? ", "+failures.length+" failed" : ""),"",
             failures.concat(others).flatMap(n=>n.sources));
         result.failure=failures.length>0;
         did.push(result);
@@ -249,14 +249,14 @@ function face(input) {
             value:group.value || undefined,at:fold ? at(group.sources,true) : at([target.key]),
             tone,open:fold ? undefined : open(target.key),rows};
     });
-    for (const row of decision.omitted) earlier.push({id:"omitted:"+row.id,title:"Today row "+row.id+" omitted",
-        detail:row.sources.length ? "Missing facts: "+row.sources.join(", ")+"." : "No source.",tone:"quiet"});
+    for (const row of decision.omitted) earlier.push({id:"omitted:"+row.id,title:"Something I couldn't show",
+        detail:row.sources.length ? "What it was drawn from is missing: "+row.sources.join(", ")+"." : "It has nothing to be drawn from.",tone:"quiet"});
     const gaps=input.availability ? input.availability.unavailable.slice() : [];
     for (const [field,label] of [["moments","Memory"],["dream","Dream"],["nextDream","Dream schedule"],
         ["toward","Direction"],["thinking","Thinking"],["intentions","Intentions"]]) {
         const source=input[field];
         if (["unavailable","partial"].includes(source.state)) {
-            gaps.push(label+" source "+source.state+"."+(source.reason ? " "+source.reason : ""));
+            gaps.push(label+(source.state === "partial" ? " is only partly readable." : " can't be read right now.")+(source.reason ? " "+source.reason : ""));
         }
     }
     [...new Set(gaps)].forEach((title,i)=>earlier.push({id:"source-gap:"+i,title,tone:"quiet"}));

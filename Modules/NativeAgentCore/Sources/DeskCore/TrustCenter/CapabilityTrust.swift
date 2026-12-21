@@ -218,6 +218,8 @@ public struct CapabilityRecord: Codable, Sendable, Hashable, Identifiable {
     public var kind: String?
     public var status: String?
     public var description: String?
+    public var userTitle: String?
+    public var userLine: String?
     public var triggers: [String]?
     public var permissions: [String]?
     public var riskClass: String?
@@ -228,13 +230,14 @@ public struct CapabilityRecord: Codable, Sendable, Hashable, Identifiable {
 
     public init(
         id: String, sourceId: String? = nil, name: String? = nil,
-        kind: String? = nil, status: String? = nil, description: String? = nil,
+        kind: String? = nil, status: String? = nil, description: String? = nil, userTitle: String? = nil, userLine: String? = nil,
         triggers: [String]? = nil, permissions: [String]? = nil,
         riskClass: String? = nil, autoload: Bool? = nil,
         useCount: Int? = nil, lastUsedAt: String? = nil, updatedAt: String? = nil
     ) {
         self.id = id; self.sourceId = sourceId; self.name = name
         self.kind = kind; self.status = status; self.description = description
+        self.userTitle = userTitle; self.userLine = userLine
         self.triggers = triggers; self.permissions = permissions
         self.riskClass = riskClass; self.autoload = autoload
         self.useCount = useCount; self.lastUsedAt = lastUsedAt
@@ -246,7 +249,7 @@ public struct CapabilityRecord: Codable, Sendable, Hashable, Identifiable {
         self.init(
             id: try row.string("id"), sourceId: try row.optionalString("sourceId"), name: try row.optionalString("name"),
             kind: try row.string("kind"), status: try row.optionalString("status"), description: try row.optionalString("description"),
-            triggers: try row.optionalStrings("triggers"), permissions: try row.optionalStrings("permissions"),
+            userTitle: try row.optionalString("userTitle"), userLine: try row.optionalString("userLine"), triggers: try row.optionalStrings("triggers"), permissions: try row.optionalStrings("permissions"),
             riskClass: try row.optionalString("riskClass"), autoload: try row.optionalBool("autoload"),
             useCount: try row.optionalInt("useCount"),
             lastUsedAt: try row.optionalString("lastUsedAt"), updatedAt: try row.optionalString("updatedAt")
@@ -348,7 +351,7 @@ public actor CapabilityTrust {
 
 extension CapabilityRecord {
     public static func title(for capability: CapabilityRecord) -> String {
-        sentenceCase(rawTitle(for: capability))
+        capability.userTitle ?? sentenceCase(rawTitle(for: capability))
     }
 
     public static func displayRecords(_ records: [CapabilityRecord]) -> [CapabilityRecord] {
@@ -396,45 +399,7 @@ extension CapabilityRecord {
 
     private static func rawTitle(for capability: CapabilityRecord) -> String {
         if capability.sourceId == "mac.jxa" { return "Automate Mac apps with JavaScript" }
-        let name = (capability.name ?? capability.id)
-        guard capability.kind == "skill", !name.contains(" ") else { return name }
-        return name.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
-    }
-
-    public static func description(for capability: CapabilityRecord) -> String? {
-        if capability.kind == "tool" {
-            return capability.description.flatMap { $0.isEmpty ? nil : $0 } ?? "An additional tool I can use for your tasks."
-        }
-        guard let description = capability.description else { return nil }
-        return capability.kind == "skill" ? plainSkillLine(description) : description
-    }
-
-    public static func plainSkillLine(_ text: String) -> String {
-        let leadIns = ["use this skill when ", "use this whenever ", "use this when ", "use whenever ", "use when "]
-        func leadIn(_ sentence: String) -> String? {
-            leadIns.first { sentence.lowercased().hasPrefix($0) }
-        }
-        let sentences = text.components(separatedBy: ". ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard let first = sentences.first else { return text }
-        var line = first
-        if let lead = leadIn(first) {
-            if let plain = sentences.dropFirst().first(where: { !$0.isEmpty && leadIn($0) == nil }) {
-                line = plain
-            } else {
-                line = String(first.dropFirst(lead.count))
-                for (you, me) in [("you are ", "I'm "), ("you're ", "I'm "), ("you ", "I ")]
-                    where line.lowercased().hasPrefix(you) {
-                    line = me + line.dropFirst(you.count)
-                    for (later, mine) in [(" you are ", " I am "), (" you're ", " I'm "), (" your ", " my ")] {
-                        line = line.replacingOccurrences(of: later, with: mine)
-                    }
-                    break
-                }
-            }
-        }
-        line = line.replacing(/\bbots\b/, with: "helpers").replacing(/\bbot\b/, with: "helper")
-        if let first = line.first { line = String(first).uppercased() + line.dropFirst() }
-        return line.hasSuffix(".") || line.hasSuffix("!") || line.hasSuffix("?") ? line : line + "."
+        return capability.name ?? capability.id
     }
 
 }

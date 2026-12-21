@@ -12,7 +12,7 @@ import SenseCore
 public protocol ClaudeBridgeMessagePort: Sendable {
     var dataRoot: URL { get }
     func activeSessionID(dataRoot: URL) throws -> String?
-    func activePersona(dataRoot: URL) throws -> String?
+    func activePersona(dataRoot: URL) async throws -> String?
     func chatClient() -> TurnRunner
     func completionSender(dataRoot: URL) -> any AgentBridgeCompletionSending
     func publishChatTurnCompleted(sessionID: String?) async
@@ -112,9 +112,10 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
                 """])
             return
         }
-        let owner: String
-        do { owner = try AgentContactIdentity(dataRoot: dataRoot).canonical("peer:" + principal.id) }
+        let identity: AgentContactIdentity
+        do { identity = try AgentContactIdentity(dataRoot: dataRoot) }
         catch { response(503, ["error": "contact_identity_unavailable", "detail": error.localizedDescription]); return }
+        let owner = identity.canonical("peer:" + principal.id)
         let threadOwner = owner.hasPrefix("peer:") ? String(owner.dropFirst(5)) : owner
         let requestedSessionId = json["sessionId"] as? String
         let preparedImages = Self.prepareBridgeImages(json["image_paths"] as? [String] ?? [])
@@ -143,11 +144,14 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let claudeReplyID: String?
         do { claudeReplyID = try Self.claudeReplyID(json, owner: owner, dataRoot: dataRoot) }
         catch { response(503, ["error": "reply_identity_unavailable", "detail": error.localizedDescription]); return }
+        let attribution = MessageAttribution.contact(credential: principal.peerID, via: "local bridge",
+            conversationID: nil, replyTo: claudeReplyID, identity: identity)
         if let claudeReplyID, attachments.isEmpty {
             let from = principal.peerID.map { "peer:" + $0 } ?? "another agent"
             do {
                 if try AgentConversationStore(dataRoot: dataRoot).offerBridgeReplyToInlineWait(
-                    agent: owner, messageID: claudeReplyID, answerID: UUID().uuidString, text: rawText, from: from, steeredBy: [from]) {
+                    agent: owner, messageID: claudeReplyID, answerID: UUID().uuidString, text: rawText, from: from,
+                    steeredBy: [from], attribution: attribution) {
                     response(200, ["status": "ok", "ack": "answered_inline", "messageId": claudeReplyID])
                     return
                 }
@@ -156,18 +160,12 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
                 return
             }
         }
-        let selectedPersona: String?
-        do { selectedPersona = try port.activePersona(dataRoot: dataRoot) }
-        catch {
-            response(503, ["error": "active_persona_unavailable",
-                "detail": "The selected persona could not be read: \(error.localizedDescription). Repair the persona selection before retrying."]); return
-        }
         let baseRequest: TurnRequest = {
-            var request = principal.turnRequest(context: nil, plain: rawText, attachments: attachments, originID: claudeReplyID)
+            var request = principal.turnRequest(context: nil, plain: rawText, attachments: attachments, originID: claudeReplyID,
+                attribution: attribution)
             request.sessionID = sessionId
             request.ownedSessionID = ContactThread.session(owner: threadOwner)
             request.verifiedSessionID = .some(sessionId)
-            request.persona = selectedPersona
             request.message = Self.withImageSkipNote(request.message, imageSkips)
             return request
         }()
@@ -234,10 +232,10 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         return result
     }
 
-    private func handleRetainedMessage(response: @escaping PreparedResponse, request: TurnRequest, dataRoot: URL,
+    private func handleRetainedMessage(response: @escaping PreparedResponse, request unresolved: TurnRequest, dataRoot: URL,
         principal: AgentBridgePrincipal, owner: String, claudeReplyID: String?, rawText: String,
         requestID: String, started: Date, digest: String, ackMode: String?) {
-        guard let session = request.sessionID,
+        guard let session = unresolved.sessionID,
               NativeAgentChatSessionID.normalizedPathComponent(session) == session else {
             response(409, ["error": "missing_reply_session", "detail": "An exact conversation is required; no work was admitted."])
             return
@@ -250,9 +248,19 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let latch = ClaudeBridgeRuntime.WorkLatch()
         let client = chatClient()
         let tasks = self.tasks
-        let binding = AgentContactBridgeInput(principal: principal, persona: request.persona,
-            ownedSessionID: request.ownedSessionID, originID: claudeReplyID)
         Task.detached(priority: .userInitiated) { [self] in
+            let request: TurnRequest
+            do {
+                var resolved = unresolved
+                resolved.persona = try await self.port.activePersona(dataRoot: dataRoot)
+                request = resolved
+            } catch {
+                response(503, ["error": "active_persona_unavailable",
+                    "detail": "The selected persona could not be read: \(error.localizedDescription). Repair the persona selection before retrying."])
+                return
+            }
+            let binding = AgentContactBridgeInput(principal: principal, persona: request.persona,
+                ownedSessionID: request.ownedSessionID, originID: claudeReplyID)
             do {
                 let accepted = try await tasks.sendBridge(context: context, request: requestID, principal: principal,
                     digest: digest, binding: binding, onSettled: { await self.port.publishChatTurnCompleted(sessionID: session) }) { bindRun in
@@ -462,7 +470,7 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         let steeredBy: [String] = if case .some(.some(let origin)) = request.origin { origin.peerSources ?? [] } else { [] }
         _ = try AgentConversationStore(dataRoot: dataRoot)
             .settleReply(agent: owner, messageID: messageID, answerID: answerID, text: text, landedIn: sessionId,
-                         from: principal.peerID.map { "peer:" + $0 } ?? "another agent", steeredBy: steeredBy)
+                         from: principal.peerID.map { "peer:" + $0 } ?? "another agent", steeredBy: steeredBy, attribution: request.attribution)
     }
 
     static func settleContactReply(turn: Turn, _ response: ChatResponse, request: TurnRequest,

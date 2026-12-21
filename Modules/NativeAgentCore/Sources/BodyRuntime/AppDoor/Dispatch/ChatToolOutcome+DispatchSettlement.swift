@@ -49,7 +49,8 @@ extension ChatToolOutcome {
         let allCodes: [String] = suppliedCodes + domainCodes
         let namedCode: String? = allCodes.first { !genericCodes.contains($0) }
         let anyCode: String? = suppliedCodes.first ?? domainCodes.first
-        let code: String = ownReason ?? namedCode ?? anyCode ?? "tool_failed"
+        let namedStatus: String? = text("status").flatMap { isCode($0) && !genericCodes.contains($0) ? $0 : nil }
+        let code: String = ownReason ?? namedCode ?? namedStatus ?? anyCode ?? "tool_failed"
         let candidates = ["message", "spoken", "text", "detail", "summary", "output", "error", "content", "result", "fix", "recovery_hint",
             "hint"].flatMap { explanations(object[$0]) }
         let exit = [object["exit_code"], object["exitCode"]].lazy.compactMap { value -> Int? in

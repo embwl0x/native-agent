@@ -19,15 +19,24 @@ package enum ProviderToolResultPage {
         }
     }
 
-    private static func parseJSON(_ data: Data) -> JSONValue? {
-        do { return try JSONValue.parse(data) } catch { return nil }
+    struct Source: Sendable {
+        fileprivate let content: String
+        let parsed: JSONValue?
+
+        init(_ content: String) {
+            self.content = content
+            parsed = try? JSONValue.parse(Data(content.utf8))
+        }
     }
 
-    private static func redact(_ content: String) throws -> (redacted: String, serialized: String, rawParsed: JSONValue?, redactedValue: JSONValue?) {
-        let rawParsed = parseJSON(Data(content.utf8))
-        let redactedValue = rawParsed.map { TurnTraceRedactor.redactValue($0) }
-        let serialized = try redactedValue?.serialize(pretty: false) ?? content
-        return (ChatSecretRedactor.redactText(serialized), serialized, rawParsed, redactedValue)
+    private static func redact(_ source: Source) throws -> (redacted: String, serialized: String, redactedValue: JSONValue?) {
+        let redactedValue = source.parsed.map { TurnTraceRedactor.redactValue($0) }
+        let serialized = try redactedValue?.serialize(pretty: false) ?? source.content
+        return (ChatSecretRedactor.redactText(serialized), serialized, redactedValue)
+    }
+
+    package static func redactedText(_ content: String) throws -> String {
+        try redact(Source(content)).redacted
     }
 
     package struct View: Sendable {
@@ -47,15 +56,23 @@ package enum ProviderToolResultPage {
         includeSections: Bool = true,
         batchActions: [JSONValue]? = nil
     ) async -> View {
+        await project(toolName: toolName, source: Source(content), dataRoot: dataRoot, turn: turn,
+            originalResultClass: originalResultClass, appDoor: appDoor, inlineLimit: inlineLimit,
+            includeSections: includeSections, batchActions: batchActions)
+    }
+
+    static func project(toolName: String, source: Source, dataRoot: URL?, turn: Turn,
+                        originalResultClass: ChatToolOutcome.ExactResultClass, appDoor: Bool,
+                        inlineLimit: Int, includeSections: Bool, batchActions: [JSONValue]? = nil) async -> View {
         var recovery: JSONValue?
         do {
-            let redaction = try redact(content)
+            let redaction = try redact(source)
             let content = redaction.redacted
             guard content.utf8.count > inlineLimit else { return View(content: content, recovery: nil, failed: false) }
             guard let dataRoot else { throw ToolFailureError("The engine's result storage root is unavailable.", effects: .unknown) }
             let parsed = content == redaction.serialized
                 ? redaction.redactedValue
-                : (redaction.rawParsed == nil ? nil : parseJSON(Data(content.utf8)))
+                : (source.parsed == nil ? nil : Source(content).parsed)
             let body = RedactedBody(content: content, parsed: parsed)
             let receipt = try await ProviderToolResultRecoveryStore.shared.store(
                 redacted: body, toolName: toolName, dataRoot: dataRoot, conversation: ProviderToolResultRecoveryStore.resultOwner(turn: turn),
@@ -87,6 +104,10 @@ package enum ProviderToolResultPage {
             if case .object(let receipt)? = parsed {
                 metadata["repeat"] = receipt["repeat"]
                 metadata["repeat_note"] = receipt["repeat_note"]
+                if includeSections, toolName == "app", receipt["calls"]?.arrayValue != nil,
+                   case .array(let notes)? = receipt["observations"] {
+                    metadata["observations"] = .array(notes)
+                }
             }
             var fields = reference.merging(metadata) { _, field in field }
             if includeSections {
@@ -102,14 +123,23 @@ package enum ProviderToolResultPage {
                 }
                 let result = await ProviderToolResultRecoveryStore.shared.page(
                     handle: receipt.handle, page: 0, dataRoot: dataRoot, turn: turn, query: "",
-                    pages: ProviderToolResultRecoveryStore.usualSectionPages, textPreviews: receipt.textPreviews,
-                    overview: overview, providerReply: overview == nil ? nil : providerReply)
+                    pages: ProviderToolResultRecoveryStore.usualSectionPages, includeTextPreviews: true,
+                    overview: overview, providerReply: overview == nil && metadata["observations"] == nil ? nil : providerReply)
                 guard case .object(let page) = result, ToolResult(result).said("completed") else {
                     return View(content: try result.serialize(pretty: false), recovery: recovery, failed: true)
                 }
                 fields = providerReply(page)
             }
             var projected = try JSONValue.object(fields).serialize(pretty: false)
+            if projected.utf8.count > defaultMaxUTF8Bytes, metadata["observations"] != nil {
+                var index = reference.merging(metadata) { _, field in field }
+                projected = try JSONValue.object(index).serialize(pretty: false)
+                if projected.utf8.count > defaultMaxUTF8Bytes {
+                    index["observations"] = nil
+                    index["observation_index"] = .string("Read this result_handle with select set to observations, or page the receipt.")
+                    projected = try JSONValue.object(index).serialize(pretty: false)
+                }
+            }
             if projected.utf8.count > defaultMaxUTF8Bytes, var steps = fields["steps"]?.arrayValue {
                 var excess = projected.utf8.count - defaultMaxUTF8Bytes
                 for key in ["first_item", "summary", "liveItemCount", "count", "has_more", "action"] where excess > 0 {

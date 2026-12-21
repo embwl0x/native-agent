@@ -38,7 +38,7 @@ private struct PersonalityFaceDestinationModifier: ViewModifier {
             if offscreen, let drawnDestination, drawnDestination != "personality" {
                 detail(drawnDestination).frame(width: 780, height: 680)
             } else {
-                content.sheet(isPresented: isPresented) { detail(destination) }
+                content.pageSheet(isPresented: isPresented) { detail(destination) }
             }
         }
     }
@@ -47,14 +47,13 @@ private struct PersonalityFaceDestinationModifier: ViewModifier {
         PageSheetHost(title: ShellRailTab.personality.first { $0.key == key }?.title ?? "Personality",
                       onDone: { ShellRailTabStore.shared.set("personality", for: .personality) }) {
             destinationView(key)
-                .padding(NativeAgentSpacing.xl)
         }
     }
 
     @ViewBuilder private func destinationView(_ key: String) -> some View {
         switch key {
         case "documents": PersonalityEditor()
-        case "dreams": DreamsView()
+        case "dreams": DreamsView().padding(NativeAgentSpacing.xl)
         default: NativeEmptyState(title: "I can't open that part of Personality", detail: "Choose Done and pick it again.")
         }
     }

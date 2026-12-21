@@ -4,7 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 import SenseCore
-// Blueprint: | `ProvidersFacade.swift` | One checked root-specific settings/catalog owner across surfaces |
+// Blueprint: | `ProvidersFacade.swift` | Publish checked session controls and observed usage when routing, helper settings or the provider receipt changes |
 
 @MainActor
 public final class ProvidersFacade {
@@ -25,7 +25,7 @@ public final class ProvidersFacade {
     private var faceDeliveries: [UUID: FaceDeliveryReceipt] = [:]
     public func observeSession(_ sessionID: String) async {
         var paths = ["providers/surfaces.json", "providers/active.json", "providers",
-                     "chat/messages/\(sessionID).jsonl", "chat/session_state/\(sessionID)/provider_usage.json"]
+                     "chat/session_state/\(sessionID)/provider_usage.json"]
         if let id = BotDefinition.id(forSession: sessionID) {
             paths.append("bots/definitions/\(id.uuidString).json")
         }
@@ -41,7 +41,10 @@ public final class ProvidersFacade {
     public func refreshSession(_ sessionID: String) async -> ProviderSessionPresentation {
         let read = sessionReads[sessionID] ?? LatestRead()
         sessionReads[sessionID] = read
-        return await read.read({ await self.readSession(sessionID) }, publish: { faceChanges.yield(.session(sessionID, $0)) })
+        let menu = ComposerMenuInputs(settings)
+        return await read.read({ await self.readSession(sessionID, menu: menu) }, publish: {
+            faceChanges.yield(.session(sessionID, $0, preparedWith: menu))
+        })
     }
 
     public func deliverFaces() async throws {
@@ -53,32 +56,39 @@ public final class ProvidersFacade {
         try await receipt.wait()
     }
 
-    @concurrent private nonisolated func readSession(_ sessionID: String) async -> ProviderSessionPresentation {
-        let settings = await self.settings
-        let contract = await BotChatContract.checked(sessionID, dataRoot: dataRoot)
-        var choice = contract?.choice
+    @concurrent nonisolated func sessionSelection(_ sessionID: String) async
+        -> (contract: ProviderHelperPresentation?, choice: ProviderTurnChoice?, error: String?) {
+        if let helper = await BotChatContract.checked(sessionID, dataRoot: dataRoot) {
+            return (.init(name: helper.name, model: helper.model), helper.choice, helper.modelChoiceProblem)
+        }
         do {
-            if contract == nil {
-                let routing = try await self.routing.checkedRoutingSnapshot()
-                choice = routing.preferences["chat"].map {
-                    ProviderTurnChoice(provider: routing.activeProviders["chat"] ?? "", model: $0.model,
-                                       reasoningEffort: $0.reasoningEffort, fast: $0.serviceTier == "priority")
-                }
+            let routing = try await self.routing.checkedRoutingSnapshot()
+            let choice = routing.preferences["chat"].map {
+                ProviderTurnChoice(provider: routing.activeProviders["chat"] ?? "", model: $0.model,
+                                   reasoningEffort: $0.reasoningEffort, fast: $0.serviceTier == "priority")
             }
-            let context: SessionContextStatus?
-            if !sessionID.isEmpty, contract == nil, let choice {
-                context = try await RuntimeReadouts.getSessionContext(sessionId: sessionID,
-                    model: choice.model, providerID: choice.provider, dataRoot: dataRoot)
-            } else { context = nil }
-            return ProviderSessionPresentation(controls: .init(contract: contract.map { .init(name: $0.name, model: $0.model) },
-                choice: choice, providerGroups: [], models: [:]), context: context,
-                error: contract?.modelChoiceProblem).prepared(settings: settings)
+            return (nil, choice, nil)
         } catch {
-            return ProviderSessionPresentation(controls: .init(contract: contract.map { .init(name: $0.name, model: $0.model) },
-                choice: choice, providerGroups: [], models: [:]), context: nil,
-                error: error.localizedDescription).prepared(settings: settings)
+            return (nil, nil, error.localizedDescription)
         }
     }
+
+    @concurrent private nonisolated func readSession(_ sessionID: String, menu: ComposerMenuInputs) async -> ProviderSessionPresentation {
+        let selection = await sessionSelection(sessionID)
+        var context: SessionContextStatus?
+        var issue = selection.error
+        if !sessionID.isEmpty, selection.contract == nil, let choice = selection.choice {
+            do {
+                context = try RuntimeReadouts.getSessionContext(sessionId: sessionID,
+                    model: choice.model, providerID: choice.provider, dataRoot: dataRoot)
+            } catch {
+                issue = error.localizedDescription
+            }
+        }
+        return ProviderSessionPresentation(controls: .init(contract: selection.contract, choice: selection.choice,
+            providerGroups: [], models: [:]), context: context, error: issue).prepared(with: menu)
+    }
+
     func retireSessionReads() {
         for read in sessionReads.values { read.write {} }
         faceChanges.yield(.retireSessions)

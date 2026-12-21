@@ -120,18 +120,20 @@ public enum ApprovalChatCards {
         let path = dataRoot.appendingPathComponent("chat/messages", isDirectory: true)
             .appendingPathComponent("\(sessionID).jsonl")
         try await ContactThread.append(row, to: path, uniqueRunID: uniqueRunID)
-        await publishTranscriptChanges(sessionIDs: [sessionID], dataRoot: dataRoot)
+        await publishTranscriptChanges(sessionID: sessionID, dataRoot: dataRoot)
     }
 
-    static func publishTranscriptChanges(sessionIDs: Set<String>, dataRoot: URL) async {
+    static func publishTranscriptChanges(sessionID: String, mirrorID: String? = nil, dataRoot: URL) async {
         do {
-            try await ChatSessionIndexFile.recordProjectionChanges(
-                sessionIDs: sessionIDs, dataRoot: dataRoot)
+            try await ChatSessionIndexFile.recordTranscriptRewrite(sessionID: sessionID, mirrorID: mirrorID, dataRoot: dataRoot) { path in
+                if let read = DurableFiles.cachedJSONL(path, at: ContactThread.regularFileRevision(at: path)) { return read.rows.count }
+                return try ChatTranscriptLineCountCache.shared.count(at: path, recount: TurnRunner.countJSONLLines(at:))
+            }
         } catch {
             nativeLog("[approval-chat-card] transcript generation bump failed: %@", error.localizedDescription)
         }
-        for sessionID in sessionIDs {
-            NotificationCenter.default.post(ChatTranscriptDidChange(sessionID: sessionID), subject: sessionID as NSString)
+        for id in Set([sessionID, mirrorID].compactMap { $0 }) {
+            NotificationCenter.default.post(ChatTranscriptDidChange(sessionID: id), subject: id as NSString)
         }
     }
 }

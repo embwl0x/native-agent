@@ -2,7 +2,7 @@ import Foundation
 // Blueprint: | `LLMMessageStreamEvent.swift` | Provider stream events and tool boundary reasons |
 
 public enum LLMToolBoundaryReason: String, Sendable, Equatable {
-    case repeatedBlock, repeatedAction, fabricatedResult, postCallProse, outputLimit, incompleteCall, interrupted
+    case fabricatedResult, outputLimit, interrupted
     case refusal
 
     public init?(stopReason: String?) {

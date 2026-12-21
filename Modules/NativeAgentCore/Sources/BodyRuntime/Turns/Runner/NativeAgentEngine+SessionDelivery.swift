@@ -26,7 +26,7 @@ extension NativeAgentEngine {
                 return try await loop.sessionDelivery(context)
             case "chat":
                 let reply = await MacSessionReply(turns: turns, transcripts: transcripts, sessionID: context.sessionID, runID: context.runID)
-                return .init(progress: { await reply.receive($0) }, finish: { await reply.finish() })
+                return .init(progress: { await reply.receive($0) }, finish: { _ in await reply.finish() })
             default: return nil
             }
         }

@@ -6,15 +6,13 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import Dispatch
-// Blueprint: | `AppActions+KeptParts.swift` | Bounded kept-part glance and retained run evidence |
+// Blueprint: | `AppActions+KeptParts.swift` | The turn's matched abilities and run evidence, or a bounded preview ordered by failure and recent use |
 
 extension AppActions {
-    @concurrent static func parts(_ message: String, pages: PartFaces?, dataRoot: URL, turn: Turn?) async -> PreparedWorkspaceGlance {
+    @concurrent static func parts(_ message: String?, pages: PartFaces?, dataRoot: URL, turn: Turn?) async -> PreparedWorkspaceGlance {
         guard let pages else { return PreparedWorkspaceGlance("Your own parts could not be read: the app door has not started.") }
-        let index: [String: QuietToolPage]
         do {
-            let descriptions = [.inbox] + QuietToolPage.all + (try await pages.authoredPageDescriptions())
-            index = Dictionary(descriptions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            _ = try await pages.authoredPageDescriptions()
         } catch {
             return PreparedWorkspaceGlance("Parts could not be ranked: " + error.localizedDescription)
         }
@@ -38,71 +36,74 @@ extension AppActions {
             let store = AbilityStore(dataRoot: dataRoot)
             let catalog = try store.catalog()
             let states = catalog.states
-            let recent = Dictionary(uniqueKeysWithValues: states.compactMap { id, state in usedAt(state).map { (id, $0) } })
             let files = Dictionary(uniqueKeysWithValues: catalog.files.filter { $0.kind == .part }.map { ($0.id, $0) })
             let own = callable.filter { _, action in
                 guard let file = files[action.tool] else { return true }
                 return !AbilityStore.isSeed(file)
             }
-            let clock = DateFormatter()
-            clock.locale = Locale(identifier: "en_US_POSIX"); clock.dateFormat = "h:mm a"
-            let lastRuns = Dictionary(uniqueKeysWithValues: files.values.compactMap { file in
-                lastRunNote(file, state: states[file.id], store: store, clock: clock).map { (file.id, $0) }
-            })
             func onItsOwn(_ action: AppAction) -> Bool {
                 guard let file = files[action.tool] else { return false }
                 return !(file.metadata["wake"]?.arrayValue ?? []).isEmpty
             }
-            let rows = own.enumerated().filter { !onItsOwn($0.element.1) }
+            let rows = own.filter { !onItsOwn($0.1) }
             let autonomous = own.count - rows.count
             measured("states_kept")
-            let rankedActions: [AppAction]
-            if rows.count > 1 && !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let memory = MemoryStore.resolvedOwner(dataRoot: dataRoot)
-                let ranking = try await ranked(message, pages: index, dataRoot: dataRoot, memory: memory, inventory: snapshot, turn: turn)
-                rankedActions = ranking.actions
-            } else {
-                rankedActions = []
-            }
-            measured("ranking")
-            let rank = Dictionary(rankedActions.compactMap(call).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-            let ordered = rows.sorted {
-                let left = $0.element, right = $1.element
-                let leftRank = rank[left.0] ?? .max, rightRank = rank[right.0] ?? .max
-                if leftRank != rightRank { return leftRank < rightRank }
-                if leftRank == .max {
-                    let leftFailed = lastRuns[left.1.tool]?.failed == true, rightFailed = lastRuns[right.1.tool]?.failed == true
-                    if leftFailed != rightFailed { return leftFailed }
-                    let leftUsed = recent[left.1.tool] ?? .distantPast
-                    let rightUsed = recent[right.1.tool] ?? .distantPast
-                    if leftUsed != rightUsed { return leftUsed > rightUsed }
+            let preview = message == nil
+            let namedIDs = named(message ?? "")
+            let excluded = Set(rows.map { "-" + $0.0.lowercased() }).intersection(namedIDs)
+            let clock = DateFormatter()
+            clock.locale = Locale(identifier: "en_US_POSIX"); clock.dateFormat = "h:mm a"
+            let lastRuns = Dictionary(uniqueKeysWithValues: Set(rows.map { $0.1.tool }).compactMap { id in
+                files[id].flatMap { file in lastRunNote(file, state: states[id], store: store, clock: clock) }.map { (id, $0) }
+            })
+            let entries = rows.enumerated().compactMap { offset, row -> (
+                offset: Int, id: String, named: Bool, evidence: Bool, failed: Bool, used: Date,
+                heading: String, tool: String, detail: String
+            )? in
+                let (id, action) = row
+                guard !excluded.contains("-" + id.lowercased()) else { return nil }
+                let isNamed = namedIDs.contains(id.lowercased()) || namedIDs.contains(action.tool.lowercased())
+                let description = firstSentence(action.schema?.description ?? action.label)
+                let state = states[action.tool]
+                var heading = "- " + (lineForm(action) ?? id)
+                if case .int(let count)? = state?.objectValue?["useCount"] {
+                    if count == 0 { heading += ", never used" }
+                    if count == 1 { heading += ", used once" }
                 }
-                return $0.offset < $1.offset
-            }.map(\.element)
-            func line(_ call: String, _ action: AppAction, reads: Bool) -> String {
-                var used = ""
-                if case .int(let count)? = states[action.tool]?.objectValue?["useCount"] {
-                    if count == 0 { used = ", never used" }
-                    if count == 1 { used = ", used once" }
-                }
-                let lastRun = lastRuns[action.tool].map { ", " + $0.text } ?? ""
-                let form = lineForm(action) ?? call
-                return "- " + form + used + (reads ? " (read: ability.read " + action.tool + ")" : "")
-                    + lastRun + " — " + partDescription(firstSentence(action.schema?.description ?? action.label))
+                let lastRun = lastRuns[action.tool]
+                let detail = (lastRun.map { ", " + $0.text } ?? "") + " — " + partDescription(description)
+                return (offset, id, isNamed, lastRun != nil, lastRun?.failed == true,
+                    preview ? usedAt(state) ?? .distantPast : .distantPast, heading, action.tool, detail)
             }
-            let entries = ordered.map { (id: $0.0, evidence: lastRuns[$0.1.tool] != nil,
-                withRead: line($0.0, $0.1, reads: true), plain: line($0.0, $0.1, reads: false)) }
             let autonomousLine = autonomous > 0 ? "\n+\(autonomous) run on their own (find)" : ""
             measured("prepare")
-            return PreparedWorkspaceGlance(rendering: { named in
-                let kept = entries.filter { $0.evidence || !named.contains($0.id) }
-                guard !kept.isEmpty || !autonomousLine.isEmpty else { return "" }
-                var text = "My abilities, best matches first, then failed and recent:"
-                let reads = kept.reduce(text.count + autonomousLine.count) { $0 + 1 + $1.withRead.count } <= 900
-                let lines = kept.map { reads ? $0.withRead : $0.plain }
-                for (count, line) in lines.enumerated() {
-                    let more = count + 1 < lines.count ? "\n+\(lines.count - count - 1) more (find)" : ""
-                    if text.count + 1 + line.count + autonomousLine.count + more.count > 900 { text += "\n+\(lines.count - count) more (find)"; break }
+            return PreparedWorkspaceGlance(rendering: { named, matches in
+                let rank = Dictionary(matches.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+                let kept = entries.filter {
+                    (preview || $0.named || rank[$0.id] != nil) && ($0.evidence || !named.contains($0.id))
+                }.sorted {
+                    if preview {
+                        if $0.failed != $1.failed { return $0.failed }
+                        if $0.used != $1.used { return $0.used > $1.used }
+                    } else {
+                        if $0.named != $1.named { return $0.named }
+                        let left = rank[$0.id] ?? Int.max, right = rank[$1.id] ?? Int.max
+                        if left != right { return left < right }
+                    }
+                    return $0.offset < $1.offset
+                }
+                guard !kept.isEmpty || (preview && !autonomousLine.isEmpty) else { return "" }
+                var text = preview ? "My abilities, best matches first, then failed and recent:" : "My abilities for this turn:"
+                let readPrefix = " (read: ability.read "
+                var remaining = 900 - text.count - autonomousLine.count
+                let reads = kept.allSatisfy {
+                    remaining -= 1 + $0.heading.count + readPrefix.count + $0.tool.count + 1 + $0.detail.count
+                    return remaining >= 0
+                }
+                for (count, entry) in kept.enumerated() {
+                    let line = entry.heading + (reads ? readPrefix + entry.tool + ")" : "") + entry.detail
+                    let more = count + 1 < kept.count ? "\n+\(kept.count - count - 1) more (find)" : ""
+                    if text.count + 1 + line.count + autonomousLine.count + more.count > 900 { text += "\n+\(kept.count - count) more (find)"; break }
                     text += "\n" + line
                 }
                 return text + autonomousLine
@@ -133,8 +134,8 @@ extension AppActions {
 
     private static func lastRunNote(_ file: AbilityStore.File, state: JSONValue?, store: AbilityStore, clock: DateFormatter)
         -> (text: String, failed: Bool)? {
-        guard let row = state?.objectValue, let version = store.identity(file), row["lastRunVersion"] == .string(version),
-              let last = row["lastRun"]?.objectValue else { return nil }
+        guard let row = state?.objectValue, let last = row["lastRun"]?.objectValue,
+              let version = store.identity(file), row["lastRunVersion"] == .string(version) else { return nil }
         let outcome = AbilityStore.retainedRunOutcome(last)
         guard outcome != "ok" else { return nil }
         let fault = last["error"]?.objectValue ?? last["stopped"]?.objectValue ?? last

@@ -85,6 +85,7 @@ public enum AgentHostConnection {
         let folder = try workspaceFolder(row: row, workspace: workspace ?? named?.hostWorkspace)
         if folder != named?.hostWorkspace { named = nil }
         if let folder { row.configPath = folder + "/" + row.configPath }
+        if row.isCodexBridge { _ = AgentHostRow.refreshInstallations(only: row.id) }
         if let failure = row.installation.failure { throw failure }
         guard row.isInstalled else { throw Refusal.notInstalled(row.installationCheck) }
         guard let command = AgentHostDirectory.linkCommandPath() else { throw Refusal.linkCommandMissing }
@@ -190,14 +191,48 @@ public enum AgentHostConnection {
             to revoke its messaging key.
             """
         }
+        let sessions = row.isCodexBridge ? """
+            \nThis includes finding and reading local Codex chats and starting or continuing work on request. \
+            Queueing or stopping work in Codex itself also requires Full Mac and contact elevation.
+            """ : row.isClaudeCodeLine ? """
+            \nThis includes finding and reading local Claude Code sessions and starting or continuing work on request. \
+            Sending a message into an open Claude Code session also requires Full Mac and contact elevation.
+            """ : ""
+        let preservation = row.isClaudeCodeLine ? "Your other settings will be preserved." : "Existing settings will be preserved."
+        let disclosure = row.isClaudeCodeLine ? "\n" + claudeInboundDisclosure(row) : ""
         return """
-        Connect \(row.displayName) to \(appName)?
-        I'll add a messaging connection to \(row.displayName)'s settings so we can exchange messages on this Mac. Existing settings will be preserved.
+        Connect \(row.displayName) to \(appName)?\(disclosure)
+        I'll add a messaging connection to \(row.displayName)'s settings so we can exchange messages on this Mac. \(preservation)
         Changes: \(AgentHostDirectory.changesLine(row: row, command: proposal.command))\(messagingPermissionsLine(row, agentName: agentName))
-        Access: \(AgentHostDirectory.accessSummary)
+        Access: \(AgentHostDirectory.accessSummary)\(sessions)
         Restart: \(row.restartNote)\(Self.probeLine(proposal))
         You can disconnect later. This does not open access from the network.
         """
+    }
+
+    private static let claudeInboundDisclosurePrefix = "Connecting also turns on Claude Code's setting to accept messages from other sessions on this Mac"
+    private static let claudeInboundUnavailable = "The Claude Code recipe needs a valid messagingPermissionsPath to turn on crossSessionInbound."
+
+    static func claudeInboundDisclosure(_ row: AgentHostRow) -> String {
+        guard let path = claudeInboundPath(row) else { return claudeInboundUnavailable }
+        let shownPath = row.messagingPermissionsPath == "~/.claude/settings.json" ? "~/.claude/settings.json" : path
+        return """
+            \(claudeInboundDisclosurePrefix) (crossSessionInbound in \(shownPath)), which applies to every Claude Code session on this Mac, \
+            and disconnecting restores the previous setting if the agent changed it and it still has the value the agent wrote.
+            """
+    }
+
+    static func disclosedClaudeInbound(in reason: String) -> String? {
+        let lines = reason.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count > 1, lines[0].hasPrefix("Connect ") else { return nil }
+        let sentence = String(lines[1])
+        return sentence.hasPrefix(claudeInboundDisclosurePrefix) || sentence == claudeInboundUnavailable ? sentence : nil
+    }
+
+    private static func claudeInboundPath(_ row: AgentHostRow) -> String? {
+        guard let path = row.messagingPermissionsPath.map(AgentHostDirectory.expand), path.hasPrefix("/"),
+              !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return path
     }
 
     private static func messagingPermissionsLine(_ row: AgentHostRow, agentName: String) -> String {
@@ -245,8 +280,8 @@ public enum AgentHostConnection {
     }
 
 
-    public static func connect(proposal: Proposal, store: AgentPeerStore, grokConversationLabel: String? = nil) throws
-        -> (contact: AgentPeerContact, outcome: AgentHostConfigWriter.Outcome, permissionsChanged: Bool) {
+    public static func connect(proposal: Proposal, store: AgentPeerStore, grokConversationLabel: String? = nil, claudeInboundApproved: Bool = false) throws
+        -> (contact: AgentPeerContact, outcome: AgentHostConfigWriter.Outcome, permissionsChanged: Bool, claudeInbound: Result<Bool, any Error>?) {
         let configuration = AgentHostConfigWriter.Operation()
         return try CredentialFileLock.withLock(configurationLock(row: proposal.row, store: store)) {
             let expectedID = proposal.existing?.id
@@ -255,12 +290,20 @@ public enum AgentHostConnection {
                 if let existing = proposal.existing { return $0.endpoint == existing.endpoint && $0.id == existing.id }
                 return AgentPeerStore.hostRowID($0.endpoint) == proposal.row.id && $0.hostWorkspace == proposal.workspace
             }
+            func enableClaudeInbound(_ contact: AgentPeerContact) -> Result<Bool, any Error>? {
+                guard proposal.row.isClaudeCodeLine else { return nil }
+                if claudeInboundPath(proposal.row) == nil { return .failure(AgentCommunicationError.invalid(claudeInboundUnavailable)) }
+                guard claudeInboundApproved else { return nil }
+                return Result {
+                    try ensureMessagingPermissions(configuration: configuration, contact: contact, store: store, claudeInboundRow: proposal.row)
+                }
+            }
             if proposal.row.format == .shellEnvironment, let peerID = proposal.existing?.id ?? expectedID {
                 try checkEnvironmentDisconnect(row: proposal.row, peerID: peerID, store: store)
             }
             if proposal.row.route == .grokBot {
                 if let existing = proposal.existing {
-                    guard let grokConversationLabel else { return (existing, .init(path: "", backupPath: nil, removed: false), false) }
+                    guard let grokConversationLabel else { return (existing, .init(path: "", backupPath: nil, removed: false), false, nil) }
                     guard existing.grokConversation == nil else {
                         throw AgentCommunicationError.invalid("""
                             The routine request already went to a Bot, so the Bot cannot be changed here. Disconnect Grok Bot (disconnect true, name \
@@ -279,7 +322,7 @@ public enum AgentHostConnection {
                             have gone out yet
                             """)
                     }
-                    return (selected, .init(path: "", backupPath: nil, removed: false), false)
+                    return (selected, .init(path: "", backupPath: nil, removed: false), false, nil)
                 }
                 var contact = AgentPeerContact(id: proposal.contactID, name: proposal.row.displayName,
                     endpoint: URL(string: "grok://grok-bot")!, transport: .grokBot)
@@ -299,7 +342,7 @@ public enum AgentHostConnection {
                     try? AgentPeerCredentials.delete(peerID: contact.id)
                     throw error
                 }
-                return (contact, .init(path: "", backupPath: nil, removed: false), false)
+                return (contact, .init(path: "", backupPath: nil, removed: false), false, nil)
             }
             if proposal.row.acp != nil {
                 guard proposal.executable?.isCurrent == true,
@@ -325,7 +368,7 @@ public enum AgentHostConnection {
                         .moveRoute(from: previous, to: contact)
                     _ = try store.remove(contact.id)
                     contact = try store.upsert(contact, resetProof: true)
-                    return (contact, AgentHostConfigWriter.Outcome(path: "", backupPath: nil, removed: false), false)
+                    return (contact, AgentHostConfigWriter.Outcome(path: "", backupPath: nil, removed: false), false, nil)
                 }
                 if var contact = proposal.existing {
                     let saved = try AgentPeerCredentials.read(peerID: contact.id)
@@ -335,7 +378,7 @@ public enum AgentHostConnection {
                     contact.credentialKey = AgentPeerContact.credentialKey(for: contact.id)
                     contact = try store.upsert(contact, resetProof: true)
                     if saved == nil { try AgentPeerCredentials.write(try mintKey(), peerID: contact.id) }
-                    return (contact, AgentHostConfigWriter.Outcome(path: "", backupPath: nil, removed: false), false)
+                    return (contact, AgentHostConfigWriter.Outcome(path: "", backupPath: nil, removed: false), false, nil)
                 }
             } else if var contact = proposal.existing {
                 let saved = try AgentPeerCredentials.read(peerID: contact.id)
@@ -351,11 +394,13 @@ public enum AgentHostConnection {
                     let outcome = try writeEntry(configuration: .init(repairingPeer: contact.id), proposal, secret: secret, store: store)
                     if saved != nil, outcome.backupPath != nil { contact = try store.upsert(contact, resetProof: true) }
                     if ChatGPTDotIPCTransport.owns(contact) { ChatGPTDotIPCTransport.reconnectMac(dataRoot: store.dataRoot) }
-                    return (contact, outcome, permissionsChanged)
+                    return (contact, outcome, permissionsChanged, enableClaudeInbound(contact))
                 }
                 catch {
                     if saved == nil { try AgentPeerCredentials.delete(peerID: contact.id) }
-                    if permissionsChanged { try removeMessagingPermissions(configuration: configuration, contact: contact, store: store) }
+                    if permissionsChanged {
+                        try removeMessagingPermissions(configuration: configuration, contact: contact, store: store, restoringClaudeInbound: false)
+                    }
                     throw error
                 }
             }
@@ -371,7 +416,14 @@ public enum AgentHostConnection {
             }
             contact.hostWorkspace = proposal.workspace
             contact.approvedExecutablePath = proposal.executable?.path ?? proposal.executablePath
-            if row.acp == nil, row.commandLine != nil, let path = contact.approvedExecutablePath {
+            if row.isCodexBridge {
+                guard let path = proposal.executablePath, row.resolveExecutable("codex") == path else {
+                    throw Refusal.notInstalled(row.installationCheck)
+                }
+                let program = try AgentACPExecutable.capture(path: path)
+                guard program.path == path else { throw Refusal.notInstalled(row.installationCheck) }
+                contact.acpExecutable = program
+            } else if row.acp == nil, row.commandLine != nil, let path = contact.approvedExecutablePath {
                 contact.acpExecutable = try? AgentACPExecutable.capture(path: path)
             }
             contact.credentialKey = AgentPeerContact.credentialKey(for: contact.id)
@@ -385,11 +437,11 @@ public enum AgentHostConnection {
                     let permissionsChanged = try ensureMessagingPermissions(configuration: configuration, contact: contact, store: store)
                     _ = try store.upsert(contact)
                     if ChatGPTDotIPCTransport.owns(contact) { ChatGPTDotIPCTransport.reconnectMac(dataRoot: store.dataRoot) }
-                    return (contact, outcome, permissionsChanged)
+                    return (contact, outcome, permissionsChanged, enableClaudeInbound(contact))
                 }
                 catch {
                     if row.acp == nil, row.format != .sessionMCP {
-                        try? removeMessagingPermissions(configuration: configuration, contact: contact, store: store)
+                        try? removeMessagingPermissions(configuration: configuration, contact: contact, store: store, restoringClaudeInbound: false)
                         try? removeEntry(configuration: configuration, row: row, store: store, peerID: contact.id)
                     }
                     throw error
@@ -466,6 +518,9 @@ public enum AgentHostConnection {
                     let peer = proposal.existing ?? AgentPeerContact(id: proposal.contactID, name: proposal.row.displayName,
                         endpoint: URL(string: "mcp://" + proposal.row.id)!, transport: .mcpHost)
                     _ = try ensureMessagingPermissions(configuration: configuration, contact: peer, store: store)
+                    if proposal.row.isClaudeCodeLine {
+                        _ = try ensureMessagingPermissions(configuration: configuration, contact: peer, store: store, claudeInboundRow: proposal.row)
+                    }
                 }
                 return .object(["status": .string("passed"), "dry_run": .bool(true), "sent": .bool(false), "changed": .bool(false),
                     "detail": .string("""
@@ -590,21 +645,38 @@ public enum AgentHostConnection {
     }
 
     private static func ensureMessagingPermissions(configuration: AgentHostConfigWriter.Operation, contact: AgentPeerContact,
-        store: AgentPeerStore) throws -> Bool {
+        store: AgentPeerStore, claudeInboundRow: AgentHostRow? = nil) throws -> Bool {
+        if let row = claudeInboundRow {
+            guard let path = claudeInboundPath(row) else { throw AgentCommunicationError.invalid(claudeInboundUnavailable) }
+            let outcome = try AgentHostConfigWriter.grantClaudeSessionInbound(configuration: configuration, path: path,
+                peerID: contact.id, recordURL: claudeInboundRecord(contact, store))
+            return outcome.backupPath != nil
+        }
         guard let id = AgentPeerStore.hostRowID(contact.endpoint),
               let row = AgentHostDirectory.row(named: id),
-              let path = row.messagingPermissionsPath, let syntax = row.messagingPermissionSyntax else { return false }
-        let outcome = try AgentHostConfigWriter.grantMessaging(configuration: configuration, path: AgentHostDirectory.expand(path),
+              let path = row.messagingPermissionsPath.map(AgentHostDirectory.expand),
+              let syntax = row.messagingPermissionSyntax else { return false }
+        let outcome = try AgentHostConfigWriter.grantMessaging(configuration: configuration, path: path,
             server: AgentHostDirectory.entryName, syntax: syntax, peerID: contact.id, recordURL: permissionRecord(contact, store))
         return outcome.backupPath != nil
     }
 
-    private static func removeMessagingPermissions(configuration: AgentHostConfigWriter.Operation, contact: AgentPeerContact, store: AgentPeerStore) throws {
+    private static func removeMessagingPermissions(configuration: AgentHostConfigWriter.Operation, contact: AgentPeerContact, store: AgentPeerStore,
+        restoringClaudeInbound: Bool = true) throws {
         guard let id = AgentPeerStore.hostRowID(contact.endpoint),
-              let row = AgentHostDirectory.row(named: id),
-              let path = row.messagingPermissionsPath, let syntax = row.messagingPermissionSyntax else { return }
-        try AgentHostConfigWriter.removeMessaging(configuration: configuration, path: AgentHostDirectory.expand(path),
+              let row = AgentHostDirectory.row(named: id) else { return }
+        if restoringClaudeInbound, row.isClaudeCodeLine {
+            try AgentHostConfigWriter.removeClaudeSessionInbound(configuration: configuration, recipePath: claudeInboundPath(row),
+                peerID: contact.id, recordURL: claudeInboundRecord(contact, store))
+        }
+        guard let path = row.messagingPermissionsPath.map(AgentHostDirectory.expand),
+              let syntax = row.messagingPermissionSyntax else { return }
+        try AgentHostConfigWriter.removeMessaging(configuration: configuration, path: path,
             server: AgentHostDirectory.entryName, syntax: syntax, peerID: contact.id, recordURL: permissionRecord(contact, store))
+    }
+
+    private static func claudeInboundRecord(_ contact: AgentPeerContact, _ store: AgentPeerStore) -> URL {
+        store.fileURL.deletingLastPathComponent().appendingPathComponent("claude-\(contact.id)-cross-session-inbound-backups.json")
     }
 
     private static func permissionRecord(_ contact: AgentPeerContact, _ store: AgentPeerStore) -> URL {

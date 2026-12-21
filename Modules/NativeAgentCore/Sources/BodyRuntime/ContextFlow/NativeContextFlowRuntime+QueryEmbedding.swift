@@ -75,6 +75,7 @@ extension NativeContextFlowRuntime {
             return ContextQueryEmbeddingTicket(unavailable: "The follow-up's own words exceed the semantic reader's 8 KB bound.", repairRequired: false)
         }
         let ownTexts = own.map { [$0] + (namedReading($0).map { [$0] } ?? []) } ?? []
+        let participants = names.map { [$0.agent, $0.user].compactMap { $0 } } ?? []
         guard let embeddingEpoch = runtime.embeddingEpoch else {
             return ContextQueryEmbeddingTicket(unavailable: "the memory-search model named no vector space")
         }
@@ -83,7 +84,7 @@ extension NativeContextFlowRuntime {
             embeddingEpoch,
             normalized,
             alternateQuery ?? "",
-        ] + ownTexts)
+        ] + ownTexts + ["participants"] + participants)
         if let cached = semanticQueryCache[key] {
             touchSemanticQueryCacheKey(key)
             let ticket = ContextQueryEmbeddingTicket()
@@ -91,6 +92,7 @@ extension NativeContextFlowRuntime {
                 cached.values,
                 alternate: cached.alternateValues,
                 ownWords: cached.ownWordsValues,
+                participants: cached.participants,
                 modelFingerprint: cached.modelFingerprint,
                 modelID: cached.modelID
             )
@@ -120,6 +122,7 @@ extension NativeContextFlowRuntime {
                     values: primary,
                     alternateValues: alternateQuery == nil ? nil : batch.vectors[1],
                     ownWordsValues: Array(batch.vectors.dropFirst(ownStart)),
+                    participants: participants,
                     modelFingerprint: batch.epoch.rawValue, modelID: modelID)
                 guard value.isUsable else {
                     throw NativeSemanticQueryError(detail: "The query batch contains malformed readings.")
@@ -151,7 +154,7 @@ extension NativeContextFlowRuntime {
                 evidence: .init(source: "memory.embedding", id: value.modelFingerprint))
             cacheSemanticQuery(value, key: key)
             ticket?.publish(value.values, alternate: value.alternateValues, ownWords: value.ownWordsValues,
-                            modelFingerprint: value.modelFingerprint, modelID: value.modelID)
+                            participants: value.participants, modelFingerprint: value.modelFingerprint, modelID: value.modelID)
         }
     }
 

@@ -46,9 +46,15 @@ final class ToolLoopTraceObservation: Sendable {
     }
 }
 extension TurnEngineResult.LoopCounters {
+    init(restoring log: [JSONValue]) {
+        emptyReplyRoundCount = log.filter { row in
+            guard case .object(let event)? = row.objectValue?["event"] else { return false }
+            return event["type"] == .string("provider_failure") && event["code"] == .string("provider_empty_completion")
+        }.count
+    }
+
     var tracePayload: [String: JSONValue] {
         [
-            "providerAttemptCount": .int(Int64(providerAttemptCount)),
             "failedProviderAttemptCount": .int(Int64(failedProviderAttemptCount)),
             "providerRoundCount": .int(Int64(providerRoundCount)),
             "toolRoundCount": .int(Int64(toolRoundCount)),

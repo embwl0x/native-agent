@@ -11,6 +11,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     public package(set) var cares: [CognitiveCareJudgment]?
     public package(set) var careFaults: [String]?
     public package(set) var promises: [MemoryManagerPromise]?
+    public package(set) var manners: [String]?
     public package(set) var settled: [MemoryManagerSettlement]?
     public let appAuthored: Bool
     public package(set) var model: String?
@@ -27,7 +28,9 @@ public struct AfterTurnInterpretation: Codable, Sendable {
         case .affect: affect = nil
         case .caring: caring = nil
         case .cares: cares = nil
-        case .promises: promises = nil
+        case .promises:
+            promises = nil
+            manners = nil
         case .settled: settled = nil
         }
     }
@@ -55,7 +58,9 @@ public struct AfterTurnInterpretation: Codable, Sendable {
                 combined.model = judgment.model
                 combined.surface = judgment.surface
             case .cares: combined.cares = judgment.cares
-            case .promises: combined.promises = judgment.promises
+            case .promises:
+                combined.promises = judgment.promises
+                combined.manners = judgment.manners
             case .settled: combined.settled = judgment.settled
             }
         }
@@ -88,7 +93,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case memories, affect, caring, cares, careFaults, promises, settled, appAuthored, model, surface, redactedQuotes, rejections
+        case memories, affect, caring, cares, careFaults, promises, manners, settled, appAuthored, model, surface, redactedQuotes, rejections
     }
 
     public init(from decoder: Decoder) throws {
@@ -104,6 +109,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
         cares = try part([CognitiveCareJudgment].self, .cares, .cares)
         careFaults = try values.decodeIfPresent([String].self, forKey: .careFaults)
         promises = try part([MemoryManagerPromise].self, .promises, .promises)
+        manners = try rejected?[.promises] == nil ? values.decodeIfPresent([String].self, forKey: .manners) : nil
         settled = try part([MemoryManagerSettlement].self, .settled, .settled)
         appAuthored = try values.decode(Bool.self, forKey: .appAuthored)
         model = try values.decodeIfPresent(String.self, forKey: .model)

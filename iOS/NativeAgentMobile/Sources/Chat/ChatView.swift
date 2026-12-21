@@ -171,13 +171,21 @@ struct ChatView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .foregroundStyle(selected ? AlivePalette.text : AlivePalette.secondary)
-                            .padding(.leading, 12)
-                            .padding(.trailing, tab.closableSessionID == nil ? 12 : 48)
+                            .padding(.leading, NativeAgentSpacing.md)
+                            .padding(.trailing, tab.closableSessionID == nil ? NativeAgentSpacing.md : 48)
                             .frame(width: accessibilitySize ? sessionTabWidth * (tab.kind == .main ? 112.0 / 156.0 : 1) : (tab.kind == .main ? 112 : 156))
                             .frame(minWidth: tab.kind == .main ? 112 : 156, minHeight: 44)
-                            .background(selected ? (reduceTransparency ? NativeAgentMobileTheme.Colors.contentSurface : AlivePalette.fill) : Color.clear,
-                                        in: Capsule())
-                            .overlay { if selected { Capsule().strokeBorder(AlivePalette.rim, lineWidth: 1) } }
+                            .overlay(alignment: .bottomLeading) {
+                                if selected {
+                                    Capsule()
+                                        .fill(AlivePalette.text)
+                                        .frame(width: 20, height: 2)
+                                        .padding(.leading, NativeAgentSpacing.md)
+                                        .padding(.bottom, NativeAgentSpacing.xs)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(
@@ -188,6 +196,7 @@ struct ChatView: View {
                         )
                         .opacity(store.isSwitchingSession && !selected ? 0.55 : 1)
                         .accessibilityLabel(tab.title)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
 
                         if let sessionID = tab.closableSessionID {
                             Button {
@@ -200,7 +209,7 @@ struct ChatView: View {
                                     } else {
                                         Image(systemName: "xmark")
                                             .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(AlivePalette.secondary)
                                     }
                                 }
                                 .frame(width: 44, height: 44)

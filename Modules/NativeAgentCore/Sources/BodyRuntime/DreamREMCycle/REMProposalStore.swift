@@ -3,7 +3,6 @@ import SenseCore
 import NativeAgentCore
 import PersistenceCore
 import MindCore
-import DeskCore
 // Blueprint: | `REMProposalStore.swift` | Store, deduplicate and compact REM proposals, cards and decisions |
 
 
@@ -83,7 +82,7 @@ public enum REMProposalStoreError: Error, LocalizedError, Equatable {
         case .storeUnavailable(let detail):
             return "REM proposal store unavailable: \(detail)"
         case .unsupportedTarget(let target):
-            return "REM proposals can only target GROWTH.md, not \(target)"
+            return "REM proposals can only target GROWTH, not \(target)"
         case .conflict(let id, let status):
             return "REM proposal \(id) is already \(status)"
         }
@@ -195,7 +194,7 @@ public struct REMProposalStore: Sendable {
                     .joined(separator: " ")
                 parts.append("by target — \(detail)"
                     + " — "
-                    + "only GROWTH.md proposals are accepted.")
+                    + "only GROWTH proposals are accepted.")
             }
             if !droppedOverBound.isEmpty {
                 let detail = droppedOverBound
@@ -359,37 +358,43 @@ public struct REMProposalStore: Sendable {
                         """
                 ])
             }
-            let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: self.dataRoot)
-            let growth = try PersonaEngine.readPersonaDocument(at: personaRoot.appendingPathComponent("GROWTH.md"))
-            let landed = REMGrowthWriter.containsEntryParagraph(growth, row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines))
             let graduating = (row.support == .standing ? row.supportingPassages ?? [] : []).flatMap { passage in
                 passage.sourceRefs.filter { $0.hasPrefix("memory:") }
                     .map { (id: String($0.dropFirst("memory:".count)), quote: passage.quote) }
             }
             let storage = try await MemoryStore.resolvedStorage(dataRoot: self.dataRoot)
-            for item in graduating {
-                let memory = try await storage.memory(id: item.id)
-                let eligible = memory.map { $0.status == "active" && MemoryLifecycle.isRecallEligible($0.lifecycle) } == true
-                let graduated = landed && memory?.lifecycle == MemoryLifecycle.graduated
-                guard let memory, memory.content == item.quote, eligible || graduated else {
-                    if landed || row.status == "approved" {
-                        throw NSError(domain: "REMProposalApprove", code: 409, userInfo: [
-                            NSLocalizedDescriptionKey: """
-                                Lesson \(proposalId) has application evidence but source memory \(item.id) no longer matches. Preserve the lesson and repair \
-                                its graduation before settling.
-                                """
-                        ])
-                    }
-                    let denied = try await self.applyDenial(proposalId: proposalId, reason: "stale", tombstone: false)
-                    return LessonApplication(row: denied, growthAppended: false, stale: true)
+            let mind = try await MemoryStore.selfStorage(dataRoot: self.dataRoot)
+            let appended = try await { () async throws -> Bool? in
+                guard let growth = try await mind.selfText(document: "GROWTH") else {
+                    throw REMConsolidator.growthMissing
                 }
+                let landed = REMGrowthWriter.containsEntryParagraph(growth, row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines))
+                for item in graduating {
+                    let memory = try await storage.memory(id: item.id)
+                    let eligible = memory.map { $0.status == "active" && MemoryLifecycle.isRecallEligible($0.lifecycle) } == true
+                    let graduated = landed && memory?.lifecycle == MemoryLifecycle.graduated
+                    guard let memory, memory.content == item.quote, eligible || graduated else {
+                        if landed || row.status == "approved" {
+                            throw NSError(domain: "REMProposalApprove", code: 409, userInfo: [
+                                NSLocalizedDescriptionKey: """
+                                    Lesson \(proposalId) has application evidence but source memory \(item.id) no longer matches. Preserve the lesson and repair \
+                                    its graduation before settling.
+                                    """
+                            ])
+                        }
+                        return nil
+                    }
+                }
+                return try await REMGrowthWriter.appendApprovedLesson(
+                    dataRoot: self.dataRoot, proposalId: row.id, proposalText: row.proposalText,
+                    absentRefusal: row.status == "approved" ? NSError(domain: "REMProposalApprove", code: 409, userInfo: [
+                        NSLocalizedDescriptionKey: "Approved lesson \(proposalId) is absent from GROWTH; review GROWTH before receipt repair."
+                    ]) : nil)
+            }()
+            guard let appended else {
+                let denied = try await self.applyDenial(proposalId: proposalId, reason: "stale", tombstone: false)
+                return LessonApplication(row: denied, growthAppended: false, stale: true)
             }
-            guard row.status != "approved" || landed else {
-                throw NSError(domain: "REMProposalApprove", code: 409, userInfo: [
-                    NSLocalizedDescriptionKey: "Approved lesson \(proposalId) is absent from GROWTH; review its canonical document before receipt repair."
-                ])
-            }
-            let appended = try await REMGrowthWriter.appendApprovedLesson(personaRoot: personaRoot, proposalText: row.proposalText)
             for item in graduating {
                 try await MemoryStore.resolvedOwner(dataRoot: self.dataRoot).graduateMemory(
                     id: item.id, reviewedContent: item.quote, context: context)
@@ -406,7 +411,7 @@ public struct REMProposalStore: Sendable {
             to: "approved",
             requireSupportedTarget: true
         )
-        try REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
+        try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
         return row
     }
 
@@ -423,7 +428,7 @@ public struct REMProposalStore: Sendable {
             try await REMTombstoneStore(dataRoot: dataRoot).record(current, reason: reason)
         }
         let row = try await setStatus(proposalId: proposalId, to: "denied")
-        try REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
+        try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
         return row
     }
 

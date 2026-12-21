@@ -57,7 +57,7 @@ struct TodayConversations: Sendable {
                 let selected = Set(watchedSessions)
                 transcripts = transcripts.filter { selected.contains($0.key) }
             } catch is CancellationError { throw CancellationError() }
-            catch { indexIssue = "Conversation source unavailable: " + error.localizedDescription }
+            catch { indexIssue = "I can't read our conversations right now: " + error.localizedDescription }
         }
         if all || changes.contains(.contacts) {
             do {

@@ -83,6 +83,7 @@ extension ToolDispatcher {
             "command": .string(line.executable),
             "arguments": .array((resuming ? line.continuation : line.arguments).map(JSONValue.string)),
             "checked": .array([.string("commandLine.executable"), .string("commandLine.arguments")])]
+        if row.isCodexBridge { _ = AgentHostRow.refreshInstallations(only: row.id) }
         guard let executable = row.resolveExecutable(line.executable) else {
             result["detail"] = .string("""
                 \(row.displayName)'s readiness check failed: \(line.executable) could not be resolved to a runnable file; no prompt was sent.
@@ -182,11 +183,16 @@ extension ToolDispatcher {
             }
             conversationLabel = record.label
         } else { conversationLabel = "Main" }
-        let workingDirectory = contact.hostWorkspace.map { URL(fileURLWithPath: $0) }
-            ?? Self.builderWorkspaceRoot(dataRoot: dataRoot).appendingPathComponent("agent-bridge-runs/" + row.id)
+        let workingDirectory: URL
         do {
-            try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+            if row.isCodexBridge {
+                workingDirectory = try await JobDoors.folder(nil, contact: contact, host: row.id, dataRoot: dataRoot)
+            } else {
+                workingDirectory = contact.hostWorkspace.map { URL(fileURLWithPath: $0) }
+                    ?? Self.builderWorkspaceRoot(dataRoot: dataRoot).appendingPathComponent("agent-bridge-runs/" + row.id)
+                try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+            }
         } catch { return honest("unavailable", "The run's working directory could not be created: \(error.localizedDescription). Nothing ran.") }
         let replyDirectory = workingDirectory.appendingPathComponent(UUID().uuidString.lowercased())
         do {

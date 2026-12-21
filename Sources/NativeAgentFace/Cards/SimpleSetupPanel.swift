@@ -99,22 +99,30 @@ struct InlineCardSetupPresentation: ViewModifier {
         if scope.active, !requests.isEmpty || !issues.isEmpty {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
                 if !requests.isEmpty {
-                    HStack {
-                        Text("Checking setup…").font(ShellType.label)
+                    HStack(spacing: NativeAgentSpacing.sm) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking setup…").font(ShellType.label).foregroundStyle(ShellInk.quiet)
+                        Spacer(minLength: NativeAgentSpacing.md)
                         Button("Cancel", role: .cancel) { cancelVerification() }
                             .font(ShellType.label)
                             .buttonStyle(.shellPlain)
                     }
                 }
                 ForEach(issues) { issue in
-                    Text(issue.message).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
-                        .accessibilityIdentifier("chat.card.verification-failure")
-                    Button("Dismiss") { issues.removeAll { $0.id == issue.id } }
-                        .font(ShellType.label)
-                        .buttonStyle(.shellPlain)
+                    HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.md) {
+                        Text(issue.message).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("chat.card.verification-failure")
+                        Spacer(minLength: 0)
+                        Button("Dismiss") { issues.removeAll { $0.id == issue.id } }
+                            .font(ShellType.label)
+                            .buttonStyle(.shellPlain)
+                    }
                 }
             }
-            .padding(NativeAgentSpacing.lg)
+            .frame(maxWidth: NativeAgentShellLayout.replyMaxWidth, alignment: .leading)
+            .padding(.horizontal, NativeAgentSpacing.lg)
+            .padding(.vertical, NativeAgentSpacing.md)
             .houseInset(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous), fill: NativeAgentShell.room)
             .padding(NativeAgentSpacing.lg)
         }
@@ -160,24 +168,17 @@ struct SimpleSetupPanel<Content: View>: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ShellRadius.pane, style: .continuous)
         ZStack {
-            Color.black.opacity(0.35).ignoresSafeArea()
+            NativeAgentShell.scrim.ignoresSafeArea()
             content
-                .frame(maxWidth: 760)
+                .frame(maxWidth: NativeAgentShellLayout.roomColumn)
                 .houseInset(in: shape, fill: NativeAgentShell.room)
                 .overlay(alignment: .topTrailing) {
                     if showsClose {
-                        ShellCloseGlyph { close() }
+                        ShellCloseGlyph(cancels: true) { close() }
                             .padding(NativeAgentSpacing.md)
                     }
                 }
-                .padding(32)
-            if showsClose {
-                Button("Close", action: close)
-                    .keyboardShortcut(.cancelAction)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
-                    .accessibilityHidden(true)
-            }
+                .padding(NativeAgentSpacing.section)
         }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)

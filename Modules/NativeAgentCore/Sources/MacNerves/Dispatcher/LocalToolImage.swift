@@ -36,7 +36,7 @@ public enum LocalToolImage {
         public let height: Int?
     }
 
-    public static func showProducedImage(at url: URL, name: String? = nil, sink: Sink?) -> ProducedImage {
+    public static func showProducedImage(at url: URL, name: String? = nil, carriedByReply: Bool = false, sink: Sink?) -> ProducedImage {
         func skipped(_ reason: String) -> ProducedImage {
             ProducedImage(shown: false, note: reason, width: nil, height: nil)
         }
@@ -79,7 +79,7 @@ public enum LocalToolImage {
                 shown: true,
                 note: """
                     Shown below this result as a JPEG thumbnail, long edge \(producedThumbnailMaxPixelSize)px. The full-size file is at the \
-                    path above. \(replyHint(id))
+                    path above. \(carriedByReply ? "Only you see this thumbnail; the full-size image already goes to the user with your reply, so attach nothing for it." : replyHint(id))
                     """,
                 width: thumbnail.pixels.width, height: thumbnail.pixels.height
             )

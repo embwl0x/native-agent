@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import Synchronization
 import os
-// Blueprint: | `FaceLinkLog.swift` | Body and face link record of the recent past, turned over at 32 MiB; identities and redacted failures, no payloads |
+// Blueprint: | `FaceLinkLog.swift` | Body and face link record of the recent past, turned over at 32 MiB; identities and redacted failures, no payloads; lines built off main and the window's last main-thread work note |
 
 public final class FaceLinkLog: Sendable {
     public enum Role: String, Sendable { case body, face }
@@ -16,7 +16,9 @@ public final class FaceLinkLog: Sendable {
 
     deinit { writer.finish() }
 
-    public func record(_ line: String) { writer.enqueue(line) }
+    public func record(_ line: String) { writer.enqueue { line } }
+
+    public func record(_ line: @escaping @Sendable () -> String) { writer.enqueue(line) }
 
     public func close(finalLine: String? = nil) async throws {
         writer.finish(finalLine)
@@ -39,7 +41,7 @@ public final class FaceLinkLog: Sendable {
 }
 
 private actor FaceLogWriter {
-    private nonisolated let buffer = AsyncStream<(Date, String)>.makeStream(bufferingPolicy: .bufferingOldest(256))
+    private nonisolated let buffer = AsyncStream<(Date, @Sendable () -> String)>.makeStream(bufferingPolicy: .bufferingOldest(256))
     private nonisolated let backlog = Mutex<(dropped: Int, final: (Date, String)?)>((0, nil))
     private static let bound: off_t = 32 << 20
     let handle: FileHandle
@@ -54,7 +56,7 @@ private actor FaceLogWriter {
         self.role = role
     }
 
-    nonisolated func enqueue(_ line: String) {
+    nonisolated func enqueue(_ line: @escaping @Sendable () -> String) {
         backlog.withLock { state in
             if state.dropped > 0 {
                 state.dropped += 1
@@ -74,12 +76,12 @@ private actor FaceLogWriter {
     func drain(onError: @Sendable (any Error) async -> Void) async throws {
         for await (date, line) in buffer.stream {
             backlog.withLock { state in
-                if state.dropped > 0,
-                   case .enqueued = buffer.continuation.yield((Date(), "dropped lines=\(state.dropped)")) {
+                let dropped = state.dropped
+                if dropped > 0, case .enqueued = buffer.continuation.yield((Date(), { "dropped lines=\(dropped)" })) {
                     state.dropped = 0
                 }
             }
-            do { try record(line, at: date) }
+            do { try record(line(), at: date) }
             catch {
                 ModuleLog.app("[face] link record failed: %@", error.localizedDescription, level: .error)
                 await onError(error)
@@ -163,17 +165,69 @@ private actor FaceLogWriter {
 }
 
 extension FaceLinkLog {
+    public enum Work: Sendable {
+        case feed([FaceKey], changed: [String] = [])
+        case mount(page: String)
+        case transcript(script: UUID)
+        case act(String)
+    }
+
+    @MainActor public static var during: Work?
+
+    nonisolated public static func work(_ work: Work?) -> String {
+        switch work {
+        case nil: return "unmarked"
+        case .feed(let frame, let changed)?:
+            return "feed keys=" + Set(frame.map { Self.key($0) }).sorted().joined(separator: ",")
+                + (changed.isEmpty ? "" : " changed=" + changed.joined(separator: ";"))
+        case .mount(let page)?: return "mount page=" + page
+        case .transcript(let script)?: return "transcript script=\(script)"
+        case .act(let act)?: return "act " + act
+        }
+    }
+
     nonisolated public static func name<T>(_ value: T) -> String {
         Mirror(reflecting: value).children.first?.label ?? String(describing: value)
     }
 
     nonisolated public static func key(_ key: FaceKey) -> String {
         switch key {
-        case .conversation(let session), .turn(let session), .transcript(let session), .session(let session):
-            return name(key) + " session=" + session
-        case .page(let page): return "page=" + page
-        case .pageTitle(let page): return "pageTitle=" + page
-        default: return name(key)
+        case .transcript(let session): "transcript session=" + session
+        case .sessions: "sessions"
+        case .session(let session): "session session=" + session
+        case .sessionNavigation: "sessionNavigation"
+        case .sessionSearch: "sessionSearch"
+        case .page(let page): "page=" + page
+        case .pageTitle(let page): "pageTitle=" + page
+        case .turn(let session): "turn session=" + session
+        case .turns: "turns"
+        case .counts: "counts"
+        case .settings: "settings"
+        case .inspector: "inspector"
+        case .inspectorReplay: "inspectorReplay"
+        case .layout: "layout"
+        case .conversation(let session): "conversation session=" + session
+        case .agentScreen: "agentScreen"
+        case .palette: "palette"
+        case .deskPalette: "deskPalette"
+        case .deskDiagnostics: "deskDiagnostics"
+        case .workDetail: "workDetail"
+        case .contacts: "contacts"
+        case .contactThread: "contactThread"
+        case .helpers: "helpers"
+        case .helperRuns: "helperRuns"
+        case .makeShelf: "makeShelf"
+        case .makePreview: "makePreview"
+        case .senseView: "senseView"
+        case .knowledgeGraph: "knowledgeGraph"
+        case .cognition: "cognition"
+        case .contextFlowHealth: "contextFlowHealth"
+        case .mood: "mood"
+        case .run: "run"
+        case .onboarding: "onboarding"
+        case .contextReceipt: "contextReceipt"
+        case .macControl: "macControl"
+        case .voice: "voice"
         }
     }
 
@@ -192,7 +246,8 @@ extension FaceLinkLog {
             let detail: String
             switch receipt {
             case .applied(let script), .painted(let script), .rejected(let script, _): detail = " script=\(script)"
-            case .complete, .rebase, .revealed: detail = ""
+            case .earlier(let command): detail = " command=\(command)"
+            case .rebase, .revealed: detail = ""
             }
             return "transcriptReceipt reader=\(reader) receipt=\(name(receipt))" + detail
         case .observe(let id, let demand):
@@ -200,6 +255,7 @@ extension FaceLinkLog {
             switch demand {
             case .key(let value): key = Self.key(value)
             case .composer(let session): key = "composer session=" + session
+            case .pageAhead(let page): key = "ahead page=" + page
             default: key = name(demand)
             }
             return "observe id=\(id) slot=\(key)"

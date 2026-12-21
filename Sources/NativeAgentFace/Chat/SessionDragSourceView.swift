@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import NativeAgentShared
 
-// Blueprint: | `SessionDragSourceView.swift` | `SessionDragSource`: AppKit desktop-detach bridge and monitor teardown |
+// Blueprint: | `SessionDragSourceView.swift` | `SessionDragSource`: AppKit desktop-detach bridge; one shared mouse monitor, installed while a row exists, routes a press to the row under the pointer |
 
 enum SessionDragPresentation {
     static func shouldDetach(
@@ -35,62 +35,75 @@ struct SessionDragSource: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: SessionDragSourceNSView, coordinator: ()) {
-        nsView.teardownMonitor()
+        SessionDragRows.leave(nsView)
+    }
+}
+
+@MainActor
+private enum SessionDragRows {
+    private static let rows = NSHashTable<SessionDragSourceNSView>.weakObjects()
+    private static var monitor: Any?
+    private static weak var pressed: SessionDragSourceNSView?
+    private static var pressStart: NSPoint?
+
+    static func join(_ row: SessionDragSourceNSView) {
+        rows.add(row)
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { event in
+            route(event)
+        }
+    }
+
+    static func leave(_ row: SessionDragSourceNSView) {
+        rows.remove(row)
+        if pressed === row { pressed = nil; pressStart = nil }
+        guard rows.allObjects.isEmpty, let monitor else { return }
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+    }
+
+    private static func route(_ event: NSEvent) -> NSEvent? {
+        switch event.type {
+        case .leftMouseDown:
+            pressed = rows.allObjects.first { row in
+                guard let window = row.window, event.window === window, !row.dragInFlight else { return false }
+                return row.bounds.contains(row.convert(event.locationInWindow, from: nil))
+            }
+            pressStart = pressed == nil ? nil : event.locationInWindow
+        case .leftMouseDragged:
+            guard let row = pressed, let start = pressStart, !row.dragInFlight else { return event }
+            let dx = event.locationInWindow.x - start.x
+            let dy = event.locationInWindow.y - start.y
+            if hypot(dx, dy) > 4 {
+                pressed = nil
+                pressStart = nil
+                row.beginDrag(with: event)
+                return nil
+            }
+        case .leftMouseUp:
+            pressed = nil
+            pressStart = nil
+        default:
+            break
+        }
+        return event
     }
 }
 
 final class SessionDragSourceNSView: NSView, NSDraggingSource {
     var sessionId: String = ""
     var sessionTitle: String = ""
-
-    private var eventMonitor: Any?
-    private var pressStart: NSPoint?
-    private var dragInFlight = false
+    fileprivate var dragInFlight = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        removeMonitor()
-        guard window != nil else { return }
-        installMonitor()
+        if window == nil { SessionDragRows.leave(self) } else { SessionDragRows.join(self) }
     }
 
-    private func removeMonitor() {
-        if let eventMonitor { NSEvent.removeMonitor(eventMonitor); self.eventMonitor = nil }
-        pressStart = nil
-    }
-
-    func teardownMonitor() { removeMonitor() }
-
-    private func installMonitor() {
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            guard let self else { return event }
-            switch event.type {
-            case .leftMouseDown:
-                guard let win = self.window, event.window === win, !self.dragInFlight else { return event }
-                let pointInView = self.convert(event.locationInWindow, from: nil)
-                self.pressStart = self.bounds.contains(pointInView) ? event.locationInWindow : nil
-            case .leftMouseDragged:
-                guard let start = self.pressStart, !self.dragInFlight else { return event }
-                let dx = event.locationInWindow.x - start.x
-                let dy = event.locationInWindow.y - start.y
-                if hypot(dx, dy) > 4 {
-                    self.pressStart = nil
-                    self.dragInFlight = true
-                    self.beginDrag(with: event)
-                    return nil
-                }
-            case .leftMouseUp:
-                self.pressStart = nil
-            default:
-                break
-            }
-            return event
-        }
-    }
-
-    private func beginDrag(with event: NSEvent) {
+    fileprivate func beginDrag(with event: NSEvent) {
+        dragInFlight = true
         let pbItem = NSPasteboardItem()
         let idData = Data(sessionId.utf8)
         pbItem.setData(idData, forType: NSPasteboard.PasteboardType(sessionDragUTI))

@@ -11,25 +11,4 @@ public enum ChatShellEnvelope {
         }
         return DelegatedReplyEnvelope(content).isHistorical
     }
-
-    public static func headline(_ content: String) -> String {
-        let decoded = DelegatedReplyEnvelope(content)
-        if let title = decoded.codexTitle, !title.hasPrefix("codex replied to ") {
-            return "The connected agent didn't finish"
-        }
-        let header = decoded.header
-        let line = header.split(whereSeparator: \.isNewline)
-            .first { $0.lowercased().hasPrefix("duration:") }
-            .map { $0.dropFirst("duration:".count).trimmingCharacters(in: .whitespaces) } ?? ""
-        let seconds = Int(line.filter(\.isNumber)) ?? 0
-        if header.lowercased().hasPrefix("[claude-wake] [notice]") { return "Delivered to Claude" }
-        let status = header.split(whereSeparator: \.isNewline)
-            .first { $0.lowercased().hasPrefix("status:") }
-            .map { $0.dropFirst("status:".count).trimmingCharacters(in: .whitespaces).lowercased() }
-        if ["failed", "rejected", "stalled", "cancelled", "canceled"].contains(status ?? "") {
-            return "The connected agent didn't finish"
-        }
-        guard seconds > 0 else { return "The connected agent finished" }
-        return seconds < 90 ? "The connected agent finished · under a minute" : "The connected agent finished · \(seconds / 60) min"
-    }
 }

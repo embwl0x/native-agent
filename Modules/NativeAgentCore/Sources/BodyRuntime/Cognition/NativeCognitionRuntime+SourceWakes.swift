@@ -5,7 +5,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `NativeCognitionRuntime+SourceWakes.swift` | Source observations and checked care-movement consumption |
+// Blueprint: | `NativeCognitionRuntime+SourceWakes.swift` | Source observations, the live care stories handed to recall and cleared when the mind is disabled or closes, and checked care-movement consumption |
 
 struct CognitiveSourceWakes: Sendable {
     var canonObservation: Task<Void, Never>?
@@ -194,8 +194,23 @@ extension NativeCognitionRuntime {
         await EngineDaySense.post(dataRoot: dataRoot)
     }
 
+    func handLivedStories(closing: Bool = false) async {
+        guard closing || !isAdmissionClosed else { return }
+        var lived: [CognitiveCare]?
+        if !closing, await substrate.configurationSnapshot().enabled {
+            guard let restored = await substrate.livedCares() else { return }
+            lived = restored
+        }
+        guard let touched = contextFlow.livedStories.replace(lived) else { return }
+        await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
+            namespace: LivedMomentContext.namespace, stableID: "cares", operation: .changed,
+            reason: lived == nil ? "care_stories_cleared" : "care_story_changed", touchedMemoryIDs: Set(touched.map(\.uuidString))))
+    }
+
     func caresSourceChanged() async {
-        guard !isAdmissionClosed, !Task.isCancelled, let cares = await substrate.careStories() else { return }
+        guard !isAdmissionClosed, !Task.isCancelled else { return }
+        await handLivedStories()
+        guard let cares = await substrate.careStories() else { return }
         var seen: Set<String> = []
         var moved: [(care: CognitiveCare, index: Int, once: String)] = []
         for care in cares {

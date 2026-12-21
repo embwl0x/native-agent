@@ -144,11 +144,15 @@ extension MacControl {
                     guard !Task.isCancelled else { return nil }
                     return self.screenImageRenderer.renderPNG(shot: shot, placements: placements, secretFrames: secrets, downscale: rung)
                 }
-                let fitted = semanticRawFrame
+                let bound = semanticRawFrame && viewing.binding != nil
+                let image = bound
+                    ? screenImageRenderer.renderImage(shot: shot, placements: placements, secretFrames: secrets, downscale: 1)
+                    : nil
+                let fitted = bound ? nil : semanticRawFrame
                     ? encode(1).map { (data: $0, downscale: 1.0) }
                     : MacScreenViewBuilder.fitImage(maxBytes: maxImageBytes, encode: encode)
                 guard !Task.isCancelled else { return reply.cancelledResult() }
-                if let fitted {
+                if image != nil || fitted != nil {
                     guard now() < disclosureDeadline else {
                         throw SenseFailure(code: "redaction_coverage_unavailable", message: "The disclosure deadline expired before image release.")
                     }
@@ -158,12 +162,13 @@ extension MacControl {
                         "after_nodes": .int(Int64(postRedactionNodes.count)),
                         "masked_regions": .int(Int64(secrets.count)),
                     ])
-                    output["image"] = .string(fitted.data.base64EncodedString())
+                    viewing.maskedImage = image
+                    output["image"] = fitted.map { .string($0.data.base64EncodedString()) }
                     output["image_capture"] = shot.capture?.recordingTargets(imageTargets).json
-                    output["image_format"] = .string("png")
+                    output["image_format"] = fitted.map { _ in .string("png") }
                     output["image_annotations"] = .bool(!semanticRawFrame)
-                    imageDownscale = fitted.downscale
-                    imageBytes = fitted.data.count
+                    imageDownscale = image != nil ? 1 : fitted?.downscale
+                    imageBytes = fitted?.data.count
                     output["image_origin"] = .object([
                         "x": .double(renderGeometry.bounds.x),
                         "y": .double(renderGeometry.bounds.y),
@@ -196,7 +201,7 @@ extension MacControl {
         ))
         if output["image"] == nil {
             output["image"] = .null
-            if pictured, coverageFailure == nil {
+            if pictured, viewing.maskedImage == nil, coverageFailure == nil {
                 let failure = imageFailure ?? .captureFailed
                 output["image_unavailable_reason"] = .string(failure.rawValue)
                 output["message"] = .string(failure.localizedDescription)

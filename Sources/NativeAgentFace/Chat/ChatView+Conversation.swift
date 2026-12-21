@@ -6,13 +6,35 @@ import NativeAgentShared
 extension ChatView {
     @ViewBuilder
     var chatColumn: some View {
-        VStack(spacing: 0) {
+        ShellRoom(anchor: .topLeading) {
             VStack(spacing: 0) {
                 ChatRoomHeaderView()
-                chatRoom
-                    .overlay(alignment: .bottomTrailing) {
-                        if chatPageIsVisible { latestPillOverlay }
+                ShellRoom {
+                    ShellRoom {
+                        chatRoom
+                            .overlay(alignment: .bottomTrailing) {
+                                if chatPageIsVisible { latestPillOverlay }
+                            }
                     }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        ChatComposerDock(
+                            toasts: toasts,
+                            voiceInput: draft.voiceInput,
+                            isCapturing: isCapturing,
+                            composerCardState: composerCardState,
+                            composerClearance: composerClearance,
+                            inputFocused: $inputFocused,
+                            onToggleVoice: toggleVoice,
+                            onDiscardVoice: { draft.endDictation(discard: true) },
+                            onCaptureScreen: captureScreen,
+                            onAttach: pickFileToAttach,
+                            onSend: send,
+                            onSlashCommand: { handleSlashCommand($0) },
+                            onDrop: { handleDrop(providers: $0) },
+                            onShowToast: showToast
+                        )
+                    }
+                }
             }
                 .onChange(of: transcriptLatestRequest) { _, _ in
                     guard chatPageIsVisible else { return }
@@ -21,26 +43,6 @@ extension ChatView {
                 .liveTask {
                     await appModel.loadChatState()
                     transcriptLatestRequest &+= 1
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    ChatComposerDock(
-                        toasts: toasts,
-                        voiceInput: voiceInput,
-                        voiceSessionId: voiceSessionId,
-                        isCapturing: isCapturing,
-                        composerCardState: composerCardState,
-                        composerClearance: composerClearance,
-                        inputFocused: $inputFocused,
-                        onToggleVoice: toggleVoice,
-                        onDiscardVoice: discardDictation,
-                        onCaptureScreen: captureScreen,
-                        onAttach: pickFileToAttach,
-                        onSend: send,
-                        onSlashCommand: { handleSlashCommand($0) },
-                        onDrop: { handleDrop(providers: $0) },
-                        composeVoiceDraft: { composeVoiceDraft($0) },
-                        onShowToast: showToast
-                    )
                 }
                 .moodTintProseGuard(
                     columnWidth: NativeAgentShellLayout.roomColumn, visible: chatPageIsVisible
@@ -128,11 +130,12 @@ struct ChatRoomHeaderView: View {
                     notes: notes,
                     work: inSimple ? nil : WorkPaneHeaderButton()
                 )
-                .background {
-                    if !inSimple {
-                        ShellSheet()
-                            .ignoresSafeArea(edges: .top)
-                    }
+            }
+            .shellRoomColumn()
+            .background {
+                if !inSimple {
+                    ShellSheet()
+                        .ignoresSafeArea(edges: .top)
                 }
             }
             .environment(appModel)
@@ -143,7 +146,6 @@ struct ChatRoomHeaderView: View {
 struct ChatComposerDock: View {
     let toasts: ChatToastQueue
     let voiceInput: FaceVoiceInput
-    let voiceSessionId: String
     let isCapturing: Bool
     let composerCardState: ComposerShellState
     let composerClearance: ChatComposerClearance
@@ -155,12 +157,12 @@ struct ChatComposerDock: View {
     let onSend: () -> Void
     let onSlashCommand: (String) -> Void
     let onDrop: ([NSItemProvider]) -> Void
-    let composeVoiceDraft: (String) -> Void
     let onShowToast: (String) -> Void
 
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @Environment(\.layoutProfile) private var layoutProfile
     @State private var runningSessionNavigationGeneration: UInt = 0
 
@@ -181,7 +183,7 @@ struct ChatComposerDock: View {
 
     var body: some View {
         let activeSessionId = appModel.activeChatSessionId
-        let shownTurn = appModel.turnFace(for: activeSessionId)?.turnID
+        let shownTurn = appModel.turnPart("turnID", for: activeSessionId) { $0?.turnID }
         let pendingAttachments = appModel.chatPendingAttachments[activeSessionId] ?? []
         let draft = appModel.composerDraft(for: activeSessionId)
         let screenCaptureAllowed = appModel.settingsScreenCaptureEnabled == true
@@ -224,8 +226,6 @@ struct ChatComposerDock: View {
                         isActive: chatPageIsVisible,
                         recipient: inSimple ? appModel.agentAddressName : nil,
                         voiceInput: voiceInput,
-                        voiceSessionId: voiceSessionId,
-                        activeSessionId: activeSessionId,
                         screenCaptureAllowed: screenCaptureAllowed,
                         screenCaptureDisabled: activeSessionIsRunning || isCapturing || !screenCaptureAllowed,
                         pendingAttachmentCount: pendingAttachments.count,
@@ -241,12 +241,12 @@ struct ChatComposerDock: View {
                         onStop: { appModel.stopTurn(shownTurn, in: activeSessionId) },
                         onSend: onSend,
                         onSlashCommand: onSlashCommand,
-                        onDrop: onDrop,
-                        composeVoiceDraft: composeVoiceDraft
+                        onDrop: onDrop
                     )
                     .environment(composerCardState)
                 }
             }
+            .faceInput()
             .frame(maxWidth: NativeAgentShellLayout.roomColumn, alignment: .topLeading)
             .padding(.leading, NativeAgentShellLayout.roomLeadingInset)
             .padding(.trailing, NativeAgentShellLayout.roomTrailingInset)
@@ -266,7 +266,8 @@ private struct ChatTranscriptRoom: View {
     let clearance: ChatComposerClearance
     let handle: TranscriptDocumentHandle
     @Environment(AppModel.self) private var appModel
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @State private var isRetrying = false
     private var inlineCards: CardControls { CardControls.shared }
     private var state: FaceReadState? {
@@ -283,19 +284,7 @@ private struct ChatTranscriptRoom: View {
     var body: some View {
         VStack(spacing: 0) {
             if sessionID.isEmpty, let issue = appModel.chatRestoreIssue {
-                NativeEmptyState(
-                    title: "I couldn't open a conversation",
-                    detail: issue,
-                    action: ShellStateAction(title: isRetrying ? "Opening conversation…" : "Try opening again", disabled: isRetrying) {
-                        guard !isRetrying else { return }
-                        isRetrying = true
-                        Task {
-                            defer { isRetrying = false }
-                            await appModel.loadChatState()
-                        }
-                    }
-                )
-                .textSelection(.enabled)
+                ChatRestoreIssueState(issue: issue)
             } else {
                 if case .unavailable(let failure)? = state {
                     NativeEmptyState(
@@ -313,7 +302,7 @@ private struct ChatTranscriptRoom: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 }
-                if case .ready? = state, knownEmpty == true {
+                if case .ready? = state, knownEmpty == true, appModel.chatSpoken[sessionID] == nil {
                     emptyRoom
                 } else {
                     document
@@ -362,5 +351,27 @@ private struct ChatTranscriptRoom: View {
         .padding(.horizontal, NativeAgentShellLayout.roomGutter)
         .frame(maxWidth: NativeAgentShellLayout.roomColumn)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+}
+
+struct ChatRestoreIssueState: View {
+    let issue: String
+    @Environment(AppModel.self) private var appModel
+    @State private var isRetrying = false
+
+    var body: some View {
+        NativeEmptyState(
+            title: "I couldn't open a conversation",
+            detail: issue,
+            action: ShellStateAction(title: isRetrying ? "Opening conversation…" : "Try opening again", disabled: isRetrying) {
+                guard !isRetrying else { return }
+                isRetrying = true
+                Task {
+                    defer { isRetrying = false }
+                    await appModel.loadChatState()
+                }
+            }
+        )
+        .textSelection(.enabled)
     }
 }

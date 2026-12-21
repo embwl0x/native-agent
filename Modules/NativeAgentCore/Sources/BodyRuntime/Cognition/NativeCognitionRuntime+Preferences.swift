@@ -54,6 +54,7 @@ extension NativeCognitionRuntime {
             providerRoutingFailure = "cognitive provider state unavailable: \(error.localizedDescription)"
         }
         await substrate.configure(configuration)
+        await handLivedStories()
         if dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL {
             await AdaptiveMemoryPromoter.shared.configureInterpretation(
                 isIdle: { [weak self] in
@@ -152,7 +153,7 @@ extension NativeCognitionRuntime {
                         payload: .object(["error": .string(String(describing: error))])
                     )
                 }
-                await refreshOrganismBodySchema(reason: "subconscious enabled")
+                await refreshOrganismBodySchema()
                 await persistOrganismContinuity(reason: "subconscious enabled")
                 await startPursuitRefresh()
             } else {
@@ -171,7 +172,7 @@ extension NativeCognitionRuntime {
         await refreshConfiguration()
         let organism = await organismKernel.snapshot()
         if organism.enabled {
-            await refreshOrganismBodySchema(reason: "onboarding transition")
+            await refreshOrganismBodySchema()
             await persistOrganismContinuity(reason: "onboarding transition")
         } else {
             bodyReadOrder.write { cachedBodyRead = nil }

@@ -45,12 +45,14 @@ package struct SentTurnContext: Sendable {
         return .object(fields)
     }
 
+    @discardableResult
     package func persist(sessionID: String, runID: String, userMessageID: String? = nil,
-                         replaying row: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async {
+                         replaying row: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async -> (lines: Int?, keptRows: Bool)? {
         do {
-            try await persistMetadata(sessionID: sessionID, runID: runID, userMessageID: userMessageID, row: row, dataRoot: dataRoot)
+            return try await persistMetadata(sessionID: sessionID, runID: runID, userMessageID: userMessageID, row: row, dataRoot: dataRoot)
         } catch {
             nativeLog("SentTurnContext: the sent context was not kept: %@", error.localizedDescription)
+            return nil
         }
     }
 
@@ -60,26 +62,14 @@ package struct SentTurnContext: Sendable {
 
     package static func recordLifeShown(_ shown: [JSONValue], sessionID: String, runID: String, userMessageID: String?,
                                          dataRoot: URL?) async throws {
-        guard let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionID) else {
-            throw NSError(domain: "SentTurnContext", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid context transcript session."])
-        }
-        let path = (dataRoot ?? PersistenceCore.defaultDataRoot()).appendingPathComponent("chat/messages/\(safe).jsonl")
-        try await DurableFiles.withFileLock(path) {
-            let bytes = try Data(contentsOf: path)
-            guard let updated = try ContactThread.editingRow(in: bytes, matching: { row in
-                Self.matches(row, runID: runID, userMessageID: userMessageID)
-            }, replacement: { original in
-                var row = original
-                guard case .object(var metadata)? = row["metadata"], case .object(var sent)? = metadata[Self.metadataKey] else {
-                    throw NSError(domain: "SentTurnContext", code: 4,
-                        userInfo: [NSLocalizedDescriptionKey: "The user row carries no sent context to record delivered recent life on."])
-                }
-                sent["lifeShown"] = .array(Self.lifeShown(in: metadata) + shown)
-                metadata[Self.metadataKey] = .object(sent)
-                row["metadata"] = .object(metadata)
-                return [.object(row)]
-            }) else { return }
-            try ContactThread.replace(updated, to: path)
+        _ = try await updateUserRow(sessionID: sessionID, runID: runID, userMessageID: userMessageID, dataRoot: dataRoot) { row in
+            guard case .object(var metadata)? = row["metadata"], case .object(var sent)? = metadata[Self.metadataKey] else {
+                throw NSError(domain: "SentTurnContext", code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "The user row carries no sent context to record delivered recent life on."])
+            }
+            sent["lifeShown"] = .array(Self.lifeShown(in: metadata) + shown)
+            metadata[Self.metadataKey] = .object(sent)
+            row["metadata"] = .object(metadata)
         }
     }
 
@@ -90,38 +80,43 @@ package struct SentTurnContext: Sendable {
     }
 
     private func persistMetadata(sessionID: String, runID: String, userMessageID: String?,
-                                 row rendered: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async throws {
+                                 row rendered: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async throws -> (lines: Int?, keptRows: Bool)? {
+        try await Self.updateUserRow(sessionID: sessionID, runID: runID, userMessageID: userMessageID, dataRoot: dataRoot) { row in
+            var metadata: [String: JSONValue]
+            if case .object(let value)? = row["metadata"] { metadata = value }
+            else if row["metadata"] == nil || row["metadata"] == .null { metadata = [:] }
+            else {
+                throw NSError(domain: "SentTurnContext", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "The user row's metadata is unreadable; it was left unchanged."])
+            }
+            var sent = self
+            if userMessageID == nil, let rendered, row["id"] == .string(rendered.messageID) {
+                sent.replay = Replay(stamp: rendered.stamp, origin: rendered.originLabel)
+            } else {
+                sent.replay = SentTurnContext(metadata: metadata)?.replay
+            }
+            var kept = sent.json.objectValue ?? [:]
+            let shown = Self.lifeShown(in: metadata)
+            if !shown.isEmpty { kept["lifeShown"] = .array(shown) }
+            metadata[Self.metadataKey] = .object(kept)
+            row["metadata"] = .object(metadata)
+        }
+    }
+
+    private static func updateUserRow(sessionID: String, runID: String, userMessageID: String?, dataRoot: URL?,
+                                      edit: @Sendable (inout [String: JSONValue]) throws -> Void) async throws -> (lines: Int?, keptRows: Bool)? {
         guard let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionID) else {
             throw NSError(domain: "SentTurnContext", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid context transcript session."])
         }
         let path = (dataRoot ?? PersistenceCore.defaultDataRoot()).appendingPathComponent("chat/messages/\(safe).jsonl")
-        try await DurableFiles.withFileLock(path) {
-            let bytes = try Data(contentsOf: path)
-            guard let updated = try ContactThread.editingRow(in: bytes, matching: { row in
+        return try await DurableFiles.withFileLock(path) {
+            let counts = ChatTranscriptLineCountCache.shared
+            let before = counts.verifiedStamp(at: path)
+            guard let saved = try ContactThread.editRow(at: path, revision: before, matching: { row, _ in
                 Self.matches(row, runID: runID, userMessageID: userMessageID)
-            }, replacement: { original in
-                var row = original
-                var metadata: [String: JSONValue]
-                if case .object(let value)? = row["metadata"] { metadata = value }
-                else if row["metadata"] == nil || row["metadata"] == .null { metadata = [:] }
-                else {
-                    throw NSError(domain: "SentTurnContext", code: 3,
-                        userInfo: [NSLocalizedDescriptionKey: "The user row's metadata is unreadable; it was left unchanged."])
-                }
-                var sent = self
-                if userMessageID == nil, let rendered, original["id"] == .string(rendered.messageID) {
-                    sent.replay = Replay(stamp: rendered.stamp, origin: rendered.originLabel)
-                } else {
-                    sent.replay = SentTurnContext(metadata: metadata)?.replay
-                }
-                var kept = sent.json.objectValue ?? [:]
-                let shown = Self.lifeShown(in: metadata)
-                if !shown.isEmpty { kept["lifeShown"] = .array(shown) }
-                metadata[Self.metadataKey] = .object(kept)
-                row["metadata"] = .object(metadata)
-                return [.object(row)]
-            }) else { return }
-            try ContactThread.replace(updated, to: path)
+            }, edit: edit) else { return nil }
+            guard let before, let written = saved.written else { return (nil, false) }
+            return (counts.carryCount(at: path, from: before, to: written), saved.keptRows)
         }
     }
 }

@@ -9,7 +9,7 @@ import AppKit
 #else
 import UIKit
 #endif
-// Blueprint: | `TranscriptReaderCore.swift` | TextKit document edits, the reader's place held by line, paced reveal, folds and hosted views; paragraphs fitted to the reader's own width; the user's sent messages drawn after the document's end until it carries them |
+// Blueprint: | `TranscriptReaderCore.swift` | TextKit document edits, the reader's place held by line while the document lays out in timed slices, paced reveal, folds and hosted views; paragraphs fitted to the reader's own width and, on the Mac, given the window's own inks; the user's sent messages drawn after the document's end until it carries them |
 
 @MainActor
 open class TranscriptReaderCore: NSObject {
@@ -32,11 +32,11 @@ open class TranscriptReaderCore: NSObject {
         public let wasHidden: Bool
     }
 
-    private struct Place {
-        var block: Int
-        var id: String
-        var character: Int
-        var offset: CGFloat
+    public struct Place: Equatable {
+        public internal(set) var block: Int
+        public let id: String
+        let character: Int
+        let offset: CGFloat
     }
 
     private struct NativeParagraph {
@@ -61,6 +61,8 @@ open class TranscriptReaderCore: NSObject {
     public let rules: TranscriptReaderRules
 
     private var feedObservation: Task<Void, Never>?
+    private var layoutPlace: Place?
+    public var layoutOffset: Int?
     public var readerID = UUID()
     public var appliedScript: UUID?
     public var pendingOpen = true
@@ -68,7 +70,7 @@ open class TranscriptReaderCore: NSObject {
     public var following = true
     public private(set) var shown = TranscriptDocument.empty
     public private(set) var lengths: [Int] = []
-    private var startsCache: [Int]?
+    private var startsCache: [Int] = []
     public private(set) var index: [String: Int] = [:]
     private var native: [String: NativeParagraph] = [:]
     private var fitted: [String: Int] = [:]
@@ -96,6 +98,7 @@ open class TranscriptReaderCore: NSObject {
     open var textOrigin: CGPoint { .zero }
     open var readingTop: CGFloat { 0 }
     open var holdsScroll: Bool { false }
+    open var hasMoreLayout: Bool { false }
     open var reachesEnd: Bool? { nil }
     open var revealsAtOnce: Bool { true }
     open var feed: FaceFeed? { nil }
@@ -132,20 +135,9 @@ open class TranscriptReaderCore: NSObject {
     open func fitStyle(_ block: TranscriptBlock) throws -> NSParagraphStyle? { nil }
 
 
-    public func starts() -> [Int] {
-        if let startsCache { return startsCache }
-        var out: [Int] = []
-        out.reserveCapacity(lengths.count)
-        var at = 0
-        for length in lengths {
-            out.append(at)
-            at += length + 1
-        }
-        startsCache = out
-        return out
-    }
+    public func starts() -> [Int] { startsCache }
 
-    public func start(_ block: Int) -> Int { starts()[block] }
+    public func start(_ block: Int) -> Int { startsCache[block] }
 
     public func block(atCharacter character: Int) -> Int? {
         let starts = starts()
@@ -181,11 +173,17 @@ open class TranscriptReaderCore: NSObject {
         return Set(shown.blocks[first...last].map(\.id))
     }
 
-    private func reindex() {
-        index = Dictionary(shown.blocks.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { _, last in last })
+    private func updateOffsets(from first: Int) {
+        startsCache.removeSubrange(first...)
+        var offset = first == 0 ? 0 : startsCache[first - 1] + lengths[first - 1] + 1
+        for length in lengths[first...] {
+            startsCache.append(offset)
+            offset += length + 1
+        }
     }
 
     public func clearDocument() {
+        layoutPlace = nil
         stopLink()
         live = nil
         let gone = Set(shown.blocks.map(\.id)).union(sentBodies.keys)
@@ -199,13 +197,15 @@ open class TranscriptReaderCore: NSObject {
         sentLength = 0
         hiddenLive = []
         lengths = []
-        startsCache = nil
+        startsCache = []
         index = [:]
         folds.openFolds = []
     }
 
 
-    private func recordPlace() -> Place? {
+    public func releaseLayoutPlace() { layoutPlace = nil }
+
+    public func recordPlace() -> Place? {
         guard let viewport = layout.textViewportLayoutController.viewportRange else { return nil }
         let top = readingTop
         let originY = textOrigin.y
@@ -225,19 +225,21 @@ open class TranscriptReaderCore: NSObject {
         return place
     }
 
-    private func restore(_ place: Place) {
+    @discardableResult
+    public func restore(_ place: Place, at block: Int) -> Bool {
         moving {
-            guard lengths.indices.contains(place.block) else { return }
-            let character = start(place.block) + (shown.blocks[place.block].id == place.id ? min(place.character, lengths[place.block]) : 0)
-            guard let location = location(at: character) else { return }
-            guard let laying = layout.textLayoutFragment(for: location)?.rangeInElement else { return }
+            guard lengths.indices.contains(block) else { return false }
+            let character = start(block) + (shown.blocks[block].id == place.id ? min(place.character, lengths[block]) : 0)
+            guard let location = location(at: character),
+                  let laying = layout.textLayoutFragment(for: location)?.rangeInElement else { return false }
             layout.ensureLayout(for: laying)
-            guard let fragment = layout.textLayoutFragment(for: location) else { return }
+            guard let fragment = layout.textLayoutFragment(for: location) else { return false }
             let inElement = character - content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
             let line = fragment.textLineFragments.last { $0.characterRange.location <= inElement }
             let now = fragment.layoutFragmentFrame.minY + (line?.typographicBounds.minY ?? 0) + textOrigin.y - readingTop
             let shift = now - place.offset
             if abs(shift) > 0.01 { shiftScroll(by: shift) }
+            return true
         }
     }
 
@@ -245,21 +247,27 @@ open class TranscriptReaderCore: NSObject {
                              _ change: () -> Void) {
         let wasAtEnd = follows && !pendingOpen && following && !holdsScroll
         moving {
-            let place = wasAtEnd || pendingOpen ? nil : recordPlace()
+            let place = wasAtEnd || pendingOpen ? nil : layoutPlace ?? recordPlace()
             change()
             guard !pendingOpen else { return }
             if wasAtEnd {
+                layoutPlace = nil
                 landAtEnd()
             } else if var place {
                 willRestorePlace()
                 if let position = index[place.id] {
+                    let movedDown = position > place.block
                     place.block = position
-                } else if place.block >= editStart + removed {
-                    place.block += inserted - removed
-                } else if place.block >= editStart {
-                    place.block = min(editStart, lengths.count - 1)
+                    layoutPlace = hasMoreLayout && (movedDown || layoutPlace != nil) ? place : nil
+                } else {
+                    layoutPlace = nil
+                    if place.block >= editStart + removed {
+                        place.block += inserted - removed
+                    } else if place.block >= editStart {
+                        place.block = min(editStart, lengths.count - 1)
+                    }
                 }
-                if place.block >= 0 { restore(place) }
+                if place.block >= 0 { restore(place, at: place.block) }
                 if !follows, let reached = reachesEnd { following = reached }
             }
         }
@@ -301,6 +309,7 @@ open class TranscriptReaderCore: NSObject {
             acknowledge(.rebase)
             return
         }
+        FaceLinkLog.during = .transcript(script: packet.id)
         do {
             var end = 0
             for edit in packet.edits {
@@ -311,7 +320,7 @@ open class TranscriptReaderCore: NSObject {
                 end = edit.start + edit.removed
             }
             var replacements: [String: NativeParagraph] = [:]
-            for paragraph in packet.edits.flatMap(\.inserted) {
+            for paragraph in packet.edits.lazy.flatMap(\.inserted) {
                 replacements[paragraph.block.id] = try nativeParagraph(paragraph)
             }
             let previousReveal = live?.cuts.keys.map { $0 } ?? []
@@ -333,10 +342,9 @@ open class TranscriptReaderCore: NSObject {
                 let single = changed.count == 1
                 let gone = Set(changed.flatMap { edit in
                     shown.blocks.dropFirst(edit.start).prefix(edit.removed).map(\.id)
-                }).subtracting(changed.flatMap { $0.inserted.map { $0.block.id } })
-                let nextNative = native.merging(replacements) { _, next in next }
-                let resolved = try changed.map { try resolve($0, paragraphs: nextNative) }
-                native = nextNative
+                }).subtracting(replacements.keys)
+                let resolved = try changed.map { try resolve($0, paragraphs: replacements) }
+                for (id, paragraph) in replacements { native[id] = paragraph }
                 var carriedSends: [[TranscriptRenderedParagraph]] = []
                 keepingPlace(editStart: first.start, removed: single ? first.removed : 0,
                              inserted: single ? first.inserted.count : 0) {
@@ -348,14 +356,17 @@ open class TranscriptReaderCore: NSObject {
                             shown.blocks.replaceSubrange(edit.paragraphs, with: edit.bodies.map { $0.0 })
                             for (block, body) in edit.bodies { rememberVisibility(block.id, body) }
                         }
-                        startsCache = nil
-                        reindex()
+                        for key in gone { index[key] = nil }
+                        for position in first.start..<shown.blocks.count {
+                            index[shown.blocks[position].id] = position
+                        }
+                        updateOffsets(from: first.start)
                         carriedSends = appendSentTail()
                     }
                     layOutDocument(fromBlock: first.start)
                 }
                 continueDocumentLayout()
-                for key in gone { native[key] = nil; hiddenLive.remove(key) }
+                for key in gone { native[key] = nil; fitted[key] = nil; hiddenLive.remove(key) }
                 forgetAttachments(gone)
                 settleCarried(carriedSends)
             }
@@ -401,7 +412,7 @@ open class TranscriptReaderCore: NSObject {
             from = removed > 0 ? start(at) : documentLength
             to = documentLength
             if removed == 0, let last = shown.blocks.last {
-                guard let separator = paragraphs[last.id]?.separator else {
+                guard let separator = (paragraphs[last.id] ?? native[last.id])?.separator else {
                     throw CocoaError(.coderReadCorrupt, userInfo: [NSLocalizedDescriptionKey: "The transcript separator is missing."])
                 }
                 replacement.append(separator)
@@ -442,6 +453,9 @@ open class TranscriptReaderCore: NSObject {
 
     private func nativeParagraph(_ paragraph: TranscriptRenderedParagraph) throws -> NativeParagraph {
         let body = NSMutableAttributedString(attributedString: try NSAttributedString(paragraph.body, including: TranscriptAttributes.self))
+#if canImport(AppKit)
+        TranscriptLook.Mac.ink(body)
+#endif
         if case .attachment(let ref) = paragraph.block.kind, body.length > 0 {
             body.addAttribute(.attachment, value: attachment(blockID: paragraph.block.id, ref: ref, role: paragraph.block.role),
                               range: NSRange(location: 0, length: body.length))
@@ -463,6 +477,23 @@ open class TranscriptReaderCore: NSObject {
         else { return nil }
         let reach = wide ? max(1, last - first + 1) : 0
         return max(0, first - reach)..<min(shown.blocks.count, last + reach + 1)
+    }
+
+    public func advanceDocumentLayout() {
+        let deadline = CACurrentMediaTime() + 0.006
+        while let offset = layoutOffset, CACurrentMediaTime() < deadline {
+            let first = block(atCharacter: offset)
+            let end = first.map { min(lengths.count, $0 + 32) }
+            if let first, let end { refit(first..<end) }
+            guard let from = location(at: offset) else { layoutOffset = nil; return }
+            let stop = end.map { $0 < lengths.count ? start($0) : storage.length } ?? storage.length
+            var reached = offset
+            _ = layout.enumerateTextLayoutFragments(from: from, options: [.ensuresLayout]) { fragment in
+                reached = self.content.offset(from: self.content.documentRange.location, to: fragment.rangeInElement.endLocation)
+                return reached < stop && CACurrentMediaTime() < deadline
+            }
+            layoutOffset = reached > offset && reached < storage.length ? reached : nil
+        }
     }
 
     public func refitViewport() {
@@ -672,20 +703,7 @@ open class TranscriptReaderCore: NSObject {
                 let key = shown.blocks[edit.change.position].id
                 if edit.change.hidden { hiddenLive.insert(key) } else { hiddenLive.remove(key) }
             }
-            if var cached = startsCache, cached.count == lengths.count,
-               cached.indices.contains(firstPosition) {
-                if firstPosition + 1 < cached.count {
-                    startsCache = nil
-                    var at = cached[firstPosition] + lengths[firstPosition] + 1
-                    for position in (firstPosition + 1)..<cached.count {
-                        cached[position] = at
-                        at += lengths[position] + 1
-                    }
-                    startsCache = cached
-                }
-            } else {
-                startsCache = nil
-            }
+            if firstPosition + 1 < lengths.count { updateOffsets(from: firstPosition + 1) }
         }
     }
 
@@ -715,20 +733,25 @@ open class TranscriptReaderCore: NSObject {
         continueDocumentLayout()
     }
 
-    public func relayoutAttachment(_ blockID: String) {
-        let position: Int, characters: NSRange
-        if let found = index[blockID] {
-            position = found
-            characters = NSRange(location: start(found), length: lengths[found])
-        } else if sentBodies[blockID] != nil {
-            position = shown.blocks.count
-            characters = NSRange(location: documentLength, length: sentLength)
-        } else { return }
-        guard let from = location(at: characters.location), let to = location(at: NSMaxRange(characters)),
-              let range = NSTextRange(location: from, end: to) else { return }
-        keepingPlace(editStart: position, removed: 0, inserted: 0) {
-            layout.invalidateLayout(for: range)
-            layOutDocument(fromBlock: position)
+    public func relayoutAttachments(_ blockIDs: Set<String>) {
+        var ranges: [Int: NSTextRange] = [:]
+        for blockID in blockIDs {
+            let position: Int, characters: NSRange
+            if let found = index[blockID] {
+                position = found
+                characters = NSRange(location: start(found), length: lengths[found])
+            } else if sentBodies[blockID] != nil {
+                position = shown.blocks.count
+                characters = NSRange(location: documentLength, length: sentLength)
+            } else { continue }
+            guard ranges[position] == nil, let from = location(at: characters.location),
+                  let to = location(at: NSMaxRange(characters)) else { continue }
+            ranges[position] = NSTextRange(location: from, end: to)
+        }
+        guard let first = ranges.keys.min() else { return }
+        keepingPlace(editStart: first, removed: 0, inserted: 0) {
+            for range in ranges.values { layout.invalidateLayout(for: range) }
+            layOutDocument(fromBlock: first)
             layout.textViewportLayoutController.layoutViewport()
         }
         continueDocumentLayout()

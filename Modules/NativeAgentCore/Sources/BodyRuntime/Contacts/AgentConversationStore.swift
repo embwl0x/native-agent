@@ -6,7 +6,7 @@ import MacNerves
 import MindCore
 import SenseCore
 import os
-// Blueprint: | `AgentConversationStore.swift` | Retained conversation identity, send evidence and stamped send/queue admission |
+// Blueprint: | `AgentConversationStore.swift` | Retained conversation identity, send evidence and ordered admission of sends and reports to a caller. |
 
 
 
@@ -50,7 +50,7 @@ public struct AgentConversationStore: Sendable {
             guard let index = rows.firstIndex(where: { $0.id == id }) else { return nil }
             let row = rows[index]
             try Self.requireCurrentSend(agent: row.agent, name: row.name, record: id, conversation: Self.destination(row.conversationID, peer: peer),
-                in: rows, scope: scope, turn: turn)
+                in: rows, scope: scope, turn: turn, peer: peer)
             if try reconcileDeniedApprovals(&rows) { try save(rows, committed: committed) }
             return rows[index]
         }
@@ -63,8 +63,11 @@ public struct AgentConversationStore: Sendable {
     }
 
     private static func requireCurrentSend(agent: String, name: String, record: String?, conversation: String?,
-                                           in rows: [AgentConversationRecord], scope: String, turn: Turn?) throws {
+                                           in rows: [AgentConversationRecord], scope: String, turn: Turn?, peer: AgentPeerContact?) throws {
         guard let turn else { return }
+        if let peer, turn.verifiedSessionID == scope, agent == "peer:" + peer.id,
+           let conversation, ownThread(scope: scope, agent: agent) == conversation,
+           ToolDispatcher.hostPullConversation(peer: peer, requested: conversation) == conversation { return }
         let seen = turn.seenAgentExchanges
         var unseen: [AgentConversationExchange] = []
         for row in rows {
@@ -85,12 +88,11 @@ public struct AgentConversationStore: Sendable {
 
     public func recordsUnlocked() throws -> [AgentConversationRecord] { try load() }
 
-    func namedLabels(for agents: Set<String>) throws -> [String] {
-        guard !agents.isEmpty else { return [] }
-        return try loadCommitted().compactMap { row in
-            guard agents.contains(row.agent),
-                  row.takenName == true else { return nil }
-            return row.label
+    func namedLabels(for agents: Set<String>) throws -> [String: Set<String>] {
+        guard !agents.isEmpty else { return [:] }
+        return try loadCommitted().reduce(into: [:]) { labels, row in
+            guard agents.contains(row.agent), row.takenName == true else { return }
+            labels[row.agent, default: []].insert(row.label)
         }
     }
 
@@ -231,7 +233,8 @@ public struct AgentConversationStore: Sendable {
                       personInitiated: Bool = false,
                       supersedeWaiting: Bool = false, expectsReply: Bool? = nil,
                       reservation: String? = nil, messageID: String? = nil, steeredBy: [String],
-                      continuingTurn: Turn? = nil, peer: AgentPeerContact? = nil, exactConversation: String? = nil) throws -> AgentConversationRecord {
+                      continuingTurn: Turn? = nil, peer: AgentPeerContact? = nil, exactConversation: String? = nil,
+                      resend: UserInitiatedSend.Resend? = nil) throws -> AgentConversationRecord {
         if let messageID, messageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ToolFailureError("message_id must be a non-empty protocol message string.",
                 argumentPath: "message_id", effects: .none)
@@ -245,14 +248,21 @@ public struct AgentConversationStore: Sendable {
         }
         return try locked { rows, committed in
             let ownHeld = label == nil ? Self.ownThread(scope: scopeSessionID, agent: agent) : nil
-            var old = try record.flatMap { id in rows.first { $0.id == id && $0.agent == agent } }
-                ?? select(rows, scope: scopeSessionID, agent: agent, label: label)
-                ?? (fresh || ownHeld != nil ? nil : try Self.continuing(rows, agent: agent, label: label))
+            var old: AgentConversationRecord?
+            if let resend {
+                guard !fresh, reservation == nil, personInitiated, record == resend.record,
+                      let exact = rows.first(where: { $0.id == resend.record && $0.agent == agent }) else { throw Failure.movedOn }
+                old = exact
+            } else {
+                old = try record.flatMap { id in rows.first { $0.id == id && $0.agent == agent } }
+                    ?? select(rows, scope: scopeSessionID, agent: agent, label: label)
+                    ?? (fresh || ownHeld != nil ? nil : try Self.continuing(rows, agent: agent, label: label))
+            }
             let requested = fresh ? exactConversation : (old?.conversationID ?? ownHeld)
             let destination = continuingTurn == nil ? (fresh ? nil : requested) : Self.destination(requested, peer: peer)
             if !personInitiated, reservation == nil {
                 try Self.requireCurrentSend(agent: agent, name: name, record: fresh ? nil : old?.id, conversation: destination,
-                    in: rows, scope: scopeSessionID, turn: continuingTurn)
+                    in: rows, scope: scopeSessionID, turn: continuingTurn, peer: peer)
             }
             let reconciled = try reconcileDeniedApprovals(&rows)
             if reconciled {
@@ -271,8 +281,7 @@ public struct AgentConversationStore: Sendable {
                 throw Failure(message: "That queued message was withdrawn before it went; nothing was sent.")
             }
             if !fresh, let old, old.peerRouteFingerprint != fingerprint {
-                throw Failure(
-                    message: "This contact's connection changed. Start a separate conversation explicitly; the existing conversation has been preserved.")
+                throw Failure(message: Self.routeChanged)
             }
             if fresh, label != nil, old != nil {
                 throw Failure(message: "That conversation name is already in use. Choose a different name for a separate conversation.")
@@ -280,8 +289,10 @@ public struct AgentConversationStore: Sendable {
             var row: AgentConversationRecord
             if !fresh, let old {
                 row = old
+                if let resend { try row.consumeHeld(resend, scope: scopeSessionID) }
                 row.scopeSessionID = scopeSessionID
             } else {
+                guard resend == nil else { throw Failure.movedOn }
                 guard rows.count < 512 else { throw Failure(message: "The saved conversation limit has been reached.") }
                 let id = UUID().uuidString.lowercased()
                 row = AgentConversationRecord(id: id, scopeSessionID: scopeSessionID, agent: agent, name: name,
@@ -301,6 +312,8 @@ public struct AgentConversationStore: Sendable {
             if resumed == nil { exchange.scopeSessionID = scopeSessionID }
             exchange.messageID = messageID
             exchange.expectsReply = expectsReply
+            exchange.replaces = resend?.item ?? exchange.replaces
+                ?? reservation.flatMap { id in row.queued?.first(where: { $0.id == id })?.replaces }
             exchange.phase = "sending"; exchange.status = "sending"; exchange.settledAt = nil
             exchange.lifeID = row.lifeID
             row.exchanges = try AgentConversationExchange.bounded((row.exchanges ?? []).filter { $0.id != row.operationID } + [exchange], file: fileURL)
@@ -330,6 +343,7 @@ public struct AgentConversationStore: Sendable {
 
     public func enqueue(id: String, scopeSessionID: String, text: String, byPerson: Bool, turn: Turn, arguments: [String: JSONValue]? = nil,
                         continuingTurn: Turn? = nil, peer: AgentPeerContact? = nil,
+                        resend: UserInitiatedSend.Resend? = nil,
                         stillInFlight: (AgentConversationRecord) throws -> Bool) throws -> (AgentConversationRecord, AgentConversationQueued)? {
         guard !scopeSessionID.isEmpty, scopeSessionID.utf8.count <= 256 else {
             throw Failure(message: "The queued message needs its caller's conversation; nothing was queued.")
@@ -339,9 +353,13 @@ public struct AgentConversationStore: Sendable {
             let row = rows[i]
             if !byPerson, let continuingTurn {
                 try Self.requireCurrentSend(agent: row.agent, name: row.name, record: id, conversation: Self.destination(row.conversationID, peer: peer),
-                    in: rows, scope: scopeSessionID, turn: continuingTurn)
+                    in: rows, scope: scopeSessionID, turn: continuingTurn, peer: peer)
             }
             guard try stillInFlight(rows[i]) else { return nil }
+            if let resend {
+                guard byPerson else { throw Failure.movedOn }
+                try rows[i].consumeHeld(resend, scope: scopeSessionID)
+            }
             guard (rows[i].queued ?? []).count < 20 else {
                 throw Failure(message: "Twenty messages are already queued on this conversation; nothing more was added.")
             }
@@ -349,6 +367,7 @@ public struct AgentConversationStore: Sendable {
                                                text: text, queuedAt: Date(), turn: turn,
                                                byPerson: byPerson ? true : nil, arguments: arguments)
             item.lifeID = try DataRootLife.current(in: fileURL.deletingLastPathComponent().deletingLastPathComponent())
+            item.replaces = resend?.item
             rows[i].queued = (rows[i].queued ?? []) + [item]
             rows[i].updatedAt = Date()
             try save(rows, committed: loadCommitted())
@@ -429,6 +448,7 @@ public struct AgentConversationStore: Sendable {
                 held: detail + " Waiting for the Mac to be free; it will go then.")
             item.lifeID = rows[i].lifeID
             item.waitingForMac = true
+            item.replaces = rows[i].exchanges?.first(where: { $0.id == operation })?.replaces
             rows[i].queued = [item] + (rows[i].queued ?? []).filter { $0.id != operation }
             try save(rows, committed: committed)
         }
@@ -468,7 +488,7 @@ public struct AgentConversationStore: Sendable {
             }
             try save(rows, committed: committed)
             noteReplies(was: before, now: rows[i], from: rows[i].agent,
-                        answer: reply.map { (exchange, $0) }, retained: receipt.flatMap {
+                        answer: reply.map { (exchange, $0, receipt?.objectValue?["reply_from"]?.stringValue) }, retained: receipt.flatMap {
                             if case .object(let fields) = $0, fields["reply_location"] != nil { exchange } else { nil }
                         })
         }
@@ -587,6 +607,8 @@ public struct AgentConversationStore: Sendable {
         fingerprint(peer)
     }
 
+    static let routeChanged = "The contact's connection changed. Check the saved route before continuing. The existing conversation was preserved."
+
     public static func sameRoute(_ saved: String?, _ peer: AgentPeerContact?) -> Bool {
         guard let peer else { return saved == nil }
         return saved == routeFingerprint(peer)
@@ -616,16 +638,22 @@ extension AgentConversationStore {
                 found[peer.id] = ("History unavailable: \(error.localizedDescription)", 0, nil)
                 continue
             }
-            guard let last = lines.last else { continue }
-            let row = records.filter { $0.agent == "peer:" + peer.id }.max { $0.updatedAt < $1.updatedAt }
-            let receipt = ChatGPTDotIPCTransport.owns(peer, recipes: recipes)
-                ? AgentConversationView.dotReply(.object([:]), sentAt: last.mine ? last.at : nil, available: dot.available)
-                : row?.phase == "sending" ? nil : row?.receipt
-            found[peer.id] = (summary(last, answering: lines.dropLast().contains(where: \.mine), row: row, receipt: receipt),
-                              lines.filter { !$0.mine }.count,
-                              last.mine ? receipt.flatMap { if case .object(let fields) = $0 { fields["reply_state"] } else { nil } } : nil)
+            found[peer.id] = lastExchange(in: lines, peer: peer, records: records, recipes: recipes, dot: dot)
         }
         return found
+    }
+
+    static func lastExchange(in lines: [ContactThread.Line], peer: AgentPeerContact, records: [AgentConversationRecord],
+                             recipes: AgentRecipeStore.Snapshot, dot: ChatGPTDotIPCTransport.Snapshot)
+        -> (summary: String, count: Int, replyState: JSONValue?)? {
+        guard let last = lines.last else { return nil }
+        let agent = "peer:" + peer.id
+        let row = records.lazy.filter { $0.agent == agent }.max { $0.updatedAt < $1.updatedAt }
+        let receipt = ChatGPTDotIPCTransport.owns(peer, recipes: recipes)
+            ? AgentConversationView.dotReply(.object([:]), sentAt: last.mine ? last.at : nil, available: dot.available)
+            : row?.phase == "sending" ? nil : row?.receipt
+        return (summary(last, answering: lines.dropLast().contains(where: \.mine), row: row, receipt: receipt),
+                lines.count(where: { !$0.mine }), last.mine ? receipt?.objectValue?["reply_state"] : nil)
     }
 
     private static func summary(_ last: ContactThread.Line, answering: Bool, row: AgentConversationRecord?, receipt: JSONValue?) -> String {

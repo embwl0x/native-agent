@@ -6,33 +6,28 @@ import PersistenceCore
 import MindCore
 import ProviderRouting
 import SenseCore
-// Blueprint: | `ToolDispatcher+Persona.swift` | `ToolDispatcher`; persona writes; build and route owners |
+// Blueprint: | `ToolDispatcher+Persona.swift` | `ToolDispatcher`; persona reads and writes through mind; build and route owners |
 
 
 extension ToolDispatcher {
     private static let personaDocMaxBytes = 64 * 1024
 
-    func impl_get_persona_doc(turn: Turn, input: GetPersonaDocArgs) async throws -> JSONValue {
+    func impl_get_persona_doc(input: GetPersonaDocArgs) async throws -> JSONValue {
         guard let doc = input.doc ?? input.kind else {
             throw AutonomyGateError.toolDenied(reason: "ToolDispatcher: missing or non-string 'doc'")
         }
-        if doc.contains("/") || doc.contains("..") || doc.hasPrefix(".") {
-            throw AutonomyGateError.toolDenied(
-                reason: "ToolDispatcher: invalid persona doc name '\(doc)'"
-            )
+        guard let document = Self.selfDocument(named: doc) else {
+            throw AutonomyGateError.toolDenied(reason: """
+                ToolDispatcher: '\(doc)' is not a document of the self; name one of \(SelfInMind.documents.joined(separator: ", ")) \
+                or surface:<surface>
+                """)
         }
-        let docName = doc.hasSuffix(".md") ? doc : "\(doc).md"
-        let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        let result = PersonaSystemActions.personaRead([:],
-            ConnectorActionContext(repoRoot: rootForRead, dataRoot: dataRoot, personaRoot: personaRoot, turn: turn),
-            selectedDocument: personaRoot.appendingPathComponent(docName))
-        let reply = ToolResult(result)
+        let result = try await readPersona(kind: document.lowercased(), document: document)
         guard case .object(let fields) = result else {
             throw ToolFailureError("Persona reader returned an invalid response.", effects: .none)
         }
         guard case .string(let text)? = fields["content"] else {
-            let error = if case .string? = fields["error"] { reply.failure ?? "" } else { "Persona document read failed." }
-            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher: " + error)
+            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher: " + (ToolResult(result).failure ?? "Persona document read failed."))
         }
         let bytes = Data(text.utf8)
         if bytes.count > Self.personaDocMaxBytes {
@@ -44,30 +39,106 @@ extension ToolDispatcher {
         return .string(text)
     }
 
-    func impl_persona_read(turn: Turn, input: PersonaReadArgs) async throws -> JSONValue {
-        let kind = input.kind
-        let result = PersonaSystemActions.personaRead(["kind": .string(kind)],
-            ConnectorActionContext(repoRoot: rootForRead, dataRoot: dataRoot,
-                                   personaRoot: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), turn: turn))
-        let reply = ToolResult(result)
+    func impl_persona_read(input: PersonaReadArgs) async throws -> JSONValue {
+        let kind = PersonaEngine.canonicalizeKind(input.kind)
+        guard PersonaEngine.personaReadKinds.contains(kind) else {
+            throw AutonomyGateError.toolDenied(
+                reason: "ToolDispatcher persona_read kind must be one of: \(PersonaEngine.personaReadKinds.sorted().joined(separator: ", "))")
+        }
+        let result = try await readPersona(kind: kind, document: kind.uppercased())
         if case .object(let fields) = result, fields["ok"] == .bool(false) {
-            let error = if case .string? = fields["error"] { reply.failure ?? "" } else { "" }
-            if fields["error_code"] == .string("bad_input") {
-                throw AutonomyGateError.toolDenied(reason: "ToolDispatcher persona_read " + error)
-            }
-            if fields["error_code"] == .string("persona_not_found"),
-               let target = PersonaEngine.personaDocumentPath(kind: kind, root: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)) {
-                throw AutonomyGateError.toolDenied(reason: "ToolDispatcher persona_read doc not found at '\(target.path)'")
-            }
-            throw AutonomyGateError.toolDenied(reason: error)
+            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher persona_read: " + (ToolResult(result).failure ?? ""))
         }
         return result
+    }
+
+    private func readPersona(kind: String, document: String) async throws -> JSONValue {
+        let text: String?
+        do {
+            text = try await MemoryStore.selfStorage(dataRoot: dataRoot).selfText(document: document)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return PersonaSystemActions.personaUnreadable(error)
+        }
+        return PersonaSystemActions.personaReadResult(kind: kind, document: document, content: text)
+    }
+
+    private static func selfDocument(named raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bare = name.lowercased().hasSuffix(".md") ? String(name.dropLast(3)) : name
+        if bare.lowercased().hasPrefix(SelfInMind.surfacePrefix) {
+            let surface = String(bare.dropFirst(SelfInMind.surfacePrefix.count))
+            return surface.isEmpty ? nil : SelfInMind.surfaceDocument(surface)
+        }
+        return SelfInMind.documents.first { $0.caseInsensitiveCompare(bare) == .orderedSame }
+    }
+
+    private func personaWriteKind(_ kind: String) throws -> String {
+        let canon = canonicalPersonaKind(kind)
+        if canon == "user" {
+            throw PersonaWriteError.invalidInput(PersonaEngine.memoryOwnedUserDocMessage)
+        }
+        guard PersonaEngine.personaWriteKinds.contains(canon) else {
+            throw PersonaWriteError.invalidInput(
+                "kind must be one of: \(PersonaEngine.personaWriteKinds.sorted().joined(separator: ", "))")
+        }
+        return canon
+    }
+
+    private func changePersona(kind: String, title: String?, content: String, reason: String,
+                               keeping: (@Sendable (_ current: String) throws -> Void)? = nil,
+                               holding: (from: [String], context: MemoryWriteContext)? = nil) async throws -> JSONValue {
+        let canon = try personaWriteKind(kind)
+        let title = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title == "" {
+            throw PersonaWriteError.invalidInput("title is required")
+        }
+        let document = canon.uppercased()
+        let edit = title.map { "\n\n## \($0)\n\(content)" } ?? content
+        let appending = title != nil
+        let changing: @Sendable (String?) throws -> String? = { current in
+            guard let current else { throw PersonaEngineError.underlying("\(document) is not held in mind; nothing was written.") }
+            try keeping?(current)
+            return appending ? PersonaEngine.rstrip(current) + edit : edit
+        }
+        let change: SelfInMind.Change
+        let held: SelfInMind.Held?
+        if let holding {
+            let holdingNow = try await memoryV2.hold(
+                document: document, from: holding.from, reason: reason, context: holding.context, changing)
+            held = holdingNow
+            change = holdingNow.change
+        } else {
+            held = nil
+            change = try await MemoryStore.selfStorage(dataRoot: dataRoot).changeSelf(
+                document: document, by: .agent, reason: reason, changing)
+        }
+        var fields: [String: JSONValue] = [
+            "status": .string("saved"),
+            "ok": .bool(true),
+            "kind": .string(canon),
+        ]
+        if appending {
+            fields["bytes_appended"] = .int(Int64(edit.utf8.count))
+        } else {
+            fields["bytes_written"] = .int(Int64(edit.utf8.count))
+            fields["content_digest"] = change.digest.map(JSONValue.string)
+        }
+        if let held, holding?.from.isEmpty == false {
+            fields["held_from"] = .array(held.graduated.map(JSONValue.string))
+            if !held.stillRecalled.isEmpty {
+                fields["still_recalled"] = .array(held.stillRecalled.map {
+                    .object(["id": .string($0.id), "why": .string($0.why)])
+                })
+            }
+        }
+        return .object(fields)
     }
 
     func impl_persona_write(input: PersonaWriteArgs) async throws -> JSONValue {
         let kind = input.kind
         let content = input.content
-        let engine = PersonaEngine(root: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), dataRoot: dataRoot)
         var retire: [String: String] = [:]
         for (line, why) in input.retire ?? [:] where !why.trimmingCharacters(in: .whitespaces).isEmpty {
             retire[line.trimmingCharacters(in: .whitespacesAndNewlines)] = why
@@ -91,13 +162,10 @@ extension ToolDispatcher {
             }
         }
         do {
-            let result = try await engine.personaWrite(
-                kind: kind,
-                content: content,
-                keeping: canonicalPersonaKind(kind) == "growth" ? keeping : nil
-            )
+            let result = try await changePersona(kind: kind, title: nil, content: content, reason: "persona_tool_write",
+                keeping: canonicalPersonaKind(kind) == "growth" ? keeping : nil)
             var fields: [String: JSONValue] = [:]
-            if case .object(let saved) = personaWriteResultJSON(result) { fields = saved }
+            if case .object(let saved) = result { fields = saved }
             if !retire.isEmpty, canonicalPersonaKind(kind) == "growth" {
                 do {
                     let retired = try store.loadAllStrictly().filter { row in
@@ -108,7 +176,7 @@ extension ToolDispatcher {
                         try await REMTombstoneStore(dataRoot: dataRoot).record(
                             row, reason: retire[row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines)] ?? "")
                     }
-                    try REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
+                    try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
                     fields["retired"] = .array(retired.map { .string($0.proposalText) })
                 } catch {
                     fields["retire_failed"] = .string("GROWTH was written, but retiring its lines failed "
@@ -129,22 +197,62 @@ extension ToolDispatcher {
             .filter { REMGrowthWriter.containsEntryParagraph(body, $0) }
     }
 
-    func impl_persona_append_section(input: PersonaAppendSectionArgs) async throws -> JSONValue {
-        let kind = input.kind
-        let title = input.title
-        let content = input.content
-        let engine = PersonaEngine(root: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+    func impl_persona_append_section(turn: Turn, invocation: ChatToolInvocation, input: PersonaAppendSectionArgs) async throws -> JSONValue {
         do {
-            let result = try await engine.personaAppendSection(
-                kind: kind,
-                title: title,
-                content: content
-            )
-            return personaWriteResultJSON(result)
+            return try await changePersona(kind: input.kind, title: input.title, content: input.content,
+                reason: "persona_section_appended", holding: (from: input.from ?? [], context: personaMemoryContext(turn: turn, invocation: invocation)))
+        } catch let failure as ToolFailureError {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw AutonomyGateError.toolDenied(
                 reason: "ToolDispatcher persona_append_section failed: \(error.localizedDescription)"
             )
+        }
+    }
+
+    private func personaMemoryContext(turn: Turn, invocation: ChatToolInvocation) -> MemoryWriteContext {
+        MemoryWriteContext(turn: turn, senseReads: invocation.senseRead?.senseReads ?? invocation.senseReads,
+                           telling: MemoryRoot.Telling(how: .kept))
+    }
+
+    func impl_persona_rest(turn: Turn, invocation: ChatToolInvocation, input: PersonaRestArgs) async throws -> JSONValue {
+        do {
+            let canon = try personaWriteKind(input.kind)
+            let because = input.because.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !because.isEmpty else { throw PersonaWriteError.invalidInput("because is required: one line saying why it rests") }
+            let rested = try await memoryV2.rest(
+                document: canon.uppercased(), passage: input.passage, because: because, by: .agent,
+                context: personaMemoryContext(turn: turn, invocation: invocation))
+            var fields: [String: JSONValue] = [
+                "status": .string("rested"),
+                "ok": .bool(true),
+                "kind": .string(canon),
+                "memory_id": .string(rested.memory.id),
+                "held_since": .string(rested.heldSince),
+                "content_digest": rested.change.digest.map(JSONValue.string) ?? .null,
+                "bytes_rested": .int(Int64(rested.memory.text.utf8.count)),
+            ]
+            if canon == "growth" {
+                do {
+                    let retired = try await REMConsolidator.retireRestedLessons(rested.change, because: because, dataRoot: dataRoot)
+                    if !retired.isEmpty {
+                        try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
+                        fields["retired"] = .array(retired.map { .string($0.proposalText) })
+                    }
+                } catch {
+                    fields["retire_failed"] = .string("The passage rested, but retiring its REM lines failed "
+                        + "(\(error.localizedDescription)); REM may offer them again.")
+                }
+            }
+            return .object(fields)
+        } catch let failure as ToolFailureError {
+            throw failure
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher persona_rest failed: \(error.localizedDescription)")
         }
     }
 

@@ -66,6 +66,8 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
 
         var isStanceTransition: Bool { stanceChange != nil || relinquishedStance == true }
 
+        public var isTouch: Bool { felt == CognitiveSubstrate.careTouchFelt && by == .world }
+
         public init(at: Date, moved: Double, by: Mover, who: String? = nil, felt: String, note: String,
                     source: String, depthChange: DepthChange? = nil, stancePressure: Stance? = nil,
                     closedGap: Bool? = nil, stanceChange: Stance? = nil, answered: Bool? = nil) {
@@ -228,6 +230,16 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         guard depth != .life || open != nil else { return 0 }
         return abs(charge(at: now)) * (open != nil ? 1.5 : 1)
     }
+
+    public var touchesSinceTakenUp: [Moment] {
+        let since = story.last { $0.by.current == .agent }?.at ?? .distantPast
+        return story.filter { $0.isTouch && $0.at > since }
+    }
+
+    public var touchedSince: String? {
+        let touched = touchesSinceTakenUp
+        return touched.isEmpty ? nil : "touched since by: " + touched.suffix(3).map(\.note).joined(separator: " | ")
+    }
     public mutating func record(_ moment: Moment, changing: (inout CognitiveCare) -> Void = { _ in }) {
         let before = pressure(at: moment.at)
         changing(&self)
@@ -287,7 +299,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     }
 
     mutating func absorbHistory(of other: Self) {
-        story = (story + other.story).sorted { $0.at < $1.at }
+        story = (story + other.story.map { var moment = $0; moment.pressure = nil; return moment }).sorted { $0.at < $1.at }
         if let incoming = other.folded {
             if let existing = folded {
                 let total = existing.count.addingReportingOverflow(incoming.count)

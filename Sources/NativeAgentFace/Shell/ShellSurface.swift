@@ -1,7 +1,7 @@
 import SwiftUI
 import NativeAgentShared
 
-// Blueprint: | `ShellSurface.swift` | Mac place layout and last tab; `ShellSurfaceTabs` and `ShellPlacePage` draw the tabs, page and ask bar |
+// Blueprint: | `ShellSurface.swift` | Mac place layout and last tab; `ShellSurfaceTabs` draws a place's tabs |
 
 extension ShellSurface {
     static func shown(_ layout: SurfaceLayoutAvailability, profile: String) -> [ShellSurfacePages] {
@@ -103,6 +103,7 @@ extension AppModel {
 
 struct ShellSurfaceTabs: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.shellReach) private var reach
     @Environment(\.layoutProfile) private var layoutProfile
     let surface: ShellSurface
     let shown: ShellRailRow
@@ -117,58 +118,12 @@ struct ShellSurfaceTabs: View {
                 ShellTabs(tabs: pages.map { page in
                     ShellTab(key: page, title: words.title(page), identifier: page.identifier,
                              needsYou: waiting && page == .item(.activity))
-                }, selection: Binding(get: { shown }, set: { select($0) }))
+                }, selection: Binding(get: { shown }, set: { select($0) }), reach: { reach?.toward($0, near: $1, from: "tab." + String(describing: $0)) })
+                .id(surface)
+                .transition(.identity)
                 .modifier(ShellPageWordObservation(pages: pages))
                 .padding(.top, NativeAgentSpacing.md)
-                .padding(.horizontal, NativeAgentSpacing.pageInset)
-                .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-        }
-    }
-}
-
-struct ShellPlacePage: View {
-    @Environment(AppModel.self) private var appModel
-    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
-    let shown: ShellRailRow
-    let select: (ShellRailRow) -> Void
-
-    private var item: SidebarItem {
-        if case .item(let item) = shown { item } else { .ownPage }
-    }
-    private var ownPage: String? {
-        if case .page(let id) = shown { id } else { nil }
-    }
-    private var identity: String { ownPage.map { SurfaceLayout.pagePrefix + $0 } ?? item.rawValue }
-
-    var body: some View {
-        let showingChat = shown == .item(.chat)
-        VStack(spacing: 0) {
-            if !showingChat {
-                if let notice = appModel.panelStaleNotice(for: item) {
-                    StalePanelNotice(text: notice)
-                        .padding(.horizontal, NativeAgentSpacing.md)
-                        .padding(.top, NativeAgentSpacing.sm)
-                }
-                if let surface = shown.surface {
-                    ShellSurfaceTabs(surface: surface, shown: shown, select: select)
-                }
-            }
-            ZStack {
-                if !showingChat {
-                    ShellPageContent(item: item, ownPage: ownPage)
-                        .id(identity)
-                        .transition(NativeAgentMotion.fadeIn)
-                }
-            }
-            .animation(nil, value: identity)
-            if !showingChat, !quietOffscreenRead {
-                ShellAskBar(page: identity)
-                    .padding(.horizontal, NativeAgentSpacing.pageInset)
-                    .padding(.vertical, NativeAgentSpacing.sm)
-                    .frame(maxWidth: TodayMetrics.contentWidth)
-                    .frame(maxWidth: .infinity)
+                .pageColumn()
             }
         }
     }

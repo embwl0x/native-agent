@@ -118,6 +118,12 @@ public enum FirstPartyModelCatalog {
     public static let publicGPTProEfforts = ["medium", "high", "xhigh"]
 
     public static let publicOpenAIModels: [FirstPartyModelDescriptor] = [
+        .init(id: "gpt-6.3-astra", name: "GPT-6.3-Astra", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: publicGPT6AstraEfforts, supportsFast: true, usesResponses: true, maxOutputTokens: 128_000),
+        .init(id: "gpt-6.2-astra", name: "GPT-6.2-Astra", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: publicGPT6AstraEfforts, supportsFast: true, usesResponses: true, maxOutputTokens: 128_000),
+        .init(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", contextLength: 1_050_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: publicGPT6AstraEfforts, supportsFast: true, usesResponses: true, maxOutputTokens: 128_000),
         .init(id: "gpt-5.6", name: "GPT-5.6 (Sol alias)", contextLength: 400_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
             supportedReasoningEfforts: publicGPT56Efforts, supportsFast: true),
         .init(id: "gpt-5.6-sol", name: "GPT-5.6 Sol", contextLength: 400_000, supportsJSONMode: true, defaultReasoningEffort: "medium",
@@ -153,6 +159,10 @@ public enum FirstPartyModelCatalog {
     ]
 
     public static let anthropicModels: [FirstPartyModelDescriptor] = [
+        .init(id: "claude-opus-5-6", name: "Claude Opus 5.6", contextLength: 1_000_000, defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
+        .init(id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", contextLength: 1_000_000, defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextLength: 1_000_000, defaultReasoningEffort: "high",
             supportedReasoningEfforts: fullClaudeEfforts),
         .init(id: "claude-opus-5-5", name: "Claude Opus 5.5", contextLength: 1_000_000, defaultReasoningEffort: "medium",
@@ -255,9 +265,23 @@ public enum FirstPartyModelCatalog {
             defaultReasoningEffort: "high", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"]),
     ]
 
+    static let deepSeekModels: [FirstPartyModelDescriptor] = [
+        .init(id: "deepseek-flash", name: "DeepSeek V4.1 Flash", contextLength: 1_048_576, supportsVision: true,
+              supportsJSONMode: true, defaultReasoningEffort: "high", supportedReasoningEfforts: ["none", "low", "high", "max"],
+              adaptiveThinking: false, maxOutputTokens: 393_216),
+        .init(id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", contextLength: 1_048_576, supportsVision: false,
+              supportsJSONMode: true, defaultReasoningEffort: "high", supportedReasoningEfforts: ["none", "low", "high", "max"],
+              adaptiveThinking: false, maxOutputTokens: 393_216),
+    ]
+
+    static func deepSeekModelID(_ model: String) -> String {
+        let id = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return id.hasPrefix("deepseek-v4-flash") ? "deepseek-flash" : id
+    }
+
     public static func descriptor(for modelID: String) -> FirstPartyModelDescriptor? {
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return (publicOpenAIModels + anthropicModels + xAIModels + moonshotModels + kimiCodeModels + metaModels + amazonBedrockModels)
+        return (publicOpenAIModels + anthropicModels + xAIModels + moonshotModels + kimiCodeModels + metaModels + amazonBedrockModels + deepSeekModels)
             .filter { $0.id.lowercased() == id }
             .min { $0.contextLength < $1.contextLength }
     }
@@ -273,13 +297,15 @@ public enum FirstPartyModelCatalog {
     }
 
     public static func listedSpelling(_ modelID: String, providerID: String, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> String? {
-        FirstPartyModelDiscovery.liveDescriptor(for: modelID, route: providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                                                dataRoot: dataRoot)?.id
+        let provider = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return FirstPartyModelDiscovery.liveDescriptor(for: modelID, route: provider, dataRoot: dataRoot)?.id
+            ?? (provider == "deepseek" ? shippedDescriptor(for: modelID, providerID: provider)?.id : nil)
     }
 
     static func shippedDescriptor(for modelID: String, providerID: String) -> FirstPartyModelDescriptor? {
         let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return models(forProviderID: providerID).first { $0.id.lowercased() == id }
+        let lookup = providerID == "deepseek" ? deepSeekModelID(id) : id
+        return models(forProviderID: providerID).first { $0.id.lowercased() == lookup }
     }
 
     public static func models(forProviderID providerID: String) -> [FirstPartyModelDescriptor] {
@@ -293,6 +319,7 @@ public enum FirstPartyModelCatalog {
         case "amazon_bedrock": return amazonBedrockModels
         case "kimi-code": return kimiCodeModels
         case "meta": return metaModels
+        case "deepseek": return deepSeekModels
         default: return []
         }
     }
@@ -330,7 +357,7 @@ public enum FirstPartyModelCatalog {
         let route = providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if FirstPartyModelDiscovery.isLiveRoute(route) {
             let list = FirstPartyModelDiscovery.currentList(route: route, dataRoot: dataRoot)
-            return !list.isLive || list.row(for: id) != nil
+            return !list.isLive || list.row(for: route == "deepseek" ? deepSeekModelID(id) : id) != nil
         }
         return catalog.contains { $0.id.lowercased() == id }
     }
@@ -410,21 +437,21 @@ public enum FirstPartyExecutionControls {
         providerID: String,
         stopReason: String?,
         expectedOutput: String
-    ) -> LLMError {
+    ) -> any Error {
         anthropicEmptyStreamError(providerID: providerID, stopReason: stopReason,
             boundary: LLMToolBoundaryReason(stopReason: stopReason), expectedOutput: expectedOutput)
     }
 
     static func anthropicEmptyStreamError(
         providerID: String, stopReason: String?, boundary: LLMToolBoundaryReason?, expectedOutput: String
-    ) -> LLMError {
+    ) -> any Error {
         switch boundary {
-        case .outputLimit: return .outputLengthLimit(partial: "")
+        case .outputLimit: return LLMError.outputLengthLimit(partial: "")
         case .refusal:
-            return .providerError(message:
+            return LLMError.providerError(message:
                 "\(providerID): model declined to answer (stop_reason=refusal)")
         default:
-            return .underlying(message:
+            return ProviderFailure.Diagnostic(cause: .emptyCompletion, detail:
                 "\(providerID): stream completed with no \(expectedOutput) "
                 + "(stop_reason=\(stopReason ?? "absent"))")
         }

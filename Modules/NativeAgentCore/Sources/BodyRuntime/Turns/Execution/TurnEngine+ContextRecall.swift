@@ -84,7 +84,7 @@ extension TurnEngine {
         return (userMemoryCore, userEstablished)
     }
 
-    func recallMemories(_ gathering: ContextGathering, surface: String, recallQueryOverride: String?,
+    func recallMemories(_ gathering: ContextGathering, surface: String, sessionID: String?, recallQueryOverride: String?,
         recallHistory: [SessionHistoryPromptRenderer.Renderable]?, preparedContextTurn: ContextPreparedTurn?, crossSessionRecall: Bool)
         async throws -> (remPins: [REMPin], recalled: [MemoryRecallHit], servedContextMemoryIDs: [String], contextFlowMemoryAtomCount: Int?) {
         let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget, recallRepairRoot = gathering.recallRepairRoot
@@ -92,7 +92,7 @@ extension TurnEngine {
         var remPins: [REMPin] = []
         if let dataRoot = remPinsDataRoot {
             do {
-                if let index = try REMPinsReader.read(dataRoot: dataRoot) {
+                if let index = try await REMPinsReader.read(dataRoot: dataRoot) {
                     remPins = REMPinsReader.latest(index, latestN: 3)
                     RepairOwed.settle(dataRoot, operation: "rem_pins.read",
                         evidence: .init(source: "rem_pins.json", id: "turn_pins"))
@@ -123,16 +123,18 @@ extension TurnEngine {
             servedContextMemoryIDs = preparedContextTurn.selectedMemoryRecordIDs
         } else if let memory, crossSessionRecall {
             let expandedRecallQuery: String?
-            if recallQueryOverride == nil, let recallHistory {
+            if let query = recallQueryOverride ?? gathering.recallSubject {
+                expandedRecallQuery = query
+            } else if let recallHistory, let sessionID {
                 expandedRecallQuery = await gathering.trace.measure(.recallQuery) {
                     SessionHistoryPromptRenderer.recallQuery(
-                        userMessage: queryMessage, renderables: recallHistory
+                        userMessage: queryMessage, renderables: recallHistory, sessionID: sessionID
                     )
                 }
                 gathering.trace.setFlag("history.recallQueryBuilt", true)
                 gathering.trace.setCount("history.recallQueryChars", expandedRecallQuery?.count ?? 0)
             } else {
-                expandedRecallQuery = recallQueryOverride
+                expandedRecallQuery = nil
             }
             let recallQuery = expandedRecallQuery?
                 .trimmingCharacters(in: .whitespacesAndNewlines)

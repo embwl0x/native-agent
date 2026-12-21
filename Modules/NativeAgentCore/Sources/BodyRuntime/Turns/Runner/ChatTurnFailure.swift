@@ -77,6 +77,7 @@ public enum ChatTurnFailure: Equatable {
     public static let notSentWork = "not sent"
 
     public static func work(for error: Error) -> String {
+        if (error as? TurnEngineError)?.beforeWork != nil { return notSentWork }
         let text = error.localizedDescription.lowercased()
         let neverConnected = [
             "not connected to internet", "code=-1009", "cannot connect to", "code=-1004",

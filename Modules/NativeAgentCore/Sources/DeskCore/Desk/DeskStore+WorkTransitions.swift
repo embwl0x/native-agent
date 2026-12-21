@@ -71,7 +71,8 @@ extension DeskStore {
             refreshRefs: refreshRefs, waitingOn: waitingOn
         )
     }
-    func addQueueStep(_ incoming: DeskStep, replacing: MyQueue.Entry? = nil, matchingWords: Bool = true, resumeRun: String? = nil) async throws
+    func addQueueStep(_ incoming: DeskStep, replacing: MyQueue.Entry? = nil, matchingWords: Bool = true, resumeRun: String? = nil,
+                      capturing: Bool = false, addition: String? = nil) async throws
         -> (entry: MyQueue.Entry, change: MyQueue.Change) {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
@@ -106,6 +107,10 @@ extension DeskStore {
             step.lifeID = try DataRootLife.current(in: dataRoot)
             if let same {
                 if incoming.source != nil, replacing == nil { step = same.step }
+                if replacing == nil, same.step.quietReport != step.quietReport {
+                    throw ToolFailureError("This step already exists as \(same.name). Change its reporting with queue.update.",
+                                           argumentPath: "$.report", effects: .none)
+                }
                 step.promiseCaptures = incoming.promiseCaptures
                 step.peers = incoming.peers
                 step.elevated = incoming.elevated
@@ -136,7 +141,10 @@ extension DeskStore {
                 alias: Self.nextAlias(parentHandle: nil, parentAlias: nil, base: feed.base, ops: feed.ops), title: title,
                 laneOf: nil, findingKey: resumeRun.map { "ability.resume:" + $0 }) : nil
             var bodies = try Self.queueStepBodies(step, opening: opening, after: same?.step)
-            if let same, same.item.title != title { bodies.append(.updateTitle(title: title, summary: nil)) }
+            if let addition { bodies.append(.appendNote(text: addition, author: "agent")) }
+            if let same, same.item.title != title, !capturing || title == step.withheldTitle {
+                bodies.append(.updateTitle(title: title, summary: nil))
+            }
             let ops = bodies.map { DeskOp(handle: handle, body: $0) }
             for (index, op) in ops.enumerated() {
                 try Self.validateHierarchyTransition(op, in: state)
@@ -146,7 +154,7 @@ extension DeskStore {
                     state = reduction.state
                 }
             }
-            let committed = try await commitUnlocked(ops, feed: feed)
+            let committed = try await commitUnlocked(ops, feed: feed, atomicBatch: capturing && ops.count > 1)
             guard let entry = committed.state.items.first(where: { $0.handle == handle }).flatMap(MyQueue.entry) else {
                 throw DeskError.unknownHandle(handle)
             }
@@ -156,7 +164,7 @@ extension DeskStore {
     private static func sameCommitment(_ open: DeskStep, _ incoming: DeskStep) -> Bool {
         func destination(_ route: JSONValue?) -> JSONValue? {
             guard var fields = route?.objectValue else { return route }
-            for key in ["replyTo", "correlationId", "workIdentity", "answerExperienceID", "declaredRemote"] { fields[key] = nil }
+            for key in ["replyTo", "correlationId", "workIdentity", "answerExperienceID", "declaredRemote", "senderIsNotOwner"] { fields[key] = nil }
             return .object(fields)
         }
         return open.origin == incoming.origin && open.session == incoming.session
@@ -250,7 +258,7 @@ extension DeskStore {
                 throw DeskError.findingArchived(handle: archived.handle)
             }
             if !reopenKeyed, let existing = keyed.first,
-               existing.status.isTerminal || existing.assignee == "owner" || existing.waitingOn == "owner" {
+               existing.status.isTerminal || DeskNextMove.party(existing, dataRoot: dataRoot) == .owner {
                 return CreateResult(item: existing, reusedEquivalent: true)
             }
             if let existing = keyed.first(where: { !$0.status.isTerminal }) ?? keyed.first {
@@ -290,7 +298,7 @@ extension DeskStore {
                 guard let staged = priorState.items.first(where: { $0.handle == existing.handle }) else {
                     throw DeskError.unknownHandle(existing.handle)
                 }
-                let newRefs = if !refreshRefs && !staged.status.isTerminal && staged.assignee != "owner" && staged.waitingOn != "owner" {
+                let newRefs = if !refreshRefs && !staged.status.isTerminal && DeskNextMove.party(staged, dataRoot: dataRoot) != .owner {
                     Self.missingFilingRefOps(refs, for: staged)
                 } else { [DeskOp]() }
                 let updates = ops + newRefs
@@ -476,7 +484,8 @@ extension DeskStore {
         waitingOn: String? = nil,
         progress: DeskProgress? = nil,
         assignee: String? = nil,
-        laneOf: String? = nil
+        laneOf: String? = nil,
+        sources: [String] = []
     ) async throws -> DeskOp {
         func normalized(_ value: String?, field: String) throws -> String? {
             guard let value else { return nil }
@@ -498,7 +507,7 @@ extension DeskStore {
                 assignee: normalizedAssignee,
                 laneOf: normalizedLaneOf
             )
-        ))
+        ), sources: sources)
     }
     @discardableResult
     public func updateTitle(_ handle: String, title: String? = nil, summary: String? = nil) async throws -> DeskOp {
@@ -508,26 +517,27 @@ extension DeskStore {
     public func addRef(_ handle: String, ref: DeskRef) async throws -> DeskOp {
         try await appendValidated(DeskOp(handle: handle, body: .addRef(ref: beginStep(ref))))
     }
-    func attachCapturedStepUnlocked(_ incoming: DeskStep, to handle: String) async throws {
+    func attachCapturedStepUnlocked(_ incoming: DeskStep, to expected: DeskItem, addition: String?) async throws {
+        let handle = expected.handle
         let feed = try await readFeedUnlocked()
         let state = Self.compact(base: feed.base, feed.ops)
-        guard let item = state.items.first(where: { $0.handle == handle }) else {
-            throw DeskError.unknownHandle(handle)
-        }
+        guard let item = state.items.first(where: { $0.handle == handle }),
+              item.updatedAt == expected.updatedAt else { throw MyQueue.Superseded() }
         var step = incoming
         step.filedAt = DeskClock.commitStamp(notBefore: item.updatedAt)
         let title = step.title(dataRoot: dataRoot)
         var ops: [DeskOp] = []
-        if item.title != title {
+        if item.title != title, title == step.withheldTitle {
             ops.append(DeskOp(handle: handle, body: .updateTitle(title: title, summary: nil)))
         }
+        if let addition { ops.append(DeskOp(handle: handle, body: .appendNote(text: addition, author: "agent"))) }
         let ref = try beginStep(DeskRef(kind: .step(step)))
         ops.append(DeskOp(handle: handle, body: .addRef(ref: ref)))
         for op in ops {
             try Self.validateHierarchyTransition(op, in: state)
             try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
         }
-        try await commitUnlocked(ops, feed: feed)
+        try await commitUnlocked(ops, feed: feed, atomicBatch: ops.count > 1)
     }
     private func beginStep(_ incoming: DeskRef) throws -> DeskRef {
         var ref = incoming

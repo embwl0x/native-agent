@@ -178,7 +178,7 @@ public struct TurnContinuationRuntime: Sendable {
     }
 
     private func returnIfSettled(_ item: DeskItem, store: DeskStore) async throws {
-        guard var record = item.continuation, !item.requiresOwnerInput, !item.status.isTerminal else { return }
+        guard var record = item.continuation, !item.waitsOnParty, !item.status.isTerminal else { return }
         let interrupted = record.state == .running ? record.processID != DeskContinuationScope.processID
             : record.state == .ready && record.reason == "turn_interrupted"
         guard record.state == .ready || interrupted else { return }
@@ -285,11 +285,12 @@ public struct TurnContinuationRuntime: Sendable {
               let sources = checkpoint.peerSources else {
             throw DeskContinuationError.unavailable
         }
+        let unrouted = checkpoint.attentionBatchID != nil && checkpoint.replyRoute["unrouted"] == .bool(true)
         let envelope = saved.replacing(commandSignatureVerified: .some(checkpoint.commandSignatureVerified),
-            declaredRemote: .some(checkpoint.declaredRemote))
+            deliveryRoute: unrouted ? .some(nil) : nil, declaredRemote: .some(checkpoint.declaredRemote))
         let request = followUpRequest(message: checkpoint.userMessage, sessionID: checkpoint.sessionId,
             fileAccess: checkpoint.fileAccess, surface: checkpoint.surface, envelope: envelope,
-            replyRoute: route.chatToolReplyRoute, pinnedRunID: checkpoint.runId)
+            replyRoute: unrouted ? nil : route.chatToolReplyRoute, pinnedRunID: checkpoint.runId)
         _ = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
         let client = engine.chatClient(profile: profile, approvalFiler: profile == .telegram ? telegramApprovalFiler() : nil)
         let store = DeskStore(dataRoot: dataRoot)
@@ -494,7 +495,7 @@ public struct TurnContinuationRuntime: Sendable {
     }
 
     private func followUpRequest(message: String, sessionID: String?, fileAccess: String, surface: String,
-        envelope: TurnEnvelope, replyRoute: TurnEnvelope.DeliveryRoute, pinnedRunID: String?? = nil) -> TurnRequest {
+        envelope: TurnEnvelope, replyRoute: TurnEnvelope.DeliveryRoute?, pinnedRunID: String?? = nil) -> TurnRequest {
         TurnRequest(message: message, sessionID: sessionID, fileAccess: fileAccess,
             surface: surface, suppressUserAppend: true, envelope: envelope, verifiedSessionID: .some(sessionID),
             verifiedChatID: .some(envelope.verifiedChatId), verifiedUserID: .some(envelope.verifiedUserId),

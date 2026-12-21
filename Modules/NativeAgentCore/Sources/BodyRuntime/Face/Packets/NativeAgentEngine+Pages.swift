@@ -142,7 +142,7 @@ extension NativeAgentEngine {
         await watch(page: "providers", paths: [], read: providers.faceRead(on: pages))
         await watch(page: "connectors", paths: connectorsFacePaths, notifications: Self.connectorsFaceNotifications, read: connectorsFaceRead())
         await pages.register(page: "connectors", body: connectorsFaceBody())
-        await watch(page: "capabilities", paths: CapabilitiesFace.paths(dataRoot), notifications: CapabilitiesFace.notifications,
+        await watch(page: "capabilities", paths: [], notifications: CapabilitiesFace.notifications,
               read: CapabilitiesFace.reader(self))
         await pages.register(page: "capabilities", body: CapabilitiesFace.body(self))
         await watch(page: "diagnostics", part: "native-diagnostics", paths: [], notifications: [TranscriptsFacade.SessionIndexDidChange.name],
@@ -152,8 +152,8 @@ extension NativeAgentEngine {
             ContactThreadReadouts.HelpersDidChange.name, TranscriptsFacade.SessionIndexDidChange.name],
             read: BotsFace.reader(self))
         await pages.register(page: "bots", contains: { BotsFace.isDocument($0) }, body: BotsFace.body(self))
-        await watch(page: "dreams", part: "native-dreams", paths: [dataRoot.appendingPathComponent("dream_diary", isDirectory: true),
-            TrustCenter.policyURL(dataRoot: dataRoot)], read: { try await self.dreamsPacket() })
+        await watch(page: "dreams", part: "native-dreams", paths: [dataRoot.appendingPathComponent("memory/memory.sqlite"),
+            dataRoot.appendingPathComponent("memory/memory.sqlite-wal"), TrustCenter.policyURL(dataRoot: dataRoot)], read: { try await self.dreamsPacket() })
         await pages.register(page: "dreams", contains: { _ in true }, item: { [self] item, request in
             let reading = try await dreamsPresentation(item, request: request)
             return try await collectionItemFace(reading, part: "native-dreams")
@@ -220,14 +220,8 @@ extension NativeAgentEngine {
 
     nonisolated func pageDirectoryFiles(_ directory: URL) throws -> [URL] {
         let path = directory.standardizedFileURL.path
-        if path == dataRoot.appendingPathComponent("dream_diary", isDirectory: true).standardizedFileURL.path {
-            return try FileBackedDreamDiary(dataRoot: dataRoot).observationPaths()
-        }
         if path == dataRoot.appendingPathComponent("providers", isDirectory: true).standardizedFileURL.path {
             return try ProviderRouter.observationPaths(dataRoot: dataRoot)
-        }
-        if path == defaultPersonaRoot(dataRoot: dataRoot).appendingPathComponent("skills/bodies").standardizedFileURL.path {
-            return try InstalledSkillInventory.files(dataRoot: dataRoot)
         }
         if path == dataRoot.appendingPathComponent("bots/definitions", isDirectory: true).standardizedFileURL.path {
             return try BotDefinitionStore(dataRoot: dataRoot).definitionFiles()

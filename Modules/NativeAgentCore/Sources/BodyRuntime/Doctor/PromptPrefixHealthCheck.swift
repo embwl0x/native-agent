@@ -7,7 +7,7 @@ import SenseCore
 // Blueprint: | `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence; Anthropic turns are judged against their marked prefix, every other provider's new turns against the previous turn's first input |
 
 
-public struct PromptPrefixHealthCheck: DoctorCheck {
+public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
     public let id: String = "prompt_prefix_health"
     public let title: String = "Prompt Prefix Cache"
 
@@ -60,8 +60,8 @@ public struct PromptPrefixHealthCheck: DoctorCheck {
         }
     }
 
-    public func run() async -> CheckResult {
-        await cache.read { await measure(now: $0) }
+    public func run(fresh: Bool) async -> CheckResult {
+        await cache.read(fresh: fresh) { await measure(now: $0) }
     }
 
 

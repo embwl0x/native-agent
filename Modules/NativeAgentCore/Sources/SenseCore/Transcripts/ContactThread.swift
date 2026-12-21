@@ -4,7 +4,7 @@ import Darwin
 import Synchronization
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ContactThread.swift` | Locked contact transcript storage, lookup and append operations |
+// Blueprint: | `ContactThread.swift` | Locked transcript storage, exact single-row edits for context and queued input, and shared physical row boundaries for validation, replay and search |
 
 public enum ContactThread {
 
@@ -64,36 +64,62 @@ public enum ContactThread {
     }
 
     public static func replace(_ bytes: Data, to path: URL) throws {
+        _ = try replace(bytes, to: path, trackingRevision: false)
+    }
+
+    package static func replace(_ bytes: Data, to path: URL, trackingRevision: Bool) throws -> SnapshotTailOpLog.FileStamp? {
         try CredentialFileLock.withLock(path) {
-            try DurableFiles.writeDataAtomicDurable(bytes, to: path)
-            _ = chmod(path.path, 0o600)
+            let written = try DurableFiles.writeDataAtomicDurable(bytes, to: path, trackingRevision: trackingRevision)
             runIndices.withLock { $0[path.standardizedFileURL.path] = nil }
+            return written
         }
     }
 
-    public static func editingRow(in bytes: Data,
-                                  matching: ([String: JSONValue]) -> Bool,
-                                  replacement: ([String: JSONValue]) throws -> [JSONValue]) throws -> Data? {
-        var lines = bytes.split(separator: 10, omittingEmptySubsequences: false).map { Data($0) }
-        for index in lines.indices.reversed() {
-            guard case .object(let row)? = try? JSONValue.parse(lines[index]), matching(row) else { continue }
-            lines[index] = Data(try replacement(row).map { try $0.serialize(pretty: false) }.joined(separator: "\n").utf8)
-            var edited = Data()
-            for i in lines.indices {
-                if i > 0 { edited.append(10) }
-                edited.append(lines[i])
+    private static func lastRow(in bytes: Data, matching: ([String: JSONValue], Int) -> Bool)
+        -> (row: [String: JSONValue], range: Range<Int>, fromEnd: Int)? {
+        var end = bytes.last == transcriptLineFeed ? bytes.endIndex - 1 : bytes.endIndex
+        var fromEnd = 0
+        while end > bytes.startIndex {
+            let newline = bytes[..<end].lastIndex(of: transcriptLineFeed)
+            let start = newline.map { $0 + 1 } ?? bytes.startIndex
+            let line = transcriptRowBytes(bytes[start..<end], terminated: end < bytes.endIndex)
+            if !line.isEmpty, case .object(let row)? = try? JSONValue.parse(line), matching(row, fromEnd) {
+                return (row, line.startIndex..<line.endIndex, fromEnd)
             }
-            return edited
+            end = newline ?? bytes.startIndex
+            fromEnd += 1
         }
         return nil
+    }
+
+    package static func editRow(at path: URL, revision: SnapshotTailOpLog.FileStamp?,
+                                matching: ([String: JSONValue], Int) -> Bool,
+                                edit: (inout [String: JSONValue]) throws -> Void) throws
+        -> (written: SnapshotTailOpLog.FileStamp?, keptRows: Bool)? {
+        guard let source = revision ?? SnapshotTailOpLog.fileStamp(path), source != .absent else {
+            throw PersistenceCoreError.ioFailure("Cannot identify the transcript before updating a message.")
+        }
+        var bytes = try Data(contentsOf: path)
+        guard let found = lastRow(in: bytes, matching: matching) else { return nil }
+        var row = found.row
+        try edit(&row)
+        let payload = try JSONValue.object(row).serializedData(pretty: false)
+        bytes.replaceSubrange(found.range, with: payload)
+        guard source == SnapshotTailOpLog.fileStamp(path) else {
+            throw PersistenceCoreError.ioFailure("The transcript changed while updating a message.")
+        }
+        let written = try replace(bytes, to: path, trackingRevision: revision != nil)
+        guard let revision, let written else { return (nil, false) }
+        let kept = DurableFiles.updateCachedJSONL(path, from: revision, to: written, fromEnd: found.fromEnd,
+                                                 original: .object(found.row), replacement: payload)
+        return (written, kept)
     }
 
     @discardableResult
     public static func replace(_ rows: [JSONValue], to path: URL) throws -> Data {
         let bytes = try DurableFiles.serializeJSONL(rows)
-        try replace(bytes, to: path)
-        DurableFiles.cacheJSONL((rows, JSONLReadReport(physicalLineCount: rows.count), true), for: path,
-                                at: SnapshotTailOpLog.fileStamp(path))
+        let written = try replace(bytes, to: path, trackingRevision: true)
+        DurableFiles.cacheJSONL((rows, JSONLReadReport(physicalLineCount: rows.count), true), for: path, at: written)
         return bytes
     }
 
@@ -207,7 +233,12 @@ public enum ContactThread {
             self.init(row)
         }
 
-        private static func provenanceFailure(in row: [String: JSONValue], metadata: [String: JSONValue]) -> String? {
+        package static func isSavedMessage(_ row: [String: JSONValue]) -> Bool {
+            row["id"]?.stringValue?.isEmpty == false && row["role"]?.stringValue != nil && row["content"]?.stringValue != nil
+                && provenanceFailure(in: row, metadata: JSONValue.objectOrEmpty(row["metadata"])) == nil
+        }
+
+        package static func provenanceFailure(in row: [String: JSONValue], metadata: [String: JSONValue]) -> String? {
             if let stamp = row["stamp"], TranscriptRowStamp(json: stamp) == nil { return "saved stamp is malformed" }
             if let source = row["source"], case .string = source {} else if row["source"] != nil { return "saved source is not text" }
             for key in ["byPerson", "unattested"] {
@@ -254,6 +285,36 @@ public enum ContactThread {
         terminated && bytes.last == 0x0D ? bytes.dropLast() : bytes[...]
     }
 
+    package static func visitCompleteRows(in data: Data, _ visit: (Data) -> Void) -> Data.Index {
+        visitTerminatedRows(in: data) { row, _ in
+            if !row.isEmpty { visit(row) }
+        }
+    }
+
+    package static func visitPhysicalRows(in data: Data, _ visit: (Data, Data.Index, Bool) -> Void) {
+        let tail = visitTerminatedRows(in: data) { visit($0, $1, true) }
+        if tail < data.endIndex { visit(data[tail...], data.endIndex, false) }
+    }
+
+    private static func visitTerminatedRows(in data: Data, _ visit: (Data, Data.Index) -> Void) -> Data.Index {
+        let count = data.count
+        var cursor = data.startIndex
+        unsafe data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = unsafe raw.baseAddress, count > 0 else { return }
+            var search = 0
+            while search < count,
+                  let found = unsafe memchr(base.advanced(by: search), CInt(transcriptLineFeed), count - search) {
+                let newline = unsafe base.distance(to: UnsafeRawPointer(found))
+                let end = data.startIndex + newline
+                let row = transcriptRowBytes(data[cursor..<end], terminated: true)
+                cursor = end + 1
+                visit(row, cursor)
+                search = newline + 1
+            }
+        }
+        return cursor
+    }
+
     package static func splitTranscriptLines<Row>(
         _ text: String,
         decode: (String.UTF8View.SubSequence) throws -> Row?
@@ -268,6 +329,7 @@ public enum ContactThread {
     }
 
     private struct CachedLog: Sendable {
+        let base: SnapshotTailOpLog.FileStamp
         var stamp: SnapshotTailOpLog.FileStamp
         var offset: UInt64
         var boundary: Data
@@ -283,6 +345,19 @@ public enum ContactThread {
 
     private static let logCache = Mutex(LogCache())
     private static let maxCachedLogs = 64
+
+    package static func lockedRows(at path: URL, matching stamp: SnapshotTailOpLog.FileStamp) throws
+        -> (rows: [JSONValue], base: SnapshotTailOpLog.FileStamp) {
+        if let hit = DurableFiles.cachedJSONL(path, at: stamp) { return (hit.rows, hit.base) }
+        guard let log = try readLog(at: path, lockedAt: stamp), regularFileRevision(at: path) == stamp else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return (log.rows, log.base)
+    }
+
+    package struct DamagedRows: Error {
+        package let count: Int
+    }
 
     package typealias CheckedRows = (rows: [JSONValue], newlineRevision: SnapshotTailOpLog.FileStamp?, incremental: Bool)
 
@@ -307,24 +382,48 @@ public enum ContactThread {
         return log.rows
     }
 
-    private static func readLog(at path: URL, matching expected: SnapshotTailOpLog.FileStamp? = nil) throws
-        -> (rows: [JSONValue], rowEndOffsets: [UInt64], newlineRevision: SnapshotTailOpLog.FileStamp?)? {
+    private static func openLog(at path: URL, noFollow: Bool) throws -> (FileHandle, stat) {
+        let fd = open(path.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (noFollow ? O_NOFOLLOW : 0))
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        do {
+            var info = stat()
+            guard unsafe fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return (FileHandle(fileDescriptor: fd, closeOnDealloc: false), info)
+        } catch {
+            _ = close(fd)
+            throw error
+        }
+    }
+
+    private static func wholeBytes(_ handle: FileHandle, size: UInt64) throws -> Data? {
+        guard let count = Int(exactly: size) else { throw CocoaError(.fileReadTooLarge) }
+        guard count > 0 else { return Data() }
+        guard let data = try read(handle, from: 0, bytes: count), data.count == count else { return nil }
+        return data
+    }
+
+    package static func inspectionBytes(at path: URL) throws -> (data: Data, stamp: SnapshotTailOpLog.FileStamp) {
+        let (handle, info) = try openLog(at: path, noFollow: false)
+        defer { _ = close(handle.fileDescriptor) }
+        guard let data = try wholeBytes(handle, size: UInt64(info.st_size)) else { throw CocoaError(.fileReadUnknown) }
+        return (data, SnapshotTailOpLog.FileStamp(info))
+    }
+
+    private static func readLog(at path: URL, matching expected: SnapshotTailOpLog.FileStamp? = nil,
+                                lockedAt stamp: SnapshotTailOpLog.FileStamp? = nil) throws
+        -> (rows: [JSONValue], rowEndOffsets: [UInt64], newlineRevision: SnapshotTailOpLog.FileStamp?, base: SnapshotTailOpLog.FileStamp)? {
         let key = path.standardizedFileURL.path
         let cached = expected == nil ? logCache.withLock { $0.entries[key] } : nil
         if let cached, let fast = regularFileRevision(at: path), cached.stamp == fast {
-            return (cached.rows, cached.rowEndOffsets, cached.endsWithNewline ? fast : nil)
+            return (cached.rows, cached.rowEndOffsets, cached.endsWithNewline ? fast : nil, cached.base)
         }
-        let fd = open(path.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        defer { _ = close(fd) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        var info = stat()
-        guard unsafe fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        let (handle, info) = try openLog(at: path, noFollow: stamp != nil)
+        defer { _ = close(handle.fileDescriptor) }
         let revision = SnapshotTailOpLog.FileStamp(info)
-        guard expected == nil || revision == expected else { return nil }
+        guard expected == nil || revision == expected, stamp == nil || revision == stamp else { return nil }
         let fileSize = UInt64(info.st_size)
         if let cached,
            case .present(let dev, let ino, _, _, _, _, _) = cached.stamp,
@@ -341,6 +440,7 @@ public enum ContactThread {
             let committed = grew ? committedRows(tail) : tail
             let parsed = decodeWithOffsets(committed, baseOffset: cached.offset)
             guard parsed.malformed == 0, !parsed.trailingPartial else {
+                if stamp != nil { throw DamagedRows(count: parsed.malformed + (parsed.trailingPartial ? 1 : 0)) }
                 throw PersistenceCoreError.ioFailure("""
                     JSONL evidence is incomplete at \(path.path): \(parsed.malformed) malformed row(s), \
                     trailingPartial=\(parsed.trailingPartial).
@@ -350,21 +450,20 @@ public enum ContactThread {
             let combinedOffsets = cached.rowEndOffsets + parsed.offsets
             let endsWithNewline = committed.count == tail.count && tail.last == 0x0A
             if endsWithNewline {
-                let entry = CachedLog(stamp: revision, offset: fileSize, boundary: lastLineBoundary(in: tail),
+                let entry = CachedLog(base: cached.base, stamp: revision, offset: fileSize, boundary: lastLineBoundary(in: tail),
                                       endsWithNewline: true, rows: combinedRows, rowEndOffsets: combinedOffsets)
                 storeLog(entry, for: key)
             }
-            return (combinedRows, combinedOffsets, endsWithNewline ? revision : nil)
+            return (combinedRows, combinedOffsets, endsWithNewline ? revision : nil, endsWithNewline ? cached.base : revision)
         }
-        guard let count = Int(exactly: fileSize) else { throw CocoaError(.fileReadTooLarge) }
-        let data = count == 0 ? Data() : (try read(handle, from: 0, bytes: count) ?? Data())
-        guard data.count == count else { return nil }
+        guard let data = try wholeBytes(handle, size: fileSize) else { return nil }
         let current = regularFileRevision(at: path)
         let grew = expected == nil && appended(to: revision, now: current)
         guard revision == current || revision == SnapshotTailOpLog.fileStamp(path) || grew else { return nil }
         let committed = grew ? committedRows(data) : data
         let parsed = decodeWithOffsets(committed, baseOffset: 0)
         guard parsed.malformed == 0, !parsed.trailingPartial else {
+            if stamp != nil { throw DamagedRows(count: parsed.malformed + (parsed.trailingPartial ? 1 : 0)) }
             throw PersistenceCoreError.ioFailure("""
                 JSONL evidence is incomplete at \(path.path): \(parsed.malformed) malformed row(s), \
                 trailingPartial=\(parsed.trailingPartial).
@@ -374,15 +473,17 @@ public enum ContactThread {
         let endsWithNewline = data.last == 0x0A
         let settled = (revision == current || grew) && whole && endsWithNewline
         if expected == nil, whole {
-            let report = JSONLReadReport(malformedLineCount: 0, trailingPartialLine: false, physicalLineCount: parsed.rows.count)
-            DurableFiles.cacheJSONL((parsed.rows, report, endsWithNewline), for: path, at: revision)
+            if stamp == nil || !settled {
+                let report = JSONLReadReport(physicalLineCount: parsed.rows.count)
+                DurableFiles.cacheJSONL((parsed.rows, report, endsWithNewline), for: path, at: revision)
+            }
             if settled {
-                let entry = CachedLog(stamp: revision, offset: fileSize, boundary: lastLineBoundary(in: data),
+                let entry = CachedLog(base: revision, stamp: revision, offset: fileSize, boundary: lastLineBoundary(in: data),
                                       endsWithNewline: true, rows: parsed.rows, rowEndOffsets: parsed.offsets)
                 storeLog(entry, for: key)
             }
         }
-        return (parsed.rows, parsed.offsets, settled ? revision : nil)
+        return (parsed.rows, parsed.offsets, settled ? revision : nil, revision)
     }
 
     private static func appended(to revision: SnapshotTailOpLog.FileStamp, now current: SnapshotTailOpLog.FileStamp?) -> Bool {
@@ -398,34 +499,24 @@ public enum ContactThread {
 
     private static func decodeWithOffsets(_ data: Data, baseOffset: UInt64)
         -> (rows: [JSONValue], offsets: [UInt64], malformed: Int, trailingPartial: Bool) {
-        var lines = data.split(separator: transcriptLineFeed, omittingEmptySubsequences: false)
-        if lines.last?.isEmpty == true { lines.removeLast() }
-        let endsWithNewline = data.last == transcriptLineFeed
         var rows: [JSONValue] = []
         var offsets: [UInt64] = []
-        rows.reserveCapacity(lines.count)
-        offsets.reserveCapacity(lines.count)
         var malformed = 0
         var trailingPartial = false
-        var cursor = baseOffset
-        for (index, bytes) in lines.enumerated() {
-            let hasNL = index < lines.count - 1 || endsWithNewline
-            let lineEnd = cursor + UInt64(bytes.count) + (hasNL ? 1 : 0)
-            cursor = lineEnd
-            let line = transcriptRowBytes(bytes, terminated: hasNL)
+        visitPhysicalRows(in: data) { line, end, terminated in
             do {
                 _ = try UTF8Span(validating: line.span)
             } catch {
                 malformed += 1
-                continue
+                return
             }
             do {
                 rows.append(try JSONValue.parseUTF8(line.bytes))
-                offsets.append(lineEnd)
+                offsets.append(baseOffset + UInt64(end - data.startIndex))
             } catch CocoaError.fileReadCorruptFile {
                 malformed += 1
             } catch {
-                if index == lines.count - 1 && !endsWithNewline {
+                if !terminated {
                     trailingPartial = true
                 } else {
                     malformed += 1

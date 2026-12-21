@@ -45,11 +45,12 @@ public final class ContextQueryEmbeddingTicket: Sendable {
         _ embedding: [Float],
         alternate: [Float]? = nil,
         ownWords: [[Float]] = [],
+        participants: [String] = [],
         modelFingerprint: String,
         modelID: String
     ) {
         let value = ContextQueryEmbeddingValue(values: embedding, alternateValues: alternate,
-            ownWordsValues: ownWords, modelFingerprint: modelFingerprint, modelID: modelID)
+            ownWordsValues: ownWords, participants: participants, modelFingerprint: modelFingerprint, modelID: modelID)
         guard value.isUsable else { fail("The semantic reader returned malformed readings."); return }
         let settled = result.withLock { result in
             guard result == nil else { return false }
@@ -74,6 +75,7 @@ public struct ContextQueryEmbeddingValue: Sendable, Equatable {
     public let values: [Float]
     public fileprivate(set) var alternateValues: [Float]?
     public fileprivate(set) var ownWordsValues: [[Float]]
+    public let participants: [String]
     public let modelFingerprint: String
     public let modelID: String
 
@@ -81,12 +83,14 @@ public struct ContextQueryEmbeddingValue: Sendable, Equatable {
         values: [Float],
         alternateValues: [Float]? = nil,
         ownWordsValues: [[Float]] = [],
+        participants: [String] = [],
         modelFingerprint: String,
         modelID: String
     ) {
         self.values = values
         self.alternateValues = alternateValues
         self.ownWordsValues = ownWordsValues
+        self.participants = participants
         self.modelFingerprint = modelFingerprint
         self.modelID = modelID
     }

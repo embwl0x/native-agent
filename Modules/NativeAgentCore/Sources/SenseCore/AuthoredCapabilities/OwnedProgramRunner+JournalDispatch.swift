@@ -4,7 +4,8 @@ import PersistenceCore
 // Blueprint: | `OwnedProgramRunner+JournalDispatch.swift` | Fresh call admission, execution and notebook effects |
 
 extension OwnedProgramRunner.Journal {
-    func dispatch(kind: String, id: String, given: [JSONValue], line: Int, notebookCall: AbilityStore.NotebookCall? = nil) async -> String {
+    func dispatch(kind: String, id: String, given: [JSONValue], line: Int, notebookCall: AbilityStore.NotebookCall? = nil,
+                  binding: ScriptActionBinding? = nil) async -> String {
         readContent = .null
         readProjections = .array([])
         notebookEffect = .none
@@ -26,14 +27,16 @@ extension OwnedProgramRunner.Journal {
             return job.refuse("stopped", "The script stopped at line \(at); no app call runs after that.", stop: true)
         }
         let registeredAction: OwnedProgramAction?
-        do { registeredAction = kind == "action" ? try host.action(id) : nil }
-        catch { return job.mark("action_catalog_unavailable", """
+        do {
+            if let binding { registeredAction = binding.action }
+            else { registeredAction = kind == "action" ? try host.action(id) : nil }
+        } catch { return job.mark("action_catalog_unavailable", """
             The action catalog could not be read: \(error.localizedDescription). Repair its source before running this call.
             """) }
         if let notebookCall { return notebook(job, call: notebookCall) }
         if strict, ["step", "expect", "expect_fail", "decide"].contains(kind) { return await strictVerb(job) }
         if let refusal = admitCall(job) { return refusal }
-        if let refusal = prepareInput(job, registeredAction: registeredAction) { return refusal }
+        if let refusal = prepareInput(job, registeredAction: registeredAction, binding: binding) { return refusal }
         return await perform(job, registeredAction: registeredAction)
     }
 
@@ -62,7 +65,11 @@ extension OwnedProgramRunner.Journal {
             self.row = row
         }
 
-        func answer(_ fields: [String: JSONValue]) -> String { journal.encode(fields, line: line, n: n) }
+        func answer(_ fields: [String: JSONValue]) -> String {
+            var frame = fields
+            if !journal.strict { journal.decorate(&frame, kind: kind, id: id, given: given, row: journal.ledger.last) }
+            return journal.encode(frame, line: line, n: n)
+        }
         func refuse(_ reason: String, _ detail: String, stop: Bool) -> String {
             answer(["ok": .bool(false), "reason": .string(reason), "detail": .string(detail), "stopped": .bool(stop)])
         }
@@ -225,7 +232,7 @@ extension OwnedProgramRunner.Journal {
         return nil
     }
 
-    private func prepareInput(_ job: DispatchedCall, registeredAction: OwnedProgramAction?) -> String? {
+    private func prepareInput(_ job: DispatchedCall, registeredAction: OwnedProgramAction?, binding: ScriptActionBinding?) -> String? {
         let kind = job.kind, id = job.id, given = job.given
         var input: [String: JSONValue]
         let name: String
@@ -245,7 +252,7 @@ extension OwnedProgramRunner.Journal {
             guard part || actions < OwnedProgramRunner.actionLimit else {
                 return job.halt("action_limit", "A script does at most \(OwnedProgramRunner.actionLimit) actions.", call: name)
             }
-            switch host.doorInput(id: id, given: given) {
+            switch binding?.input(given) ?? host.doorInput(id: id, given: given) {
             case .success(let built):
                 input = built
                 if !host.scriptKey.isEmpty { input[host.scriptKey] = .bool(true) }
@@ -276,8 +283,7 @@ extension OwnedProgramRunner.Journal {
                 return job.halt("read_limit", "A script does at most \(OwnedProgramRunner.readLimit) reads.", call: name)
             }
             reads += 1
-            input = kind == "find" ? ["find": given.first ?? .null] : ["page": given.first ?? .null]
-            if kind == "read", given.count > 1, given[1] != .null { input["item"] = given[1] }
+            input = Self.readInput(kind: kind, given: given)
             input[host.scriptKey] = .bool(true)
             if host.opensHomeItem(input) {
                 return job.refused("action_required", "A script never opens a home item, since one can send or change something; "
@@ -291,6 +297,18 @@ extension OwnedProgramRunner.Journal {
         return nil
     }
 
+    static func readInput(kind: String, given: [JSONValue]) -> [String: JSONValue] {
+        if kind == "find" { return ["find": given.first ?? .null] }
+        var input = ["page": given.first ?? .null]
+        if given.count > 1, given[1] != .null { input["item"] = given[1] }
+        return input
+    }
+
+    private func callScopeForRead(_ input: [String: JSONValue]) -> OwnedProgramExecution.RecordRead? {
+        guard !preview, input["preview"] != .bool(true), let turn = execution.turn else { return nil }
+        return execution.beginScriptRead?(turn)
+    }
+
     private func perform(_ job: DispatchedCall, registeredAction: OwnedProgramAction?) async -> String {
         let kind = job.kind, id = job.id, line = job.line, n = job.n, given = job.given, named = job.named
         let input = job.input, name = job.name, expected = job.expected
@@ -299,6 +317,7 @@ extension OwnedProgramRunner.Journal {
         let write = kind == "primitive" ? host.primitiveAction(id)?.readOnly(named) != true
             : kind == "action" && registeredAction?.readOnly(arguments) != true
         job.row["read_only"] = .bool(!write)
+        let observe = callScopeForRead(input)
         let readContent = OwnedProgramRunner.ReadContent()
         var callExecution = execution
         callExecution.readContent = readContent
@@ -383,9 +402,16 @@ extension OwnedProgramRunner.Journal {
         switch outcome {
         case .ok, .preview:
             job.row["status"] = .string(job.row["captured"] == .bool(true) ? "captured" : outcome == .ok ? "ok" : "preview")
+            let value = hand(receipt)
+            if outcome == .ok, job.row["read_only"] == .bool(true), (job.row["effects"] ?? .string("none")) == .string("none"),
+               var note = observe?(input, receipt, value) {
+                note["n"] = .int(Int64(n))
+                observations.append(.object(note))
+                if note["held"] != nil { job.row["execution"] = .string("held") }
+            }
             append(.object(job.row))
             if outcome == .ok, let code = expected { return job.unexpected(code, receipt) }
-            return job.answer(["ok": .bool(true), "value": held(hand(receipt), n: n)])
+            return job.answer(["ok": .bool(true), "value": held(value, n: n)])
         case .failed:
             job.row["status"] = .string("failed")
             job.row["reason"] = .string(reason)
@@ -412,8 +438,15 @@ extension OwnedProgramRunner.Journal {
             }
             if let code = expected { return job.unexpected(code, receipt) }
             if outcome == .unconfirmed {
-                return job.answer(["ok": .bool(false), "reason": .string(reason), "detail": .string(detail),
-                    "stopped": .bool(false), "receipt": receipt, "effects": job.row["effects"] ?? .string("unknown"), "call": .string(name)])
+                var reply: [String: JSONValue] = ["ok": .bool(false), "reason": .string(reason), "detail": .string(detail),
+                    "stopped": .bool(false), "receipt": receipt, "effects": job.row["effects"] ?? .string("unknown"), "call": .string(name)]
+                if ["executed", "attempted"].contains(job.row["execution"]?.stringValue ?? ""),
+                   case .int(let bytes)? = job.row["result_bytes"], bytes <= 4_194_304 {
+                    let answer = hand(receipt)
+                    reply["answer"] = answer
+                    unconfirmedAnswers[n] = answer
+                }
+                return job.answer(reply)
             }
             return job.answer(["ok": .bool(true), "value": held(hand(receipt), n: n)])
         case .stop:

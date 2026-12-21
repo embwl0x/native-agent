@@ -23,6 +23,9 @@ final class AppModel {
     var chatSubmittingSessions: Set<String> = []
     var chatSendTails: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     var chatSent: [String: [SendRequest]] = [:]
+    var chatSpoken: [String: Date] = [:]
+    @ObservationIgnored var chatAccepted: [String: Date] = [:]
+    @ObservationIgnored var chatLastCounted: [String: Date] = [:]
     var chatAttachmentFailures: [String: String] = [:]
     var pendingChatReveal: TranscriptReveal?
     var tableFocus: (id: UUID, elements: [String]?, version: String)?
@@ -48,6 +51,7 @@ final class AppModel {
             self?.setFailureStatus(failure, action: "confirm this window's update")
             self?.faceLinkIssue = failure.localizedDescription
         }
+        hearSessionCounts()
     }
 
     var agentDisplayName: String { settingsPersonaDisplayName }
@@ -72,14 +76,11 @@ final class AppModel {
     func editDraft<Value>(_ subject: String, seed: @autoclosure () -> Value) -> Value {
         editDrafts.value(subject, seed: seed())
     }
-    func setEditDraft<Value>(_ value: Value, for subject: String, baseline: Value? = nil) {
-        editDrafts.set(value, for: subject, baseline: baseline)
+    func setEditDraft<Value>(_ value: Value, for subject: String) {
+        editDrafts.set(value, for: subject)
     }
     func acceptEditDraft<Value: Equatable>(_ subject: String, submitted: Value, saved: Value) {
         editDrafts.accept(subject, submitted: submitted, saved: saved)
-    }
-    func acceptEditDraft<Value: Codable & Equatable>(_ subject: String, submitted: Value, rebasingOn saved: Value) throws {
-        try editDrafts.accept(subject, submitted: submitted, rebasingOn: saved)
     }
     func editBinding<Value>(_ subject: String, seed: @autoclosure @escaping () -> Value) -> Binding<Value> {
         Binding(get: { self.editDraft(subject, seed: seed()) }, set: { self.setEditDraft($0, for: subject) })

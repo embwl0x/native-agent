@@ -14,10 +14,6 @@ import DeskCore
 public final class ToolsFacade {
     @ObservationIgnored private let nativePowerRead = LatestRead()
 
-    @discardableResult
-    public func refreshSkills(includingSource: Bool = false) async throws -> [SkillRecord] {
-        try InstalledSkillInventory.entries(dataRoot: dataRoot, includingSource: includingSource)
-    }
     public var nativeActions: [NativeActionRecord] { NativeActionRoutes.swiftNativeActionRecords() }
     public private(set) var nativeActionReceipts: [NativeActionReceipt] = []
     public private(set) var browserStatus: BrowserRuntimeStatus?
@@ -121,6 +117,9 @@ extension ToolsFacade {
                 message: words ?? result.failure ?? call.action + " did not run.", cause: result.failure, effects: effects,
                 fields: owner["argument_path"]?.stringValue.map { [$0: words ?? call.action + " did not run."] })
         } else { failure = nil }
+        if isPersonTap, tap.decided, failure == nil {
+            HandSense.felt(page: tap.page, tool: "app", input: input, reply: reply, read: readOnly, dataRoot: dataRoot)
+        }
         let settlement = try owner["pageSettlement"].map {
             try JSONDecoder().decode(FaceActSettlement.self, from: $0.serializedData(pretty: false))
         }

@@ -35,6 +35,7 @@ public final class DoctorFacade {
     public var report: DoctorReport? { didSet { diagnosticsDidChange?() } }
     @ObservationIgnored public let reportRead = LatestRead()
     public var isRunning = false
+    @ObservationIgnored var includesFirstTurn = false
     public var runStartedAt: Date?
     public var reportCompletedAt: Date?
     public private(set) var latestRunFailure: String?
@@ -144,17 +145,73 @@ public final class DoctorFacade {
         isRunning = false
         runStartedAt = nil
         diagnosticsDidChange?()
-        Self.releaseFirstTurnRefresh()
+        finishFirstTurnRefresh(saved: finished != nil && failure == nil)
     }
 
-    public func toolStatusEnvelope(repair: Bool = false, turn: Turn) async throws -> JSONValue {
+    public var findingItems: [String] {
+        guard reportAvailabilityIssue == nil, let checks = report?.checks else { return [] }
+        var owners: [String: Set<String>] = [:]
+        for check in checks {
+            for key in [check.id, check.checkID, check.title] {
+                owners[key.lowercased(), default: []].insert(check.id)
+            }
+        }
+        return checks.compactMap { check in
+            let title = check.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty, title == check.title, owners[title.lowercased()]?.count == 1,
+               title.rangeOfCharacter(from: .controlCharacters) == nil, NativeAppSecretRedactor.redactText(title) == title {
+                return "doctor:" + title
+            }
+            guard !check.id.isEmpty, check.id.rangeOfCharacter(from: .controlCharacters) == nil,
+                  NativeAppSecretRedactor.redactText(check.id) == check.id else { return nil }
+            return "doctor:" + check.id
+        }
+    }
+
+    private func focusedCheck(_ selector: String, in report: DoctorReport) -> JSONValue {
+        let name = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exact = report.checks.filter { $0.id == name }
+        let matches = exact.isEmpty ? report.checks.filter {
+            $0.checkID.caseInsensitiveCompare(name) == .orderedSame || $0.title.caseInsensitiveCompare(name) == .orderedSame
+        } : exact
+        guard !name.isEmpty, let check = matches.first else {
+            return AppToolExecutor.failure("doctor_check_not_found", "No retained Doctor check has that ID or title.")
+        }
+        guard matches.count == 1 else {
+            return AppToolExecutor.failure("ambiguous_doctor_check", "More than one Doctor check matches. Use its exact retained ID.")
+        }
+        let issue = reportAvailabilityIssue
+        let detail = NativeAppSecretRedactor.redactText(check.detail)
+        return .object([
+            "status": .string(issue == nil ? "ok" : "unavailable"),
+            "report_availability": .string(issue == nil ? "current" : isRunning ? "running" : "unavailable"),
+            "report_issue": issue.map { .string(boundedDoctorDetail(NativeAppSecretRedactor.redactText($0))) } ?? .null,
+            "report_completed_at": reportCompletedAt.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
+            "check": .object([
+                "id": .string(check.id), "check_id": .string(check.checkID),
+                "title": .string(NativeAppSecretRedactor.redactText(check.title)), "status": .string(check.status),
+                "detail": .string(detail.count <= 1200 ? detail : String(detail.prefix(597)) + " … " + String(detail.suffix(600))),
+            ]),
+        ])
+    }
+
+    public func toolStatusEnvelope(repair: Bool = false, reading selector: String? = nil, turn: Turn) async throws -> JSONValue {
         guard let report else {
             if let latestRunFailure, !isRunning {
-                return AppToolExecutor.failure("doctor_unavailable", latestRunFailure)
+                return AppToolExecutor.failure("doctor_unavailable", selector == nil ? latestRunFailure
+                    : boundedDoctorDetail(NativeAppSecretRedactor.redactText(latestRunFailure)))
             }
             return AppToolExecutor.failure(isRunning ? "doctor_running" : "doctor_not_run", isRunning
                 ? "A Doctor run is in progress and this launch has no report yet; read this page again when it finishes."
                 : "No Doctor report yet. Run doctor.run, then read this page.")
+        }
+        if let selector {
+            let finding = focusedCheck(selector, in: report)
+            guard case .object(var fields) = finding,
+                  fields["check"]?.objectValue?["id"] == .string(DoctorLoopRecovery.checkPrefix + OffDiskBackupRunner.id)
+            else { return finding }
+            fields["backup_now"] = await OffDiskBackupRunner.currentReading(dataRoot: dataRoot)
+            return .object(fields)
         }
         let completedAt = reportCompletedAt
         let runningSince = runStartedAt
@@ -249,6 +306,7 @@ public final class DoctorFacade {
             "check_count": .int(Int64(checks.count)),
             "checks": .array(checks),
         ]
+        envelope["backup_now"] = await OffDiskBackupRunner.currentReading(dataRoot: dataRoot)
         if let runningSince {
             envelope["run_in_progress"] = .string("""
                 A Doctor run started at \(NativeTimestampFormat.plainZulu(runningSince)) is in progress; this report is from before it and is not \

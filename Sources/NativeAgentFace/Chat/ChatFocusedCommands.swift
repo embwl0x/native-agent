@@ -53,14 +53,3 @@ struct ChatFocusedCommands: Commands {
         }
     }
 }
-
-private struct ChatPageIsVisibleKey: EnvironmentKey {
-    static let defaultValue: Bool = true
-}
-
-extension EnvironmentValues {
-    var chatPageIsVisible: Bool {
-        get { self[ChatPageIsVisibleKey.self] }
-        set { self[ChatPageIsVisibleKey.self] = newValue }
-    }
-}

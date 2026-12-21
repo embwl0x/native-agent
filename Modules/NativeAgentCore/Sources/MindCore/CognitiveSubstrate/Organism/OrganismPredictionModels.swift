@@ -75,6 +75,7 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
     public var evidenceCount: Int
     public var lastUpdatedAt: Date
     public var semanticScope: OrganismSemanticScope?
+    public var semanticCare: OrganismSemanticCare?
     public var horizon: OrganismHorizonExpectation?
 
     public init(
@@ -89,6 +90,7 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
         evidenceCount: Int = 1,
         lastUpdatedAt: Date,
         semanticScope: OrganismSemanticScope? = nil,
+        semanticCare: OrganismSemanticCare? = nil,
         horizon: OrganismHorizonExpectation? = nil
     ) {
         self.id = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
@@ -104,6 +106,7 @@ public struct OrganismPrediction: Codable, Sendable, Equatable, Identifiable {
         self.semanticScope = kind == .semanticExpectation
             ? semanticScope.flatMap { $0.isUsable ? $0 : nil }
             : nil
+        self.semanticCare = self.semanticScope == nil ? nil : semanticCare
         self.horizon = kind == .semanticExpectation ? horizon : nil
     }
 }

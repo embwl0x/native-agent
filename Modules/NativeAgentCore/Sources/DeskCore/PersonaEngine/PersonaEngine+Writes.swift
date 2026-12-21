@@ -3,83 +3,43 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `PersonaEngine+Writes.swift` | Write checked genesis, profiles and persona documents under their locks |
+// Blueprint: | `PersonaEngine+Writes.swift` | Genesis text for the self's documents, checked profile writes under their locks, and a saved document's activity |
 
 
 extension PersonaEngine {
 
     private static let personaDocuments: [
-        (id: String, title: String, filename: String, onboardingOrder: Int, sinceVersion: Int, seed: @Sendable (PersonaTemplates.Docs) -> String)
+        (id: String, title: String, onboardingOrder: Int, sinceVersion: Int, seed: @Sendable (PersonaTemplates.Docs) -> String)
     ] = [
-        ("SOUL",   "Soul",             "SOUL.md",   0, 1, { $0.soul }),
-        ("VOICE",  "Voice",            "VOICE.md",  1, 1, { $0.voice }),
-        ("GROWTH", "Growth",           "GROWTH.md", 3, 1, { $0.growth }),
-        ("USER",   "About you",        "USER.md",   2, 1, { $0.user }),
-        ("AGENTS", "Operating Manual", "AGENTS.md", 4, 1, { $0.agents }),
+        ("SOUL",   "Soul",             0, 1, { $0.soul }),
+        ("VOICE",  "Voice",            1, 1, { $0.voice }),
+        ("GROWTH", "Growth",           3, 1, { $0.growth }),
+        ("USER",   "About you",        2, 1, { $0.user }),
+        ("AGENTS", "Operating Manual", 4, 1, { $0.agents }),
     ]
 
-    package static let personalityDocSpecsFixed = personaDocuments.map { (id: $0.id, title: $0.title, filename: $0.filename) }
+    package static let personalityDocSpecsFixed = personaDocuments.map { (id: $0.id, title: $0.title) }
 
     package static let onboardingPersonaDocuments = personaDocuments.sorted { $0.onboardingOrder < $1.onboardingOrder }
-        .map { (role: $0.id.lowercased(), filename: $0.filename, sinceVersion: $0.sinceVersion, seed: $0.seed) }
+        .map { (role: $0.id.lowercased(), sinceVersion: $0.sinceVersion, seed: $0.seed) }
 
     package static func operatingManualGenesis(name: String) -> String {
         "# \(name) Operating Manual\n"
     }
 
-    package static func personaDocumentIsMissing(at path: URL) throws -> Bool {
-        do {
-            _ = try FileManager.default.attributesOfItem(atPath: path.path)
-            return false
-        } catch let error as CocoaError where error.isFileAbsent {
-            return true
-        } catch {
-            throw PersonaEngineError.rootUnreadable(
-                reason: "cannot inspect \(path.path): \(error.localizedDescription). Restore access to this document; it has not been replaced.")
-        }
-    }
-
-    @discardableResult
-    public func createMissingRequiredDocument(id: String) async throws -> Bool {
-        guard let spec = Self.personaDocuments.first(where: { $0.id == id }) else {
-            throw PersonaWriteError.unknownDocument(id)
-        }
-        let repairDataRoot = dataRootURL
-        let completionLock = repairDataRoot.appendingPathComponent(NativeAgentPublicSafety.completionIntentPath)
-        let path = personaRoot.appendingPathComponent(spec.filename)
-        guard try Self.personaDocumentIsMissing(at: path) else { return false }
-        return try await DurableFiles.withFileLock(completionLock) { [self] in
-            try await DurableFiles.withFileLock(path) { [self] in
-                guard try Self.personaDocumentIsMissing(at: path) else { return false }
-                guard try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: repairDataRoot) else { return false }
-                let profile = try PersonaCompiler.compileProfile(dataRoot: repairDataRoot)
-                let userName: String?
-                if id == "USER", let saved = profile.extras["userName"], saved != .null {
-                    guard let text = saved.stringValue else {
-                        throw PersonaWriteError.invalidInput(
-                            "USER.md genesis cannot read memory/profile.json.userName as text. Repair that field before creating the document.")
-                    }
-                    userName = text
-                } else { userName = nil }
-                let docs = try PersonaTemplates.generate(name: profile.name,
-                    personaType: profile.personaKind, userName: userName)
-                let content = spec.seed(docs)
-                try Self.atomicWriteText(content, to: path)
-                await self.publishDerivedPersonaChange(path, reason: "persona_required_document_created")
-                do {
-                    guard try Self.readPersonaDocument(at: path) == content else {
-                        throw PersonaWriteError.ioFailure("created document does not match its committed seed")
-                    }
-                } catch {
-                    throw PersonaWriteError.ioFailure(
-                        """
-                            \(spec.filename) was created at \(path.path), but verification failed: \(error.localizedDescription). Preserve and inspect the \
-                            saved bytes before another repair.
-                            """)
-                }
-                return true
+    public func genesisDocument(id: String) async throws -> String? {
+        guard let spec = Self.personaDocuments.first(where: { $0.id == id }) else { return nil }
+        let profile = try PersonaCompiler.compileProfile(dataRoot: dataRootURL)
+        let userName: String?
+        if id == "USER", let saved = profile.extras["userName"], saved != .null {
+            guard let text = saved.stringValue else {
+                throw PersonaWriteError.invalidInput(
+                    "The USER genesis cannot read memory/profile.json.userName as text. Repair that field before it is born.")
             }
-        }
+            userName = text
+        } else { userName = nil }
+        let docs = try PersonaTemplates.generate(name: profile.name, personaType: profile.personaKind, userName: userName)
+        return spec.seed(docs)
     }
 
 
@@ -199,91 +159,26 @@ extension PersonaEngine {
     }
 
 
-    public func savePersonalityDoc(id: String, content: String, appending: Bool = false,
-                                   expectedContent: String? = nil) async throws -> PersonaDocSpec {
-        let docId = id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-
-        if docId == "USER" {
-            throw PersonaWriteError.invalidInput(Self.memoryOwnedUserDocMessage)
-        }
-
-        guard let spec = Self.personalityDocSpecsFixed.first(where: { $0.id == docId }) else {
-            throw PersonaWriteError.unknownDocument(docId)
-        }
-        let path = personaRoot.appendingPathComponent(spec.filename)
+    package func recordPersonaDocumentSaved(docId: String) async -> String? {
         let activityPath = activityEventsPath
         let activityDataRoot = dataRootURL
-
-        let result: PersonaDocSpec = try await DurableFiles.withFileLock(path) { [self] in
-            let existing = try Self.readPersonaDocumentForMutation(at: path)
-            if let expectedContent, existing.text != expectedContent {
-                throw WireFailure(code: "persona_document_conflict",
-                    message: "This document changed after editing began. Compare your draft with the saved version before saving again.",
-                    cause: "The saved \(docId).md differs from the editor's baseline.", effects: .none)
-            }
-            let nextContent = appending ? existing.text + content : content
-            guard !appending || nextContent.unicodeScalars.count <= 30_000 else {
-                throw PersonaWriteError.invalidInput(
-                    "The combined document exceeds 30,000 code points. Nothing was appended; shorten the draft or edit the document explicitly.")
-            }
-            if nextContent == existing.text {
-                let values = try path.resourceValues(forKeys: [.contentModificationDateKey])
-                return PersonaDocSpec(id: spec.id, title: spec.title, filename: spec.filename, path: path.path,
-                    content: existing.text, updatedAt: values.contentModificationDate.map { NativeTimestampFormat.fractionalZulu($0) })
-            }
-            try DurableFiles.writeDataAtomicDurable(
-                existing.data,
-                to: path.appendingPathExtension("bak")
-            )
-            try Self.atomicWriteText(nextContent, to: path)
-
-            await self.publishDerivedPersonaChange(path, reason: "persona_document_saved")
-
-            let activityFailure: String? = await settle {
-                do {
-                    try await self.recordPersonaDocActivity(docId: docId)
-                    await RepairOwed.settle(activityDataRoot, operation: "persona.document_activity",
-                        evidence: .init(source: "persona", id: docId)).value
-                } catch let activityError {
-                    let failure = "\(docId).md was saved, but its activity recording failed: \(activityError.localizedDescription)"
-                    do {
-                        try await RepairOwed.oweChecked(activityDataRoot, id: "persona-activity:" + docId, kind: .act,
-                            evidence: [.init(source: "persona", id: docId)],
-                            operation: "persona.document_activity", owner: activityPath.path, words: failure)
-                    } catch {
-                        return "\(failure) Its repair debt could not be recorded either: \(error.localizedDescription)"
-                    }
-                }
-                return nil
-            }
-
-            let reread: String
-            let mtime: Date
+        return await settle {
             do {
-                reread = try Self.readPersonaDocument(at: path)
-                guard let date = try path.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
-                    throw PersonaWriteError.ioFailure("The saved document has no readable modification time.")
+                try await self.recordPersonaDocActivity(docId: docId)
+                await RepairOwed.settle(activityDataRoot, operation: "persona.document_activity",
+                    evidence: .init(source: "persona", id: docId)).value
+            } catch let activityError {
+                let failure = "\(docId).md was saved, but its activity recording failed: \(activityError.localizedDescription)"
+                do {
+                    try await RepairOwed.oweChecked(activityDataRoot, id: "persona-activity:" + docId, kind: .act,
+                        evidence: [.init(source: "persona", id: docId)],
+                        operation: "persona.document_activity", owner: activityPath.path, words: failure)
+                } catch {
+                    return "\(failure) Its repair debt could not be recorded either: \(error.localizedDescription)"
                 }
-                mtime = date
-            } catch {
-                throw PersonaWriteError.ioFailure(
-                    """
-                        \(docId).md was saved, but its readback is unavailable. Read the saved document before repeating an edit; repair access to \
-                        \(path.path). \(error.localizedDescription)
-                        """ + (activityFailure.map { " " + $0 } ?? ""))
             }
-            if let activityFailure { throw PersonaWriteError.ioFailure(activityFailure) }
-            return PersonaDocSpec(
-                id: spec.id,
-                title: spec.title,
-                filename: spec.filename,
-                path: path.path,
-                content: reread,
-                updatedAt: NativeTimestampFormat.fractionalZulu(mtime)
-            )
+            return nil
         }
-
-        return result
     }
 
 
@@ -338,8 +233,12 @@ extension PersonaEngine {
     }
 
     package static func atomicWriteText(_ content: String, to path: URL) throws {
+        try atomicWriteBytes(Data(content.utf8), to: path)
+    }
+
+    static func atomicWriteBytes(_ bytes: Data, to path: URL) throws {
         do {
-            try DurableFiles.writeDataAtomicDurable(Data(content.utf8), to: path)
+            try DurableFiles.writeDataAtomicDurable(bytes, to: path)
         } catch PersistenceCoreError.ioFailure(let detail) {
             throw PersonaWriteError.ioFailure(detail)
         }
@@ -355,15 +254,7 @@ extension PersonaEngine {
 
     package static func checkedUserName(_ rawName: String) throws -> String {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
-            throw PersonaWriteError.invalidInput("Enter your name before saving.")
-        }
-        guard name.count <= 80 else {
-            throw PersonaWriteError.invalidInput("Use at most 80 characters for your name.")
-        }
-        guard !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw PersonaWriteError.invalidInput("Use a name without control characters.")
-        }
+        if let message = NativeAgentIdentity.userNameValidationMessage(name) { throw PersonaWriteError.invalidInput(message) }
         return name
     }
 

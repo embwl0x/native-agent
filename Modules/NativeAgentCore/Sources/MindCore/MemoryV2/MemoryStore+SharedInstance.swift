@@ -6,7 +6,7 @@ import NativeAgentCore
 import PersistenceCore
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `MemoryStore+SharedInstance.swift` | Shared and explicit-root memory ownership, projections and canonical reads |
+// Blueprint: | `MemoryStore+SharedInstance.swift` | Shared and explicit-root memory ownership, projections and canonical context records with validated roots |
 
 extension MemoryStore {
     public static func usesDefaultDataRoot(_ dataRoot: URL) -> Bool {
@@ -39,14 +39,11 @@ extension MemoryStore {
         return try MemoryStorage(dataRoot: dataRoot.standardizedFileURL)
     }
 
-    public func bindUserMDGenerator(
-        dataRoot: URL,
-        personaRoot: URL? = nil
-    ) async -> UserMDGenerator? {
+    public func bindUserMDGenerator(dataRoot: URL) async -> UserMDGenerator? {
         guard !memoryProjectionsStopped else { return nil }
         if let canonicalDataRoot,
            Self.canonicalRootIdentity(canonicalDataRoot) != Self.canonicalRootIdentity(dataRoot) { return nil }
-        userProjectionBinding = (dataRoot, personaRoot)
+        userProjectionBinding = dataRoot
         do { try await ensureCanonicalAttachment() }
         catch { emitDiagnostic("[MemoryV2] USER projection attachment failed: \(error)"); return nil }
         guard let underlying = storage else { return nil }
@@ -59,11 +56,7 @@ extension MemoryStore {
             == Self.canonicalRootIdentity(dataRoot) else {
             return nil
         }
-        let generator = UserMDGenerator(
-            storage: underlying,
-            dataRoot: dataRoot,
-            personaRoot: personaRoot
-        )
+        let generator = UserMDGenerator(storage: underlying, dataRoot: dataRoot)
         await underlying.attachUserMDGenerator(generator)
         guard !memoryProjectionsStopped else { return nil }
         return generator
@@ -150,7 +143,7 @@ extension MemoryStore {
 
     private static func sharedBackingStore(
         dataRoot: URL,
-        userProjectionBinding: (dataRoot: URL, personaRoot: URL?)?,
+        userProjectionBinding: URL?,
         projectionsEnabled: Bool
     ) throws -> (MemoryStorage, Task<Void, Never>) {
         let storage = try MemoryStorage(dataRoot: dataRoot)
@@ -161,9 +154,7 @@ extension MemoryStore {
         SensesHub.shared.installMemoryProvenanceSink(storage)
         let ready = Task {
             if let binding = userProjectionBinding {
-                await storage.attachUserMDGenerator(UserMDGenerator(
-                    storage: storage, dataRoot: binding.dataRoot, personaRoot: binding.personaRoot
-                ))
+                await storage.attachUserMDGenerator(UserMDGenerator(storage: storage, dataRoot: binding))
             }
             await storage.attachSpotlightHook { stored, deleted in
                 do {
@@ -225,7 +216,13 @@ extension MemoryStore {
         return storage
     }
 
-    package func uniqueContextRecords(ids: [String]) async throws -> [String: MemoryRecord] {
+    package struct ContextRecord: Sendable {
+        package let record: MemoryRecord
+        package let roots: [MemoryRoot]
+        package let principals: [String]
+    }
+
+    package func uniqueContextRecords(ids: [String]) async throws -> [String: ContextRecord] {
         guard !ids.isEmpty else { return [:] }
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
@@ -238,7 +235,9 @@ extension MemoryStore {
             let groups = try Dictionary(grouping: rows) { row in MemoryStorage.contextRecordID(try row.decode(forColumn: "id")) }
             return try groups.compactMapValues { group in
                 guard group.count == 1, let row = group.first else { return nil }
-                return try MemoryRecord(stored: MemoryStorage.decodeMemoryProjection(row))
+                let (memory, roots) = try MemoryStorage.decodeMemoryWithRoots(row)
+                return ContextRecord(record: MemoryRecord(stored: memory), roots: roots,
+                                     principals: MemoryDataProvenance.recorded(in: roots))
             }
         }
     }

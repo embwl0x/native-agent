@@ -18,7 +18,7 @@ public enum ChatStreamErrorText {
             return "The request timed out before the model service answered. Your message is saved - use \(retryAction) to retry."
         }
         if d.contains("cannot connect to") || d.contains("code=-2003") {
-            return "Couldn't reach the server. Use Try again to retry."
+            return "Couldn't reach the server. Use \(retryAction) to retry."
         }
         if d.contains("cannot resolve") || d.contains("cannot find host")
             || d.contains("code=-1003") || d.contains("code=-1004") {

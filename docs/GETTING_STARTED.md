@@ -13,21 +13,22 @@ install, use the workflow in [Contributing](../CONTRIBUTING.md).
 ## Set up your names and connect a provider
 
 Enter the agent's name and your name in the setup window. Continue to the
-provider step. Choose **Sign in with ChatGPT**, **Sign in with Claude**, or
-**Sign in with xAI Grok** and finish in the browser. Use **Or use an API key →
-Add key** for protected key entry. For a Claude CLI token, use
-`claude setup-token` and paste the token into **More sign-in options → Or use a
-setup token**, then choose **Save token**. An eligible Codex CLI sign-in can
-be adopted with **Use it**.
+provider step. Choose **Sign in with ChatGPT** or **Sign in with xAI Grok**
+and finish in the browser. For a Claude subscription choose **Use a Claude
+subscription**: run `claude setup-token` in Terminal, paste the token it prints
+and choose **Save**. Use **Or use an API key → Add key** for a key account; each
+sheet says where its key comes from. An eligible Codex CLI sign-in can be
+adopted with **Use it**.
 
 If the model list is empty, choose **Read accounts again**. Open **Change Chat
 model** if a default is already selected. Choose a **Chat model**, click
 **Use this model**, then **Continue**. `OnboardingWizard` presents those
 controls, and `ProvidersFacade` owns the saved selection. The list holds the
-models the connected accounts offer, the same list as in Providers. **Continue**
-appears once Chat can begin: its account is connected and offers the chosen
-model, or keeps a model chosen before that the account no longer lists, and setup
-says so. If the list is empty or the accounts could not be read, choose **Skip
+models the connected accounts offer, the same list as in Providers; while it
+offers models and none is chosen, **Use this model** is the main action and
+**Continue** waits for it. **Continue** finishes once Chat can begin: its account
+is connected and offers the chosen model, or keeps a model chosen before that the
+account no longer lists, and setup says so. If the list is empty or the accounts could not be read, choose **Skip
 for now** and select a model later in Providers.
 **Skip for now** lets the user finish without an account and
 connect one later in Providers. The agent's first greeting waits until setup is
@@ -54,9 +55,9 @@ Trust page. The system grant and the app's policy each govern the action.
 ## If something doesn’t work
 
 If the Mac window reports **Couldn't read setup**, choose **Retry**.
-If interrupted setup finds a file changed on the Mac since it began, it names the
-file and offers **Start setup over**, which backs up the persona files first and
-lists each backup and its folder on the names step.
+If interrupted setup finds the agent's self changed since it began, it names the
+document and offers **Start setup over**; what the agent held stays in its
+self's history.
 If Chat needs an account, sign in there or use **Open Providers** to repair
 one. For installation or pairing, see [Support](../SUPPORT.md).
 To add a phone, use [Pair with the Mac](ios-device-pairing.md).

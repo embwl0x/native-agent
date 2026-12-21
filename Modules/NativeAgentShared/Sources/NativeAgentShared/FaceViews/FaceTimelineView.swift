@@ -1,53 +1,148 @@
 import Foundation
 import SwiftUI
-// Blueprint: | `FaceTimelineView.swift` | A timeline block: events in their given order on one grid: a dot for each on a thin rail drawn behind the rows from the first dot to the last, then each time in tertiary caption type with steady digits in the grid's time column (an ISO instant as a short time, seconds on every time when two neighbours fall in the same minute, the day added when it is not today, other words as written) beside what happened in primary ink, a plain "Nothing yet" when empty, one stale note, changes easing on the door's glide (still under Reduce Motion), and the events spoken in order |
+// Blueprint: | `FaceTimelineView.swift` | A timeline block: events in their given order on one grid: a mark for each on a rail in the family's rail ink drawn behind the rows between the marks (broken evenly, the same whole-point gap above and below each mark, and easing with the rows on the door's glide), each mark a ring in the full quiet ink (a calm ring for a good event, a heavier trouble ring for a warn one, a dot filled in the bad ink for a bad one), the newest event's mark filled (in its tone's ink, else the lead ink) inside a quiet halo whenever there are two or more events and every time is an instant, or every time a clock time such as 09:30 (read as `PartFace.Timeline` reads them; otherwise no event is named newest and the given order stands alone), then each time in caption type with steady digits in the quiet ink in the grid's time column (an ISO instant as a short time, seconds on every time when two neighbours fall in the same minute, the day added when it is not today, other words as written; a span's start and end joined by a dash) beside what happened in primary ink, under which a span (an event whose end is the same kind as its time and not before it, every span of the timeline's first span's kind) draws in its own row 3 points under its own words as a 4-point round-capped bar in its tone's ink, else the lead ink, on a hairline track every span of the timeline shares (one leading edge and one width: as wide as the widest spanned event's words, at least 96 points, but never wider than the words column, so equal spans draw equal and equal times line up) standing for the timeline's whole window (every start and end of that kind), at its place in that window, an event whose span cannot be drawn keeping its words and leaving the others' spans as they are; a plain "Nothing yet" when empty, one stale note, changes easing on the door's glide (still under Reduce Motion), and the events spoken in order with their ends, tones and the newest named; set from the block's top when a levelled row of columns makes the card taller |
 
 struct FaceTimelineView: View {
-    private static let dot: CGFloat = 7
     private static let lift: CGFloat = 4
-    private static let railFill = 0.2
     private static let space = "FaceTimelineView.rail"
+    private static let gap: CGFloat = 3
+    private static let track: CGFloat = 96
 
     let timeline: PartFace.Timeline
     @Environment(\.faceStyle) private var style
+    @Environment(\.faceSecondaryInk) private var quiet
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.faceFillsRow) private var fills
     @State private var centers: [Int: CGFloat] = [:]
+    @State private var reach: [Int: CGFloat] = [:]
 
     var body: some View {
+        let ink = FaceInk(style, quiet: quiet, contrast: contrast)
         let events = timeline.events ?? []
-        let times = Self.times(events.map(\.time))
+        let times = Self.times(events.map(\.time)), ends = Self.times(events.map(\.end))
+        let latest = Self.latest(events.map(\.time))
+        let window = Self.window(events)
+        let track = max(Self.track, (window?.spans.keys.compactMap { reach[$0] }.max() ?? 0))
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             if events.isEmpty {
-                Text("Nothing yet").font(style.detail).foregroundStyle(.secondary)
+                ink.nothing("Nothing yet", style)
             } else {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: NativeAgentSpacing.md, verticalSpacing: NativeAgentSpacing.sm) {
                     ForEach(Array(events.enumerated()), id: \.offset) { index, event in
                         GridRow {
-                            Circle().fill(.secondary).frame(width: Self.dot, height: Self.dot)
+                            mark(event.tone, newest: index == latest, ink)
                                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + Self.lift }
-                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).midY } action: { centers[index] = $0 }
-                            Text(times[index]).font(style.caption.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
-                            Text(event.words ?? "No words").font(style.detail).foregroundStyle(event.words == nil ? .secondary : .primary)
-                                .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
+                                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).midY } action: { now in
+                                    withAnimation(Animation.respecting(.smooth(duration: style.glide), reduceMotion: reduceMotion)) {
+                                        centers[index] = now.rounded()
+                                    }
+                                }
+                            Text(times[index] + (event.end == nil ? "" : "\u{2013}" + ends[index])).font(style.caption.monospacedDigit())
+                                .foregroundStyle(ink.quiet).lineLimit(1)
+                            VStack(alignment: .leading, spacing: Self.gap) {
+                                Text(event.words ?? "No words").font(style.detail)
+                                    .foregroundStyle(event.words == nil ? ink.quiet : AnyShapeStyle(.primary))
+                                    .lineLimit(3)
+                                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { reach[index] = $0 }
+                                if let window, let span = window.spans[index] {
+                                    spanBar(span, tone: event.tone, ink)
+                                        .frame(maxWidth: track, alignment: .leading)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
-                .background(alignment: .topLeading) {
-                    let top = centers[0] ?? 0, bottom = centers[events.count - 1] ?? 0
-                    Rectangle().fill(.foreground.opacity(Self.railFill))
-                        .frame(width: 1, height: max(0, bottom - top))
-                        .offset(x: (Self.dot - 1) / 2, y: top)
-                        .accessibilityHidden(true)
-                }
+                .background(alignment: .topLeading) { rail(events.count, ink) }
                 .coordinateSpace(.named(Self.space))
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(events.indices.map { times[$0] + ", " + (events[$0].words ?? "No words") }.joined(separator: "; ")))
+                .accessibilityLabel(Text(events.indices.map { index in
+                    let event = events[index]
+                    return (index == latest ? "Latest, " : "") + times[index] + (event.end == nil ? "" : " to " + ends[index]) + ", "
+                        + (event.words ?? "No words") + (event.tone.map { ", " + $0 } ?? "")
+                }.joined(separator: "; ")))
             }
             FaceStaleNote(stale: timeline.stale)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: fills ? .infinity : nil, alignment: .topLeading)
         .padding(style.insets)
         .animation(Animation.respecting(.smooth(duration: style.glide), reduceMotion: reduceMotion), value: timeline)
+    }
+
+    @ViewBuilder private func mark(_ tone: String?, newest: Bool, _ ink: FaceInk) -> some View {
+        let toned = ink.status(tone)
+        ZStack {
+            if newest {
+                Circle().strokeBorder(ink.rail, lineWidth: FaceInk.rule).frame(width: FaceInk.dot + 6, height: FaceInk.dot + 6)
+            }
+            if newest || tone == "bad" {
+                Circle().fill(toned ?? ink.lead).frame(width: FaceInk.dot, height: FaceInk.dot)
+            } else {
+                Circle().strokeBorder(toned ?? ink.quietColor, lineWidth: tone == "warn" ? 2.5 : FaceInk.fine)
+                    .frame(width: FaceInk.dot, height: FaceInk.dot)
+            }
+        }
+        .frame(width: FaceInk.dot, height: FaceInk.dot)
+    }
+
+    private func spanBar(_ span: ClosedRange<Double>, tone: String?, _ ink: FaceInk) -> some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            ZStack(alignment: .leading) {
+                Rectangle().fill(ink.grid).frame(height: FaceInk.hairline)
+                Capsule().fill(ink.status(tone) ?? ink.lead)
+                    .frame(width: max(4, width * CGFloat(span.upperBound - span.lowerBound)), height: 4)
+                    .offset(x: min(width * CGFloat(span.lowerBound), max(0, width - 4)))
+            }
+            .frame(width: width, height: 4)
+        }
+        .frame(height: 4)
+        .accessibilityHidden(true)
+    }
+
+    private func rail(_ count: Int, _ ink: FaceInk) -> some View {
+        let gap = FaceInk.dot / 2 + Self.gap
+        return ZStack(alignment: .topLeading) {
+            ForEach(0..<max(0, count - 1), id: \.self) { index in
+                if let top = centers[index], let bottom = centers[index + 1], bottom - top > 2 * gap {
+                    Rectangle().fill(ink.rail)
+                        .frame(width: FaceInk.rule, height: bottom - top - 2 * gap)
+                        .offset(x: (FaceInk.dot - FaceInk.rule) / 2, y: top + gap)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    static func moments(_ given: [String?]) -> [Double]? {
+        let found = given.map { $0.flatMap(PartFace.Timeline.moment) }
+        guard let first = found.first ?? nil, found.allSatisfy({ $0?.clock == first.clock }) else { return nil }
+        return found.compactMap { $0?.seconds }
+    }
+
+    static func latest(_ given: [String?]) -> Int? {
+        guard given.count >= 2, let moments = moments(given) else { return nil }
+        return moments.indices.max { moments[$0] < moments[$1] }
+    }
+
+    static func window(_ events: [PartFace.Timeline.Event]) -> (spans: [Int: ClosedRange<Double>], all: ClosedRange<Double>)? {
+        var kind: Bool?
+        var spanned: [Int: (start: Double, stop: Double)] = [:]
+        for (index, event) in events.enumerated() {
+            guard let end = event.end, PartFace.Timeline.spanFault(from: event.time, to: end, kind: kind) == nil,
+                  let start = event.time.flatMap(PartFace.Timeline.moment), let stop = PartFace.Timeline.moment(end) else { continue }
+            kind = kind ?? stop.clock
+            spanned[index] = (start.seconds, stop.seconds)
+        }
+        guard let kind else { return nil }
+        let starts = events.compactMap { $0.time.flatMap(PartFace.Timeline.moment) }.filter { $0.clock == kind }.map(\.seconds)
+        let low = min(starts.min() ?? .infinity, spanned.values.map(\.start).min() ?? .infinity)
+        let high = max(starts.max() ?? -.infinity, spanned.values.map(\.stop).max() ?? -.infinity)
+        guard low.isFinite, high.isFinite, high > low else { return nil }
+        var spans: [Int: ClosedRange<Double>] = [:]
+        for (index, span) in spanned { spans[index] = ((span.start - low) / (high - low))...((span.stop - low) / (high - low)) }
+        return (spans, low...high)
     }
 
     static func times(_ given: [String?]) -> [String] {

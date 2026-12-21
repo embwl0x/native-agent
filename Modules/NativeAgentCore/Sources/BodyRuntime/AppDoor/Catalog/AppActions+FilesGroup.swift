@@ -17,7 +17,7 @@ extension AppActions {
         .fold("read_file", "files", """
             Read a workspace/approved file or image pixels; query searches the whole text, or with match a folder's matching files. \
             Continue with returned next arguments; position reads only lines completed since a previous reading
-            """, read: true),
+            """, read: true, answer: ["content", "excerpt", "files", "records", "sense_page"]),
         .fold("list_dir", "files", """
             List names/dates in an approved folder. sort:newest orders by added then modified date; sort:added by date added, including app bundles; \
             sort:size reads allocated disk usage within a time budget and names partial results
@@ -49,7 +49,7 @@ extension AppActions {
                   Requires Full Mac file access. Only a literal command certified by the shell owner reads (including pwd, df and simple git \
                   log/status/diff/show); shell syntax and all other commands remain writes. Certified reads run under read-only confinement. Invalid cwd or \
                   another pre-launch refusal returns execution:not_run, effect:none.
-                  """, resultSchema: shellResultSchema),
+                  """, resultSchema: shellResultSchema, answer: ["stdout"]),
         .fold("bash", "shell", """
             Run a command with bash; cwd defaults to the workspace, relative cwd starts there; select the source checkout with explicit cwd
             """,
@@ -66,8 +66,8 @@ extension AppActions {
         .fold("read_page", "web", read: true,
               warn: """
                   find reads matching paragraphs with surroundings; without find the whole extracted text is read. raw:true bypasses the sense view; \
-                  wrong:true reads the original view and offers repair guidance after success (why is an optional explanation). Every successful fetch \
-                  retains a source receipt with its path and purpose. Thin JavaScript pages use Chrome in another background tab through the same browser \
+                  wrong:true reads the original view and offers repair guidance after success (why is an optional explanation). An HTTP fetch \
+                  retains a source receipt with its path and purpose; Chrome text is cited by its snapshot ID. Thin JavaScript pages use Chrome in another background tab through the same browser \
                   gates, say used_browser:true and retain the HTTP receipt separately. text_reader names browser only when it has more readable content; \
                   otherwise HTTP text stays at the top with the browser result and cause attached. \
                   Chrome may use the signed-in session. Consent is never dismissed.

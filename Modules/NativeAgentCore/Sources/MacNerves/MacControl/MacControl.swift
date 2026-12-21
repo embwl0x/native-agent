@@ -147,7 +147,7 @@ public actor MacControl: MacControlClient {
         if context.driver == nil {
             let binding = try await attentionStore.bindDriver(eventSource: attentionEventSource)
             return try await withTaskCancellationHandler {
-                defer { binding.releaseHeldInputs() }
+                defer { binding.releaseHeldInputs(); MacDriverBinding.retryOwedReleases() }
                 return try await context.holding(\.driver, binding) { context in
                     try await dispatchCore(action: action, body: rawBody, capability: capability, turn: turn, context: context)
                 }
@@ -159,11 +159,19 @@ public actor MacControl: MacControlClient {
             && (context.background || rawBody["background"] == .bool(true))
         return try await context.holding(\.background, background) { context in
             let counts = (requested: context.driver?.inputCount ?? 0, recovery: context.driver?.recoveryEventCount ?? 0)
-            return try await context.holding(\.inputStartCounts, counts) { context in
+            return try await context.with(\.actBegan, context.actBegan ?? ProcessInfo.processInfo.systemUptime)
+                .with(\.session, context.session ?? turn.verifiedSessionID ?? turn.session)
+                .holding(\.inputStartCounts, counts) { context in
                 driverCheckedResult(try await dispatchBound(action: action, body: rawBody, capability: capability, turn: turn, context: context),
                     action: normalized, context: context)
             }
         }
+    }
+
+    static func accessibilityTouched(_ output: [String: JSONValue]) -> Bool {
+        let outcomes = (output["ax_outcomes"]?.arrayValue ?? []).compactMap(\.objectValue) + [output]
+        return output["focus_method"] == .string("ax_focus") || output["ax_delivered"] == .bool(true)
+            || outcomes.contains { $0["ax_emission_attempted"] == .bool(true) || $0["ax_outcome"] == .string("performed") }
     }
 
     private func driverCheckedResult(_ reply: MacControlResult, action: String, context: MacOperationContext) -> MacControlResult {
@@ -171,6 +179,26 @@ public actor MacControl: MacControlClient {
             let result = refusal.result(action: action)
             guard action == "act", let output = reply.output.objectValue else { return result }
             return result.recording(output.filter { ["posted_events", "recovery_events_emitted"].contains($0.key) })
+        }
+        if let yield = context.driver?.takePersonYield(), macControlTakeoverActions.contains(action), context.driver?.yieldedToPerson != true {
+            var output = reply.output.objectValue ?? [:]
+            let emitted = max(0, (context.driver?.inputCount ?? 0) - context.inputStartCounts.requested)
+            let accessibility = yield.afterRaise || Self.accessibilityTouched(output)
+            let touched = emitted > 0 || accessibility
+            var words = yield.words ?? ((yield.heldForeground ? "I held off bringing the app forward. " : "I stopped before the next input. ")
+                + (emitted > 0 ? "Input from this act had already gone out." : "No input was sent.")
+                + " " + yield.why)
+            if accessibility { words += " An accessibility raise or focus from this act had already been performed." }
+            output["status"] = .string("yielded_to_user")
+            output["error"] = .string(Self.personActive)
+            for key in ["guidance", "status_note", "diagnostic", "message"] { output[key] = .string(words) }
+            output["verified"] = .bool(false)
+            output["verification"] = .string("unverified")
+            output["effects"] = .string(touched ? "unknown" : "none")
+            output["effects_may_have_occurred"] = .bool(touched)
+            return MacControlResult(ok: false, action: reply.action, output: .object(output), error: Self.personActive,
+                durationMs: reply.durationMs, httpStatus: 409, operationId: reply.operationId,
+                operationState: reply.operationState, verification: .unverified, nativePage: reply.nativePage)
         }
         guard macControlTakeoverActions.contains(action), context.driver?.yieldedToPerson == true else { return reply }
         var output: [String: JSONValue] = [:]
@@ -592,8 +620,8 @@ public actor MacControl: MacControlClient {
         case "spotlight":   return try await handleSpotlight(body)
         case "shell":       return try await handleShell(body)
         case "look":
-            return await context.holding(\.readDeadline, Date().addingTimeInterval(MacAXLimits.readSeconds)) { context in
-                await handleLook(body, turn: turn, context: context)
+            return await context.holding(\.readDeadline, min(Date().addingTimeInterval(MacAXLimits.readSeconds), context.wallDate ?? .distantFuture)) {
+                context in await handleLook(body, turn: turn, context: context)
             }
         case "view":        return await handleView(body, context: context)
         case "attention":   return await handleAttention(body, context: context)

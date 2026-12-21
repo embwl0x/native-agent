@@ -1,6 +1,7 @@
 import Foundation
 import PersistenceCore
 import DeskCore
+import MindCore
 import NativeAgentShared
 import NativeAgentCore
 import SenseCore
@@ -19,10 +20,7 @@ public enum FirstConversationPersonaProgression {
 
     public static let writeTool = "persona_append_section"
 
-    public static let soulDocument = "SOUL.md"
-
     public static let voiceSectionPrefix = "How I talk with "
-    public static let voiceDocument = "VOICE.md"
     public static let voiceTokenFilename = ".first_conversation.voice"
     public static let voiceSpentTokenFilename = ".first_conversation.voice.spent"
     public static let voiceDeliveredFilename = ".first_conversation.voice.delivered"
@@ -54,7 +52,7 @@ public enum FirstConversationPersonaProgression {
     static let voiceAnswerInstruction = """
     Use the exact voice title supplied by this step and one first-person sentence on one \
     line, based only on their words. A named person's style means cadence, humor, warmth, \
-    vocabulary and energy, never their identity; SOUL.md remains who you are. Say once the \
+    vocabulary and energy, never their identity; SOUL remains who you are. Say once the \
     voice can change any time. If they skip or ask something else, answer them, keep your \
     default voice, write nothing and never ask again.
     """
@@ -189,11 +187,11 @@ public enum FirstConversationPersonaProgression {
         return try await DurableFiles.withFileLock(live) {
             guard let token = try decodeToken(at: live), token.sessionID == session, token.title == title,
                   Date().timeIntervalSince(token.armedAt) < writeTokenLifetime else { return false }
-            let document = root.appendingPathComponent(kind == "voice" ? voiceDocument : soulDocument)
-            let body = try String(contentsOf: document, encoding: .utf8)
+            let document = kind == "voice" ? "VOICE" : "SOUL"
+            let body = try await MemoryStore.selfStorage(dataRoot: dataRoot).selfText(document: document) ?? ""
             guard body.contains("\n\n## \(title)\n\(rawContent)") else {
                 throw ToolFailureError("""
-                    The successful persona append could not be verified at \(document.path). Read it before repeating the write; progression remains \
+                    The successful persona append could not be verified in \(document). Read it before repeating the write; progression remains \
                     owed.
                     """, effects: .unknown)
             }

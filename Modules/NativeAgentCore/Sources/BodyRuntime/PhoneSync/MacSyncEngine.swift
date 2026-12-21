@@ -24,6 +24,7 @@ public final class MacSyncEngine: ObservableObject {
     var snapshotIntegrityWatcher: FileChangeWatcher?
     var snapshotIntegrityReconcileTask: Task<Void, Never>?
     var snapshotIntegrityReconcileQueued = false
+    var snapshotIntegrityFiles: Set<String>? = []
     var snapshotIntegrityRetryRequested = false
     var snapshotIntegrityObservedSkips: [String: String]?
     var presenceBeatRegistrationTask: Task<Void, Never>?

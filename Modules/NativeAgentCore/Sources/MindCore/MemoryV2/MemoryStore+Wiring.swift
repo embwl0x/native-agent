@@ -4,7 +4,7 @@ import enum NativeAgentShared.NativeTimestampFormat
 import GRDB
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MemoryStore+Wiring.swift` | `MemoryStore`: `duplicateProvenancePatch`, `store`, `isRejected` |
+// Blueprint: | `MemoryStore+Wiring.swift` | `MemoryStore`: `duplicateProvenancePatch`, `store` |
 
 
 extension MemoryStore {
@@ -111,6 +111,35 @@ extension MemoryStore {
         status: String = "active",
         context: MemoryWriteContext
     ) async throws -> MemoryRecord {
+        try await storeWithOutcome(content: content, source: source, metadata: metadata, supersedes: supersedes,
+                                   corrects: corrects, correctionReason: correctionReason, id: id, status: status,
+                                   context: context).record
+    }
+
+    package struct WriteOutcome: Sendable {
+        package enum Disposition: Sendable {
+            case saved
+            case pendingVector(note: String)
+            case archived
+        }
+
+        package let record: MemoryRecord
+        package let superseded: [String]
+        package let pendingSupersessions: [String]
+        package let disposition: Disposition
+    }
+
+    package func storeWithOutcome(
+        content: String,
+        source: String?,
+        metadata: JSONValue?,
+        supersedes: [String],
+        corrects: String?,
+        correctionReason: String?,
+        id: String? = nil,
+        status: String = "active",
+        context: MemoryWriteContext
+    ) async throws -> WriteOutcome {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
         let metadata = try context.stamping(metadata, dataRoot: storage.dataRoot)
@@ -167,11 +196,13 @@ extension MemoryStore {
                 code: "memory_restatement_steered", status: .refused,
                 instruction: "Save it as told by \(steer[0]) without since, or leave the memory as it is.", recovery: .correctArguments)
         }
-        var superseding = try Set(supersedes).sorted().compactMap { id -> SupersedingAcceptance? in
+        var superseding = try Set(supersedes).sorted().map { id -> SupersedingAcceptance in
             guard let row = existingRows.first(where: { $0.id == id }) else {
                 throw MemoryV2Error.staleSupersession("No memory has the id to supersede: \(id)")
             }
-            guard row.status == "active", MemoryLifecycle.isRecallEligible(row.lifecycle) else { return nil }
+            guard row.status == "active", MemoryLifecycle.isRecallEligible(row.lifecycle) else {
+                throw MemoryV2Error.staleSupersession("Memory to supersede is no longer active: \(id)")
+            }
             return SupersedingAcceptance(
                 targetId: id, expectedContentHash: SHA256Hex.of(utf8: row.content),
                 reason: "explicit supersession", restatesOwnPast: context.restatesOwnPast(dataRoot: storage.dataRoot))
@@ -186,40 +217,46 @@ extension MemoryStore {
                 targetId: corrects, expectedContentHash: SHA256Hex.of(utf8: target.content),
                 reason: correctionReason ?? "explicit correction", restatesOwnPast: context.restatesOwnPast(dataRoot: storage.dataRoot)))
         }
-        if superseding.isEmpty {
-            if let existing = try await storage.admitMemory(
-                record,
-                insertIfMissing: false, preserveID: id != nil
-            ) {
-                return MemoryRecord(stored: existing)
-            }
+        if superseding.isEmpty, let existing = try await storage.admitMemory(record, insertIfMissing: false, preserveID: id != nil) {
+            return writeOutcome(existing)
         }
         let embedded = try await residentWriteEmbedding(content)
         var admitted = record
         if embedded == nil {
-            admitted.metadata = MemoryStorage.owingAdmission(record.metadata, preservingID: id != nil || !superseding.isEmpty,
-                                                           superseding: superseding)
+            admitted.metadata = MemoryStorage.owingAdmission(record.metadata, preservingID: id != nil || !superseding.isEmpty)
         }
         admitted.embedding = embedded?.vector
         admitted.embeddingEpoch = embedded?.epoch.rawValue
-        let inserted: StoredMemory
+        let inserted: (memory: StoredMemory, superseded: [String])
         if !supersedes.isEmpty || (embedded == nil && !superseding.isEmpty) {
-            inserted = try await storage.insertMemory(admitted, superseding: embedded == nil ? [] : superseding)
+            inserted = try await storage.insertMemory(admitted, superseding: superseding)
         } else {
             guard let saved = try await storage.admitMemory(
                     admitted,
                     insertIfMissing: true, preserveID: id != nil,
-                    superseding: embedded == nil ? [] : superseding) else { throw MemoryV2Error.storageUnavailable }
+                    superseding: superseding) else { throw MemoryV2Error.storageUnavailable }
             inserted = saved
         }
-        let result = MemoryRecord(stored: inserted)
-        return embedded == nil ? owedVector(result) : result
+        return writeOutcome(inserted, superseding: superseding)
     }
 
-    public func isRejected(content: String) async throws -> Bool {
-        try await ensureCanonicalAttachment()
-        guard let storage else { throw MemoryV2Error.storageUnavailable }
-        return try await storage.isTombstoned(content: content)
+    private func writeOutcome(
+        _ saved: (memory: StoredMemory, superseded: [String]), superseding: [SupersedingAcceptance] = []
+    ) -> WriteOutcome {
+        let memory = saved.memory
+        let disposition: WriteOutcome.Disposition
+        var pendingSupersessions: [String] = []
+        if memory.status == "archived" {
+            disposition = .archived
+        } else if memory.status == "active", memory.embedding == nil,
+                  MemoryStorage.metadataFlag(memory.metadata, MemoryStorage.pendingAdmissionKey) {
+            requestEmbeddingEpochReconcile()
+            disposition = .pendingVector(note: "Saved; memory search cannot find it until the memory search model supplies its vector and admission checks finish.")
+            pendingSupersessions = superseding.map(\.targetId)
+        } else {
+            disposition = .saved
+        }
+        return WriteOutcome(record: MemoryRecord(stored: memory), superseded: saved.superseded,
+                            pendingSupersessions: pendingSupersessions, disposition: disposition)
     }
-
 }

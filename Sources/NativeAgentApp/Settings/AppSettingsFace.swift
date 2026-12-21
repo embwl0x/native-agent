@@ -120,7 +120,7 @@ enum SoftwareUpdateRowPresentation {
         if let version = availableVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !version.isEmpty {
             return State(
                 title: "NativeAgent \(version) is available",
-                detail: "Select Update Available to review and install the signed release.",
+                detail: "Choose Update Available to review and install it.",
                 actionEnabled: true
             )
         }
@@ -135,15 +135,15 @@ enum SoftwareUpdateRowPresentation {
             return State(
                 title: "An update check is already in progress",
                 detail: (automaticChecksEnabled ? "Automatic checks are on. " : "Automatic checks are off. ")
-                    + "Wait for the current signed-feed check to finish before starting another one.",
+                    + "I'm already checking; wait for it to finish before starting another.",
                 actionEnabled: false
             )
         }
         return State(
             title: automaticChecksEnabled ? "Automatic update checks are on" : "Automatic update checks are off",
             detail: automaticChecksEnabled
-                ? "NativeAgent checks the signed release feed automatically. You can also check now."
-                : "You can check the signed release feed manually.",
+                ? "I check for new versions on my own. You can also check now."
+                : "I don't check on my own; you can check now.",
             actionEnabled: true
         )
     }
@@ -174,7 +174,9 @@ final class SettingsFaceUpdates {
             var previous: Reading?
             for await reading in changes {
                 guard !Task.isCancelled, let reading else { return }
-                appModel?.engine.settingsFeed.updateUpdates(reading.updates)
+                if previous?.updates != reading.updates {
+                    appModel?.engine.settingsFeed.updateUpdates(reading.updates)
+                }
                 if previous != reading {
                     NotificationCenter.default.post(SettingsFaceChange.PlatformDidChange())
                 }

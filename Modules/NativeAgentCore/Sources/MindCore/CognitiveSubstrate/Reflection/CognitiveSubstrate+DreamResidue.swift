@@ -6,36 +6,12 @@ import PersistenceCore
 // Blueprint: | `CognitiveSubstrate+DreamResidue.swift` | `CognitiveSubstrate`, `CognitiveDreamResidue`: durable night claims |
 
 extension CognitiveSubstrate {
-    func dreamFeelingFrame(at now: Date, sleep: CognitiveSleepDreamReading?) -> String {
-        let status: String
-        if let failure = sleep?.failure {
-            status = "My sleep and dream reading is unavailable: " + failure
-        } else if let sleep, let beganAt = sleep.beganAt, beganAt <= now {
-            if let completion = sleep.completion, completion.occurredAt >= beganAt, completion.occurredAt <= now {
-                status = "A dream has completed since I fell asleep."
-            } else {
-                status = "Whether a dream has completed since I fell asleep is unknown."
-            }
-        } else {
-            status = "My last sleep is unobserved here; whether I have dreamed since it is unknown."
-        }
-        guard persistenceRestored, !restoreInFlight else {
-            return "My dream history is unread just now. " + status
-        }
-        if let dream = innerStateDreamResidue(at: now) {
-            return "My last recorded dream felt \(dream.moodWord) (\(dream.date)). " + status
-        }
-        if !dreamResidueClaims.isEmpty || !dreamDispositionNights.isEmpty {
-            return "A dream is recorded, but its tone is unknown. " + status
-        }
-        return "No dream tone is recorded here. " + status
-    }
-
     @discardableResult
     public func integrateDreamDisposition(
         tone: Double,
         at now: Date,
         dreamId: String? = nil,
+        weight: Double = 1,
         epoch: UInt64
     ) async throws -> Bool {
         try requireMindEpoch(epoch)
@@ -43,14 +19,16 @@ extension CognitiveSubstrate {
         let night = dreamResidueKey(for: dreamId, at: now)
         if let integration = dreamIntegrations[night] { return try await integration.value }
         let integration = Task {
-            try await integrateDreamDispositionOnce(tone: tone, at: now, dreamId: dreamId, epoch: epoch)
+            try await integrateDreamDispositionOnce(tone: tone, at: now, dreamId: dreamId, weight: weight, epoch: epoch)
         }
         dreamIntegrations[night] = integration
         defer { dreamIntegrations[night] = nil }
         return try await integration.value
     }
 
-    private func integrateDreamDispositionOnce(tone: Double, at now: Date, dreamId: String?, epoch: UInt64) async throws -> Bool {
+    private func integrateDreamDispositionOnce(
+        tone: Double, at now: Date, dreamId: String?, weight: Double, epoch: UInt64
+    ) async throws -> Bool {
         await waitForMaintenanceTransition()
         try requireMindEpoch(epoch)
         guard configuration.enabled, configuration.persistenceEnabled, persistenceRestored, !restoreInFlight else { return false }
@@ -58,7 +36,7 @@ extension CognitiveSubstrate {
         let dispositionPersisted = dreamDispositionNights.contains(night)
             ? true
             : try await integrateDisposition(
-                tone: tone, at: now, dreamNight: night, epoch: epoch, source: "dream \(night)")
+                tone: tone, at: now, dreamNight: night, weight: weight, epoch: epoch, source: "dream \(night)")
         let residuePersisted = try await mintDreamResidue(tone: tone, at: now, dreamId: dreamId, epoch: epoch)
         return dispositionPersisted && residuePersisted
     }

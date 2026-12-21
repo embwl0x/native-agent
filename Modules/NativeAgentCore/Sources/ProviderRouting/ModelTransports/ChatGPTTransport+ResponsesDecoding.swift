@@ -294,7 +294,7 @@ extension ChatGPTTransport {
             ProviderFailure.Diagnostic(cause: .refused,
                 detail: "\(providerLabel): response refused without answer text")
         } else if !state.hasAnswerText, !state.yieldedToolCall, !call.allowsSilentCompletion {
-            ProviderFailure.Diagnostic(cause: .malformedResponse,
+            ProviderFailure.Diagnostic(cause: .emptyCompletion,
                 detail: "\(providerLabel) stream produced no content (terminal event, empty)"
             )
         } else { nil }

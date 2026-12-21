@@ -9,13 +9,26 @@ public struct RepairDebt: Sendable, Equatable {
     public var lever: String?
     public var nextCall: String?
     public var tap: String?
+    private(set) var failed: FailedOperation?
+    private var recordedRun = false
 
-    public init(owner: String?, operation: String?, lever: String? = nil, nextCall: String? = nil, tap: String? = nil) {
+    var requiresRun: Bool {
+        if recordedRun { return true }
+        guard let operation else { return false }
+        if owner?.hasPrefix("ability ") == true, !operation.hasPrefix("ability."), let nextCall,
+           Self.readCall(nextCall).value?.objectValue?["input"]?.objectValue?["action"] == .string("ability.read") { return true }
+        return operation.hasPrefix("part.") && AbilityStore.isAbilityID(String(operation.dropFirst(5)))
+            || operation.hasPrefix("authored.") || operation == "ability.resume" || owner == "authored." + operation
+    }
+
+    public init(owner: String?, operation: String?, lever: String? = nil, nextCall: String? = nil, tap: String? = nil, run: AbilityRun? = nil) {
         self.owner = owner
         self.operation = operation
         self.lever = lever
         self.nextCall = nextCall
         self.tap = tap
+        self.failed = run.map(FailedOperation.init)
+        self.recordedRun = run != nil
     }
 
     public init(_ experience: Experience) { self.init(claims: experience.claims) }
@@ -26,10 +39,15 @@ public struct RepairDebt: Sendable, Equatable {
         }
         self.init(owner: line("owner"), operation: line("operation"), lever: line("lever"),
                   nextCall: line("next_call"), tap: line("tap"))
+        if let value = line("ability operation") {
+            recordedRun = true
+            failed = try? JSONDecoder().decode(FailedOperation.self, from: Data(value.utf8))
+        }
     }
 
     public var claims: [Experience.Claim] {
-        [("owner", owner), ("operation", operation), ("lever", lever), ("next_call", nextCall), ("tap", tap)]
+        [("owner", owner), ("operation", operation), ("lever", lever), ("next_call", nextCall), ("tap", tap),
+         ("ability operation", failed?.encoded)]
             .compactMap { key, value in value.map { Experience.Claim(claim: key + ": " + $0, evidence: []) } }
     }
 
@@ -46,7 +64,14 @@ public struct RepairDebt: Sendable, Equatable {
         let operation = self.operation ?? experience.outcome?.domain
         let state = experience.owes["repair"]?.phase.rawValue
         let named = [operation, state, owner.map { "(" + $0 + ")" }].compactMap { $0 }.joined(separator: " ")
-        return Readout(title: Self.title(operation), words: experience.face?.words ?? (named.isEmpty ? experience.id : named),
+        var words = experience.face?.words ?? (named.isEmpty ? experience.id : named)
+        if let failed, failed.count > 0 { words += " " + failed.words }
+        if let comparison = experience.claims.last(where: { $0.claim.hasPrefix(Self.comparison) }) {
+            words += " " + String(comparison.claim.dropFirst(Self.comparison.count))
+        } else if requiresRun && (failed?.count ?? 0) == 0 {
+            words += " " + FailedOperation.unknown
+        }
+        return Readout(title: Self.title(operation), words: words,
                        owner: owner, tap: tap, state: state, callClaim: nextCall)
     }
 
@@ -81,6 +106,10 @@ public struct RepairDebt: Sendable, Equatable {
     public func matches(operation: String, owner: String) -> Bool { self.operation == operation && self.owner == owner }
 
     public func isSettled(by operation: String) -> Bool {
+        recovery(by: operation, run: nil).accepted
+    }
+
+    func concerns(_ operation: String) -> Bool {
         self.operation == operation || lever == operation
             || self.operation.map { !$0.contains(":") && operation.hasPrefix($0 + ":") } == true
     }

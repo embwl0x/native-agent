@@ -53,7 +53,7 @@ public final class InlineInteractionCoordinator {
             && (card.continuation?.state == .claimed || card.continuation?.state == .replaying)
         let origin = try await readOrigin()
         let thread: Door?
-        if let route = origin?.replyRoute, route.surface == "telegram" || route.surface == "slack" {
+        if origin?.senderIsNotOwner != true, let route = origin?.replyRoute, route.surface == "telegram" || route.surface == "slack" {
             guard let destination = route.destinationId, !destination.isEmpty else {
                 throw ToolFailureError("The request has no origin destination; repair its transcript route.", effects: .none, owner: "interaction")
             }

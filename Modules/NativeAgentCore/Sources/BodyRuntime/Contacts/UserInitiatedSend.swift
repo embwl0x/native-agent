@@ -5,17 +5,32 @@ import PersistenceCore
 
 public final class UserInitiatedSend: Sendable {
 
+    public struct Resend: Sendable {
+        let record: String
+        let item: String
+    }
+
     public let agent: String
     public let text: String
+    private let resend: Resend?
     private let spent = Atomic(false)
 
-    public init(agent: String, text: String) {
+    init(agent: String, text: String, resend: Resend?) {
         self.agent = agent
         self.text = text
+        self.resend = resend
+    }
+
+    public convenience init(agent: String, text: String) {
+        self.init(agent: agent, text: text, resend: nil)
     }
 
     package func matches(_ input: [String: JSONValue]) -> Bool {
         input["agent"] == .string(agent) && input["text"] == .string(text)
+    }
+
+    func replacement(for input: [String: JSONValue]) -> Resend? {
+        matches(input) ? resend : nil
     }
 
     package func claim(tool: String, input: [String: JSONValue], surface: String) -> Bool {

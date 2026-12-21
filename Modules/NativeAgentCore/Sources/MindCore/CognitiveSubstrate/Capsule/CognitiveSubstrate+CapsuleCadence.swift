@@ -57,8 +57,7 @@ extension CognitiveSubstrate {
         let shown = all.prefix(3).joined(separator: "; ")
             + (all.count > 3 ? " (+\(all.count - 3) more)" : "")
         let line = capsuleLineText(
-            "- Since: \(userAddress) was away \(Self.sinceGapPhrase(now.timeIntervalSince(opened)));"
-                + " meanwhile \(shown).",
+            "- Since: over the past \(Self.sinceGapPhrase(now.timeIntervalSince(opened))), \(shown).",
             maxCharacters: 320)
         guard line.hasPrefix("- Since:") else { return nil }
         presentationState.lastSessionBridgeAt = opened

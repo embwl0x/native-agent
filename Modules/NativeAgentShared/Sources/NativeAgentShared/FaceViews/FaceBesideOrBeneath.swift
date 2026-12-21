@@ -1,45 +1,70 @@
 import CoreGraphics
 import SwiftUI
-// Blueprint: | `FaceBesideOrBeneath.swift` | Placement of a row title beside or above its inline group |
+// Blueprint: | `FaceBesideOrBeneath.swift` | Placement of a row title beside or above its inline group: each part's own width measured once, its plan for a proposed width (beside or beneath, each part's offer and size) made once and held until the parts change, and each part placed by the plan of the proposal it is placed with, so the offer it was measured with |
 
 struct FaceBesideOrBeneath: Layout {
     let spacing: CGFloat
     let lineSpacing: CGFloat
 
-    private func beside(_ width: CGFloat?, _ subviews: Subviews) -> Bool {
-        guard subviews.count == 2, let width else { return true }
-        return subviews[0].sizeThatFits(.unspecified).width + spacing + subviews[1].sizeThatFits(.unspecified).width <= width + 0.5
+    struct Plan {
+        let beside: Bool
+        let offers: [ProposedViewSize]
+        let sizes: [CGSize]
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard subviews.count == 2 else { return subviews.first?.sizeThatFits(proposal) ?? .zero }
-        let lead = subviews[0], trail = subviews[1]
-        if beside(proposal.width, subviews) {
-            let trailSize = trail.sizeThatFits(.unspecified)
-            let leadSize = lead.sizeThatFits(ProposedViewSize(width: proposal.width.map { max(0, $0 - spacing - trailSize.width) }, height: nil))
-            return CGSize(width: proposal.width ?? leadSize.width + spacing + trailSize.width, height: max(leadSize.height, trailSize.height))
+    struct Cache {
+        var ideal: [CGSize]?
+        var planned: (width: CGFloat?, plan: Plan)?
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    private func idealSizes(_ subviews: Subviews, _ cache: inout Cache) -> [CGSize] {
+        if let held = cache.ideal, held.count == subviews.count { return held }
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        cache.ideal = sizes
+        return sizes
+    }
+
+    private func arranged(_ width: CGFloat?, _ subviews: Subviews, _ cache: inout Cache) -> Plan {
+        if let planned = cache.planned, planned.width == width, planned.plan.sizes.count == subviews.count { return planned.plan }
+        let ideal = idealSizes(subviews, &cache)
+        let plan: Plan
+        if let width, ideal[0].width + spacing + ideal[1].width > width + 0.5 {
+            let column = ProposedViewSize(width: width, height: nil)
+            plan = Plan(beside: false, offers: [column, column], sizes: [subviews[0].sizeThatFits(column), subviews[1].sizeThatFits(column)])
+        } else if let width {
+            let lead = ProposedViewSize(width: max(0, width - spacing - ideal[1].width), height: nil)
+            plan = Plan(beside: true, offers: [lead, .unspecified], sizes: [subviews[0].sizeThatFits(lead), ideal[1]])
+        } else {
+            plan = Plan(beside: true, offers: [.unspecified, .unspecified], sizes: ideal)
         }
-        let column = ProposedViewSize(width: proposal.width, height: nil)
-        let leadSize = lead.sizeThatFits(column), trailSize = trail.sizeThatFits(column)
-        return CGSize(width: proposal.width ?? max(leadSize.width, trailSize.width), height: leadSize.height + lineSpacing + trailSize.height)
+        cache.planned = (width, plan)
+        return plan
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard subviews.count == 2 else { return subviews.first?.sizeThatFits(proposal) ?? .zero }
+        let plan = arranged(proposal.width, subviews, &cache)
+        let lead = plan.sizes[0], trail = plan.sizes[1]
+        if plan.beside {
+            return CGSize(width: proposal.width ?? lead.width + spacing + trail.width, height: max(lead.height, trail.height))
+        }
+        return CGSize(width: proposal.width ?? max(lead.width, trail.width), height: lead.height + lineSpacing + trail.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         guard subviews.count == 2 else {
             subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
             return
         }
-        let lead = subviews[0], trail = subviews[1]
-        if beside(bounds.width, subviews) {
-            let trailSize = trail.sizeThatFits(.unspecified)
-            lead.place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
-                       proposal: ProposedViewSize(width: max(0, bounds.width - spacing - trailSize.width), height: bounds.height))
-            trail.place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: ProposedViewSize(trailSize))
+        let plan = arranged(proposal.width, subviews, &cache)
+        if plan.beside {
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: plan.offers[0])
+            subviews[1].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: plan.offers[1])
         } else {
-            let column = ProposedViewSize(width: bounds.width, height: nil)
-            let leadSize = lead.sizeThatFits(column)
-            lead.place(at: bounds.origin, proposal: column)
-            trail.place(at: CGPoint(x: bounds.minX, y: bounds.minY + leadSize.height + lineSpacing), proposal: column)
+            subviews[0].place(at: bounds.origin, proposal: plan.offers[0])
+            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + plan.sizes[0].height + lineSpacing), proposal: plan.offers[1])
         }
     }
 }

@@ -352,7 +352,7 @@ extension DeskFacade {
 
     private func bindLiveUpdates() async -> Bool {
         if inboxTask == nil {
-            let changes = await ForPerson.at(dataRoot).changes()
+            let changes = await ForPerson.at(dataRoot).changes(inboxOnly: true, emitInitial: false)
             inboxTask = Task { [weak self] in
                 for await _ in changes {
                     guard !Task.isCancelled else { return }
@@ -372,7 +372,7 @@ extension DeskFacade {
             }
         }
         if experienceTask == nil {
-            let changes = await ExperienceStore.at(dataRoot).changes()
+            let changes = await ExperienceStore.at(dataRoot).changes(emitInitial: false)
             experienceTask = Task { [weak self] in
                 for await _ in changes {
                     guard !Task.isCancelled else { return }

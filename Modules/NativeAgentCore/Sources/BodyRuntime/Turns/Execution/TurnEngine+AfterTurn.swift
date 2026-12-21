@@ -4,19 +4,18 @@ import NativeAgentShared
 import NativeAgentCore
 import SenseCore
 import MindCore
-// Blueprint: | `TurnEngine+AfterTurn.swift` | `TurnEngine`; Owed recording before retained interpretation |
+// Blueprint: | `TurnEngine+AfterTurn.swift` | Record owed turns and queue interpretation with sense reads and dispatch count |
 
 extension TurnEngine {
-    private struct PendingMemoryPromotion {
+    private struct PendingMemoryPromotion: Sendable {
         let userMessage: String
         let assistantMessage: String
-        let toolDispatches: [TurnEngineResult.ToolDispatchRecord]
+        let toolDispatchCount: Int
         let sessionId: String?
         let surface: String
         let repliedAt: Date?
         let took: String?
-        let turn: Turn
-        let work: ChatTurnWork
+        let senseReads: SenseTurnReads?
         let bus: TurnTraceBus?
     }
 
@@ -29,82 +28,65 @@ extension TurnEngine {
         took: String? = nil,
         replied: Bool = true,
         turn: Turn,
-    work: ChatTurnWork) -> AfterReply {
+        work: ChatTurnWork
+    ) -> AfterReply {
         let pending = PendingMemoryPromotion(
             userMessage: userMessage, assistantMessage: assistantMessage,
-            toolDispatches: toolDispatches, sessionId: sessionId, surface: surface,
-            repliedAt: replied ? Date() : nil, took: took, turn: turn, work: work, bus: TurnTraceContext.bus)
+            toolDispatchCount: toolDispatches.count, sessionId: sessionId, surface: surface,
+            repliedAt: replied ? Date() : nil, took: took, senseReads: work.senseReads, bus: TurnTraceContext.bus)
         let held = afterReply {}
-        held.beforeStart { _ = await self.recordMemoryPromotion(pending) }
+        held.beforeStart { _ = await self.recordMemoryPromotion(pending, turn: turn) }
         return held
     }
 
     func recordRecoveredCareReply(userMessage: String, assistantMessage: String, sessionId: String, surface: String,
                                   repliedAt: Date?, turn: Turn, work: ChatTurnWork) async throws {
         let pending = PendingMemoryPromotion(userMessage: userMessage, assistantMessage: assistantMessage,
-            toolDispatches: [], sessionId: sessionId, surface: surface, repliedAt: repliedAt,
-            took: nil, turn: turn, work: work, bus: turnTraceBus)
-        guard await recordMemoryPromotion(pending) != nil else {
+            toolDispatchCount: 0, sessionId: sessionId, surface: surface, repliedAt: repliedAt,
+            took: nil, senseReads: work.senseReads, bus: turnTraceBus)
+        guard await recordMemoryPromotion(pending, turn: turn) != nil else {
             throw ChatOrchestrationError.underlying("The saved care reply's moment could not be recorded.")
         }
     }
 
-    private func recordMemoryPromotion(_ pending: PendingMemoryPromotion) async -> String? {
-        let turn = TurnTraceBus.releasingDispatchCoverage(pending.turn)
-        let work = pending.work
-        var origin = turn.afterTurnOrigin
+    private func recordMemoryPromotion(_ pending: PendingMemoryPromotion, turn original: Turn) async -> String? {
+        var prepared = TurnTraceBus.releasingDispatchCoverage(original)
+        var origin = prepared.afterTurnOrigin
         origin?.took = pending.took
-        if pending.sessionId == Happening.stream, !turn.careWakes.isEmpty {
-            origin?.careWakes = turn.careWakes
+        if pending.sessionId == Happening.stream, !prepared.careWakes.isEmpty {
+            origin?.careWakes = prepared.careWakes
         }
-        let recordedOrigin = origin
+        prepared.afterTurnOrigin = origin
+        let turn = prepared
         return await TurnTraceContext.$bus.withValue(pending.bus) {
-        await TurnTraceContext.$turnId.withValue(pending.turn.id) {
-        await holding(turn.with(\.afterTurnOrigin, recordedOrigin)) { turn in
-        await holding(work.with(\.senseReads, pending.work.senseReads)) { work in
-        await holding(turn.with(\.standingBot, pending.turn.standingBot)) { turn in
-            let moment = await memoryPromoter?.recordOwedTurn(
-                userMessage: pending.userMessage,
-                assistantMessage: pending.assistantMessage,
-                sessionId: pending.sessionId ?? "swift-turn-engine",
-                surface: pending.surface,
-                standingAgentName: pending.turn.standingBot?.name,
-                repliedAt: pending.repliedAt, turn: turn)
-            let previous = deferredMemoryPromotion
-            let id = UUID()
-            deferredMemoryPromotionID = id
-            deferredMemoryPromotion = Task { [self] in
-                defer {
-                    if deferredMemoryPromotionID == id {
-                        deferredMemoryPromotion = nil
-                        deferredMemoryPromotionID = nil
-                    }
-                }
-                await previous?.value
-                await observeMemoryPromotion(
+            await TurnTraceContext.$turnId.withValue(turn.id) {
+                let moment = await memoryPromoter?.recordOwedTurn(
                     userMessage: pending.userMessage,
                     assistantMessage: pending.assistantMessage,
-                    toolDispatches: pending.toolDispatches,
-                    sessionId: pending.sessionId,
+                    sessionId: pending.sessionId ?? "swift-turn-engine",
                     surface: pending.surface,
-                 turn: turn,work: work)
+                    standingAgentName: turn.standingBot?.name,
+                    repliedAt: pending.repliedAt, turn: turn)
+                let previous = deferredMemoryPromotion
+                let id = UUID()
+                deferredMemoryPromotionID = id
+                deferredMemoryPromotion = Task { [self] in
+                    defer {
+                        if deferredMemoryPromotionID == id {
+                            deferredMemoryPromotion = nil
+                            deferredMemoryPromotionID = nil
+                        }
+                    }
+                    await previous?.value
+                    await observeMemoryPromotion(pending, turn: turn)
+                }
+                return moment
             }
-            return moment
-        }
-        }
-        }
-        }
         }
     }
 
-    func observeMemoryPromotion(
-        userMessage: String,
-        assistantMessage: String,
-        toolDispatches: [TurnEngineResult.ToolDispatchRecord] = [],
-        sessionId: String?,
-        surface: String = "chat",
-        turn: Turn,
-    work: ChatTurnWork) async {
+    private func observeMemoryPromotion(_ pending: PendingMemoryPromotion, turn: Turn) async {
+        let userMessage = pending.userMessage, assistantMessage = pending.assistantMessage, surface = pending.surface
         let startNs = DispatchTime.now().uptimeNanoseconds
         guard let memoryPromoter else {
             ContextStageTrace.emitStage(
@@ -127,9 +109,9 @@ extension TurnEngine {
         let observation = await memoryPromoter.observeTurnWithReport(
             userMessage: userMessage,
             assistantMessage: assistantMessage,
-            sessionId: sessionId ?? "swift-turn-engine",
+            sessionId: pending.sessionId ?? "swift-turn-engine",
             surface: surface,
-            turn: turn, senseReads: work.senseReads)
+            turn: turn, senseReads: pending.senseReads)
         ContextStageTrace.emitStage(
             name: .memoryPromotion,
             elapsedMs: Int64((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000),
@@ -140,7 +122,7 @@ extension TurnEngine {
                 "stagedProposalCount": Int64(observation.proposals.count),
                 "extractedCandidateCount": Int64(observation.extraction.candidates.count),
                 "semanticCandidateCount": Int64(observation.extraction.semanticCandidateCount),
-                "toolDispatchCount": Int64(toolDispatches.count),
+                "toolDispatchCount": Int64(pending.toolDispatchCount),
                 "savedCorrectionCount": Int64(observation.savedCorrectionCount),
                 "pendingCorrectionCount": Int64(observation.pendingCorrectionCount),
                 "failedCorrectionCount": Int64(observation.failedCorrectionCount),

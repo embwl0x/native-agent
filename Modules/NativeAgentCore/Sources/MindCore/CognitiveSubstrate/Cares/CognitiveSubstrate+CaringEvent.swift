@@ -1,6 +1,7 @@
 import SenseCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 
 // Blueprint: | `CognitiveSubstrate+CaringEvent.swift` | `CognitiveSubstrate`: provenance-gated caring and encounter accounting |
@@ -12,16 +13,18 @@ public struct AfterTurnOrigin: Sendable {
     public let messageId: String
     public let occurredAt: Date?
     public let userMessage: String
+    public let attribution: MessageAttribution?
     public var took: String?
     public var careWakes: [CognitiveCareWake]?
 
     public init(sessionId: String, runId: String?, messageId: String,
-                occurredAt: Date?, userMessage: String) {
+                occurredAt: Date?, userMessage: String, attribution: MessageAttribution? = nil) {
         self.sessionId = sessionId
         self.runId = runId
         self.messageId = messageId
         self.occurredAt = occurredAt
         self.userMessage = userMessage
+        self.attribution = attribution
     }
 }
 
@@ -111,7 +114,7 @@ extension CognitiveSubstrate {
     }
 
 
-    func caringEventCandidate(for event: CognitiveEvent) -> CaringAppraisalRequest? {
+    func caringEventCandidate(for event: CognitiveEvent, readmitted: Bool = false) -> CaringAppraisalRequest? {
         guard configuration.enabled else { return nil }
         guard Self.isUserAuthored(event.kind) else { return nil }
         guard event.turnKind.contributesToLivedState else { return nil }
@@ -148,13 +151,18 @@ extension CognitiveSubstrate {
         return CaringAppraisalRequest(
             userMessage: text,
             at: event.occurredAt,
-            context: recentTurnsBySession[session] ?? [],
+            context: readmitted ? Self.turns(recentTurnsBySession[session] ?? [], before: text) : recentTurnsBySession[session] ?? [],
             relayed: relayed,
             recentEncounters: relayed ? recentCaringEncounters : [],
             personName: name.isEmpty ? nil : name,
             session: session,
             turn: turn
         )
+    }
+
+    static func turns(_ ring: [CaringAppraisalRequest.ContextTurn], before text: String) -> [CaringAppraisalRequest.ContextTurn] {
+        let said = CaringAppraisalLane.clip(text)
+        return ring.lastIndex { $0.speaker == .person && $0.text == said }.map { Array(ring[..<$0]) } ?? []
     }
 
     func noteTurnForContext(_ event: CognitiveEvent) {
@@ -197,7 +205,7 @@ extension CognitiveSubstrate {
               event.sessionId != nil,
               (try? SessionConversation.checkedIsHelper(event.sessionId, dataRoot: conversationDataRoot, includingArchived: true)) == false
         else { return nil }
-        return CognitiveDeferredTurnRecord(event: event, caring: caringEventCandidate(for: event),
+        return CognitiveDeferredTurnRecord(event: event, caring: caringEventCandidate(for: event, readmitted: true),
                                            mindEpoch: event.occurredAt > mindClearedAt ? mindEpoch : mindEpoch &- 1,
                                            bodyEpoch: bodyEpoch)
     }
@@ -232,7 +240,10 @@ extension CognitiveSubstrate {
             else { [CognitiveCareLine]() }
         var context = AfterTurnContext(event: record.event, caring: caring, generation: caringAppraisalGeneration,
                                 cares: cares, mindEpoch: record.mindEpoch, bodyEpoch: record.bodyEpoch)
-        context.beliefReactionTarget = record.completionNodeKey.flatMap { field.node(forKey: $0)?.summary }
+        if let target = Self.eligibleReactionTarget(for: record.event, completion: record.completion,
+            outcome: record.outcome, at: record.event.occurredAt) {
+            context.beliefReactionTarget = field.node(forKey: target.completion.nodeKey)?.summary
+        }
         return context
     }
 
@@ -243,13 +254,14 @@ extension CognitiveSubstrate {
         public var caringWindow: TimeInterval
         public var caringWhy: String
         public var event: CognitiveEvent
+        package var heard: HeardVector?
     }
 
     package func foldTurn(
         _ context: AfterTurnContext, record: CognitiveDeferredTurnRecord,
         incoming: String?,
         appraisal: AffectAppraisal?, caring verdict: CaringAppraisalVerdict?,
-        cares judgments: [CognitiveCareJudgment], appAuthored: Bool,
+        cares judgments: [CognitiveCareJudgment], appAuthored: Bool, steering: [String]?,
         stamp: CognitiveFoldStamp, momentID: String
     ) async -> MindFold {
         let event = context.event
@@ -259,7 +271,7 @@ extension CognitiveSubstrate {
         if !context.careWakes.isEmpty {
             do {
                 if !judgments.isEmpty {
-                    try await foldCareWake(context, judgments: judgments, stamp: stamp, momentID: momentID)
+                    try await foldCareWake(context, judgments: judgments, steering: steering, stamp: stamp, momentID: momentID)
                 }
                 if let appraisal, configuration.enabled, context.mindEpoch == mindEpoch {
                     if !affectFoldApplied(stamp) {
@@ -275,7 +287,7 @@ extension CognitiveSubstrate {
         let touchedCares: [CognitiveCare]
         do {
             touchedCares = appraisal == nil || (stamp.pending != nil && affectFoldApplied(stamp))
-                ? [] : try await appraisalCares(in: event.summary)
+                ? [] : try await appraisalCares(in: event.summary) { fold.heard = $0 }
         }
         catch { oweCareEmbedding(error); fold.saved = false; return fold }
         await waitForMaintenanceTransition()
@@ -387,19 +399,25 @@ extension CognitiveSubstrate {
                              outcome: ContinuityField.IngestOutcome?, now: Date,
                              appraisal: AffectAppraisal, target: String?,
                              incoming: String?) -> [String: JSONValue] {
-        guard isUserAuthored(event.kind), outcome != nil,
-              let completion, let session = event.sessionId,
-              completion.sessionId == session else { return [:] }
-        let age = now.timeIntervalSince(completion.recordedAt)
-        guard age >= 0, age <= pendingCompletionMaxAge else { return [:] }
-        guard let incoming,
+        guard let eligible = eligibleReactionTarget(for: event, completion: completion, outcome: outcome, at: now),
+              let incoming,
               let label = semanticReactionLabel(appraisal: appraisal, target: target,
                                                incoming: incoming) else { return [:] }
         return [OrganismSemanticExpectation.reactionMetadataKey: .object([
             OrganismSemanticExpectation.reactionField: .string(label),
-            OrganismSemanticExpectation.sessionField: .string(session),
-            OrganismSemanticExpectation.turnField: .string(completion.nodeKey),
+            OrganismSemanticExpectation.sessionField: .string(eligible.session),
+            OrganismSemanticExpectation.turnField: .string(eligible.completion.nodeKey),
         ])]
+    }
+
+    static func eligibleReactionTarget(for event: CognitiveEvent, completion: PendingCompletion?,
+                                       outcome: ContinuityField.IngestOutcome?, at date: Date)
+        -> (completion: PendingCompletion, session: String)? {
+        guard outcome != nil, let completion, isUserAuthored(event.kind), let session = event.sessionId,
+              completion.sessionId == session else { return nil }
+        let age = date.timeIntervalSince(completion.recordedAt)
+        guard age >= 0, age <= pendingCompletionMaxAge else { return nil }
+        return (completion, session)
     }
 
     private func caringWindow(_ verdict: CaringAppraisalVerdict,
@@ -466,10 +484,9 @@ extension CognitiveSubstrate {
 
 extension CognitiveDeferredTurnRecord {
     var completion: CognitiveSubstrate.PendingCompletion? {
-        completionNodeKey.map {
-            CognitiveSubstrate.PendingCompletion(nodeKey: $0, recordedAt: completionRecordedAt ?? event.occurredAt,
-                                                  sessionId: completionSessionId)
-        }
+        guard let completionNodeKey, let completionRecordedAt else { return nil }
+        return CognitiveSubstrate.PendingCompletion(nodeKey: completionNodeKey, recordedAt: completionRecordedAt,
+                                                    sessionId: completionSessionId)
     }
 
     var outcome: ContinuityField.IngestOutcome? {

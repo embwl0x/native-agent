@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacScreenPageCompiler+PageCompilation.swift` | One compile's indexes and output across its stages: captions, editors, control folding, composite rows, sections and the reading-order render |
+// Blueprint: | `MacScreenPageCompiler+PageCompilation.swift` | One compile's indexes and output across its stages: captions, editors, control folding, composite rows, sections and the reading-order render; the focused text shows what is selected in it |
 
 extension MacScreenPageCompiler {
     final class PageCompilation {
@@ -305,7 +305,13 @@ extension MacScreenPageCompiler {
             if control.enabled == false { details.append("disabled") }
             if control.enabled == nil { details.append("enabled state unavailable") }
             if control.selected == true { details.append("selected") }
-            if percept.focus?.path == node.path { details.append("focused") }
+            if percept.focus?.path == node.path {
+                details.append("focused")
+                if !control.secret, let range = a.selectionRange, range.length > 0, let text = a.value, let span = Range(range, in: text),
+                   let shown = display(MacScreenViewTextRedaction.redactedLegendString(String(text[span]), valueChars: 120)) {
+                    details.append("selected \u{201C}" + shown + "\u{201D}")
+                }
+            }
             if control.secret { details.append("secure") }
             var target: [String: JSONValue] = ["app": .string(bundle), "frame_id": .string(frameID),
                 "handle": .string(control.handle)]
@@ -360,7 +366,7 @@ extension MacScreenPageCompiler {
                 } else {
                     let titles = MacMenuBar.topLevelNames(menuReading.items)
                     if !titles.isEmpty {
-                        append("Menus: " + titles.joined(separator: " · ") + " — act target \"File > Save\" presses an item; mac.menu lists them whole.", at: [])
+                        append("Menus: " + titles.joined(separator: " · ") + MacScreenPageCompiler.menuHint, at: [])
                     }
                     if menuReading.incomplete { append("Menu coverage is partial; capped or unreadable menu items were not read.", at: []) }
                 }

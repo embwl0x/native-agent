@@ -75,6 +75,18 @@ struct ChatConversationsColumn: View {
     }
 
     var body: some View {
+        ShellRoom { column }
+            .frame(width: NativeAgentShellLayout.conversationsWidth)
+            .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
+            .padding(.bottom, NativeAgentSpacing.lg)
+            .onChange(of: chatSessionIDs) {
+                if let id = renamingSessionId, !chatSessionIDs.contains(id) {
+                    renamingSessionId = nil
+                }
+            }
+    }
+
+    private var column: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
             if let failure = layout.failure {
                 Text(failure.localizedDescription).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
@@ -82,7 +94,7 @@ struct ChatConversationsColumn: View {
             HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
                 Text(ChatShellCopy.conversationsTitle)
                     .font(ShellType.columnTitle)
-                    .foregroundStyle(NativeAgentShell.text)
+                    .foregroundStyle(ShellInk.text)
                     .lineLimit(1)
                 Spacer(minLength: NativeAgentSpacing.xs)
                 ChatSidebarArchiveButton()
@@ -105,6 +117,7 @@ struct ChatConversationsColumn: View {
             NativeSearchField(text: $sessionSearch, prompt: "Search",
                               identifier: "chat.conversations.search",
                               accessibilityLabel: "Search conversations")
+                .faceInput()
                 .padding(.bottom, NativeAgentSpacing.sm)
                 .modifier(FaceObservation(demand: .sessionSearch(view: sessionSearchID, query: sessionSearchQuery)))
 
@@ -127,7 +140,7 @@ struct ChatConversationsColumn: View {
                 if sections.rows.isEmpty && sections.briefs.isEmpty && sections.working.isEmpty {
                     Group {
                         if !sessionSearchQuery.isEmpty, sidebarSessionSections == nil {
-                            Text("Searching conversations…").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                            Text("Searching conversations…").font(ShellType.label).foregroundStyle(ShellInk.quiet)
                         } else {
                             SessionListEmptyNotice(searchQuery: sessionSearch)
                         }
@@ -147,7 +160,7 @@ struct ChatConversationsColumn: View {
                         } header: {
                             Text("\(ChatShellCopy.briefsRowTitle)  \(sections.briefs.count)")
                                 .font(ShellType.captionSemibold)
-                                .foregroundStyle(NativeAgentShell.secondary)
+                                .foregroundStyle(ShellInk.quiet)
                         }
                     case "working" where !sections.working.isEmpty:
                         Section(isExpanded: shellFold("working", layout: layout,
@@ -158,7 +171,7 @@ struct ChatConversationsColumn: View {
                         } header: {
                             Text("\(ChatShellCopy.workingRowTitle(agentName: appModel.agentAddressName))  \(sections.working.count)")
                                 .font(ShellType.captionSemibold)
-                                .foregroundStyle(NativeAgentShell.secondary)
+                                .foregroundStyle(ShellInk.quiet)
                         }
                     default:
                         EmptyView()
@@ -170,14 +183,6 @@ struct ChatConversationsColumn: View {
             .opacity(appModel.face.slot(.sessionNavigation).select("indexFailed", as: SessionNavigationFace.self) { $0?.issue != nil } ? 0.55 : 1)
         }
         .padding(.horizontal, NativeAgentShellLayout.conversationsInset)
-        .frame(width: NativeAgentShellLayout.conversationsWidth)
-        .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
-        .padding(.bottom, NativeAgentSpacing.lg)
-        .onChange(of: chatSessionIDs) {
-            if let id = renamingSessionId, !chatSessionIDs.contains(id) {
-                renamingSessionId = nil
-            }
-        }
     }
 
     private func shellFold(_ block: String, layout: SurfaceLayoutAvailability, openWhile forced: Bool = false) -> Binding<Bool> {
@@ -215,35 +220,43 @@ extension ChatView {
 
     var latestPillOverlay: some View {
         ChatLatestPillGate(handle: transcriptHandle, animation: latestPillAnimation) {
-            HouseGlassContainer(spacing: 0) {
-                Button {
-                    transcriptLatestRequest &+= 1
-                } label: {
-                    latestPillLabel
-                        .padding(.horizontal, NativeAgentSpacing.md)
-                        .frame(minHeight: NativeAgentShellLayout.controlHeight)
-                        .houseSurface(in: Capsule(), interactive: true, opaqueFill: NativeAgentShell.room)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityIdentifier("chat.latest")
-                .accessibilityLabel("Jump to latest message")
-            }
-            .padding(.horizontal, NativeAgentSpacing.lg)
-            .padding(.top, NativeAgentSpacing.lg)
-            .padding(.bottom, composerClearance.clearance(floor: NativeAgentSpacing.lg))
-            .transition(latestPillTransition)
+            ChatLatestPill(sessionID: appModel.activeChatSessionId) { transcriptLatestRequest &+= 1 }
+                .padding(.top, NativeAgentSpacing.lg)
+                .padding(.bottom, composerClearance.clearance(floor: NativeAgentSpacing.lg))
+                .frame(maxWidth: NativeAgentShellLayout.roomColumn, alignment: .bottom)
+                .padding(.leading, NativeAgentShellLayout.roomLeadingInset)
+                .padding(.trailing, NativeAgentShellLayout.roomTrailingInset)
+                .frame(maxWidth: .infinity, alignment: .bottom)
+                .transition(latestPillTransition)
         }
     }
+}
 
-    var latestPillLabel: some View {
-        Label("Latest", systemImage: "arrow.down.circle.fill")
-            .font(ShellType.captionMedium)
-            .symbolEffect(
-                .bounce,
-                options: .nonRepeating,
-                value: reduceMotion ? 0 : appModel.face.slot(.conversation(session: appModel.activeChatSessionId))
-                    .select("messageCount", as: ConversationFace.self) { $0?.actions.count ?? 0 }
-            )
+struct ChatLatestPill: View {
+    let sessionID: String
+    let action: () -> Void
+    @Environment(AppModel.self) private var appModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HouseGlassContainer(spacing: 0) {
+            Button(action: action) {
+                Label("Latest", systemImage: "arrow.down.circle.fill")
+                    .font(ShellType.captionMedium)
+                    .symbolEffect(
+                        .bounce,
+                        options: .nonRepeating,
+                        value: reduceMotion ? 0 : appModel.face.slot(.conversation(session: sessionID))
+                            .select("messageCount", as: ConversationFace.self) { $0?.actions.count ?? 0 }
+                    )
+                    .padding(.horizontal, NativeAgentSpacing.md)
+                    .frame(minHeight: NativeAgentShellLayout.controlHeight)
+                    .houseSurface(in: Capsule(), interactive: true, opaqueFill: NativeAgentShell.room)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("chat.latest")
+            .accessibilityLabel("Jump to latest message")
+        }
     }
 }
 
@@ -253,11 +266,13 @@ struct ChatLatestPillGate<Pill: View>: View {
     @ViewBuilder let pill: () -> Pill
 
     var body: some View {
-        let shows = !handle.isAtEnd
+        let shows = !handle.isAtEnd && !handle.turnLineRides
         ZStack(alignment: .bottomTrailing) {
             if shows { pill() }
         }
         .animation(animation, value: shows)
+        .onChange(of: shows, initial: true) { _, now in handle.latestShown = now }
+        .onDisappear { handle.latestShown = false }
     }
 }
 

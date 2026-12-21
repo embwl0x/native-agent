@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import SenseCore
-// Blueprint: | `ToolDispatcher+BotContracts.swift` | Preview, candidate admission and cadence |
+// Blueprint: | `ToolDispatcher+BotContracts.swift` | Helper admission, reporting audience and assignment timing |
 
 extension ToolDispatcher {
     static func standingBotApprovalReason(input: BotDeleteArgs, dataRoot: URL) -> String {
@@ -56,7 +56,7 @@ extension ToolDispatcher {
         let settings = args.settings
         var bot = BotDefinition(name: try botString(settings.name, field: "name"),
                                 brief: try botString(settings.brief, field: "brief"),
-                                cadence: try botRequestedCadence(settings) ?? .manual,
+                                cadence: .manual,
                                 budget: settings.budget?.value
                                     ?? BotBudget(tokens: BotRunLimits.maximumTokens))
         bot.personality = try settings.personality.map { try botString($0, field: "personality") }
@@ -70,9 +70,8 @@ extension ToolDispatcher {
         try await botRouteCheck(bot)
         bot.paused = args.paused ?? false
         bot.dailyTokenCeiling = settings.dailyTokenCeiling
-        bot.eventTrigger = try settings.eventTrigger.map(botEventTrigger)
-        if bot.eventTrigger != nil, bot.cadence != .manual { throw botTriggerTimingError }
-        bot.notificationCondition = try settings.notifyCondition.flatMap { $0.isEmpty ? nil : $0 }.map { try botString($0, field: "notify_condition") }
+        try setBotTiming(settings, on: &bot)
+        try botDelivery(settings, to: &bot)
         return (bot, notes)
     }
 
@@ -88,17 +87,8 @@ extension ToolDispatcher {
             if let value = edits.name { bot.name = try botString(value, field: "name") }
             if let value = edits.brief { bot.brief = try botString(value, field: "brief") }
             if let value = edits.personality { bot.personality = try botString(value, field: "personality") }
-            let timing = try botRequestedCadence(edits)
-            if let timing { bot.cadence = timing; bot.eventTrigger = nil }
-            if let value = edits.eventTrigger {
-                guard timing == nil || timing == .manual else { throw botTriggerTimingError }
-                bot.eventTrigger = try botEventTrigger(value)
-                bot.cadence = .manual
-            }
-            if let value = edits.notifyCondition {
-                let text = value
-                bot.notificationCondition = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
-            }
+            try setBotTiming(edits, on: &bot)
+            try botDelivery(edits, to: &bot)
             if let value = edits.provider { bot.provider = try botString(value, field: "provider") }
             if let value = edits.model { bot.model = try botString(value, field: "model"); bot.modelPinned = true }
             if let value = edits.modelPinned { bot.modelPinned = value }
@@ -113,6 +103,19 @@ extension ToolDispatcher {
             throw botFieldsError(error)
         }
         return (bot, notes)
+    }
+
+    private func botDelivery(_ settings: BotSettingsFields, to bot: inout BotDefinition) throws {
+        if let value = settings.notifyCondition {
+            bot.notificationCondition = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+        }
+        if let value = settings.briefAgentWhen {
+            bot.briefAgentWhen = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+        }
+        guard bot.briefAgentWhen == nil || bot.notificationCondition == nil else {
+            throw botArgumentError("Choose one recipient for this helper's condition.", field: "brief_agent_when",
+                accepted: "brief_agent_when for you or notify_condition for the user. Clear the old condition with an empty string in this edit.")
+        }
     }
 
     private func botRouteCheck(_ bot: BotDefinition, held: String? = nil) async throws {
@@ -267,21 +270,44 @@ private var botTriggerTimingError: ToolFailureError { botArgumentError(
     "An event-woken helper keeps no schedule: the event is what runs it. Drop schedule and cadence, or use schedule manual.",
     field: "event_trigger", accepted: "event_trigger with no schedule, or with schedule manual.") }
 
-private func botRequestedCadence(_ args: BotSettingsFields) throws -> BotCadence? {
-    guard args.schedule != nil else {
-        return args.cadence?.value
+private func setBotTiming(_ args: BotSettingsFields, on bot: inout BotDefinition) throws {
+    var timing = args.cadence?.value
+    var until = args.until
+    if var schedule = args.schedule {
+        guard timing == nil else {
+            throw botArgumentError("Choose one timing form.", field: "schedule", accepted: "Supply schedule or cadence.")
+        }
+        if let split = schedule.range(of: " for ", options: .caseInsensitive)
+            ?? schedule.range(of: " until ", options: .caseInsensitive) {
+            guard until == nil else {
+                throw botArgumentError("Two end times supplied.", field: "until", accepted: "Set the end in schedule or until.")
+            }
+            let end = try botString(String(schedule[split.upperBound...]), field: "schedule")
+            until = end.lowercased() == "stopped" && schedule[split].lowercased() == " until " ? "until stopped" : end
+            schedule = String(schedule[..<split.lowerBound])
+        }
+        do { timing = try StandingBotSchedule.parse(botString(schedule, field: "schedule")) }
+        catch StandingBotsError.invalidValue(let message) {
+            throw botArgumentError(message, field: "schedule", accepted: "manual, every 4 hours for a week, daily at 09:00 or cadence")
+        }
     }
-    guard args.cadence == nil else {
-        throw botArgumentError("Use schedule or cadence, not both", field: "schedule", accepted: "Supply schedule or cadence, not both.")
+    if let timing { bot.cadence = timing; bot.eventTrigger = nil }
+    if let value = args.eventTrigger {
+        guard timing == nil || timing == .manual else { throw botTriggerTimingError }
+        bot.eventTrigger = try botEventTrigger(value)
+        bot.cadence = .manual
     }
-    do {
-        return try StandingBotSchedule.parse(botString(args.schedule, field: "schedule"))
-    } catch StandingBotsError.invalidValue(let message) {
-        throw ToolFailureError(message, argumentPath: "$", accepted: """
-            schedule: manual; every N minutes or hours; daily at HH:mm; weekdays at HH:mm; weekly on DAY at HH:mm. Clock: 00:00-23:59 on this \
-            Mac's local clock.
-            """, effects: .none)
+    if let until {
+        do { bot.automaticUntil = try StandingBotSchedule.end(until) }
+        catch StandingBotsError.invalidValue(let message) {
+            throw botArgumentError(message, field: "until", accepted: "1 day, a week, 1 month, an ISO 8601 instant or until stopped")
+        }
+        if bot.automaticUntil != nil, !bot.hasAutomaticWork {
+            throw botArgumentError("An on-demand helper has no automatic starts to end.", field: "until",
+                accepted: "Give it a schedule or event trigger, or omit until.")
+        }
     }
+    if !bot.hasAutomaticWork { bot.automaticUntil = nil }
 }
 
 func botJSON<T: Encodable>(_ value: T) throws -> JSONValue {

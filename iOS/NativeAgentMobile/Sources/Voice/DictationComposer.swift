@@ -56,7 +56,7 @@ struct DictationWaveform: View {
                 let x = CGFloat(slot) * step
                 guard slot >= empty else {
                     let dot = CGRect(x: x, y: (size.height - bar) / 2, width: bar, height: bar)
-                    context.fill(Path(ellipseIn: dot), with: .color(AlivePalette.secondary.opacity(0.6)))
+                    context.fill(Path(ellipseIn: dot), with: .color(AlivePalette.tertiary))
                     continue
                 }
                 let level = CGFloat(recent[recent.startIndex + slot - empty])

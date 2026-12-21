@@ -296,7 +296,7 @@ extension Parts {
                 throw PartError.saveRefusal("trial revises a kept ability; \(id) has no kept version. Save it and keep it first.")
             }
             guard input["code"] != nil || input["edits"] != nil else { throw PartError.saveRefusal("A trial is a revision: send code or edits.") }
-            guard let why else { throw PartError.saveRefusal("A trial needs why: what it changes and the surprise it answers, in a sentence.") }
+            guard let why else { throw PartError.saveRefusal("A trial needs why. Say in one sentence what changes and how it could help.") }
             guard accounting["trial"] == nil else { throw PartError.saveRefusal("One open trial per part: wait for its verdict or set it aside.") }
             opening = (abilities.versionKey(kept), why)
         }
@@ -538,7 +538,6 @@ extension Parts {
         }
         let name = Self.string(input, "name") ?? existing.flatMap { Self.string($0, "name") } ?? Self.referenceID(named)
         let origin = saveOrigin()
-        let guidance = defaultPersonaRoot(dataRoot: root).appendingPathComponent("skills/bodies/\(id).md")
         var manifest: [String: JSONValue] = [
             "id": .string(id), "name": .string(name), "description": .string(description), "language": .string("javascript"),
             "inputSchema": schema, "actions": .array(actions.map(JSONValue.string)), "declaredActions": .array(declared.map(JSONValue.string)),
@@ -546,7 +545,7 @@ extension Parts {
         ]
         if let params { manifest["params"] = params }
         if let triggers = input["triggers"] ?? was["triggers"] { manifest["triggers"] = triggers }
-        if FileManager.default.fileExists(atPath: guidance.path) || was["overrides"] == .string("built_in") { manifest["overrides"] = .string("built_in") }
+        if was["overrides"] == .string("built_in") { manifest["overrides"] = .string("built_in") }
         manifest.merge(part) { _, value in value }
         if keptSelf == nil, let base {
             let authoredKeys = AbilityStore.partKeys.union(["id", "name", "description", "language", "inputSchema", "actions", "declaredActions",
@@ -655,7 +654,15 @@ extension Parts {
                     receipt["next_call"] = run
                     receipt["detail"] = .string("\(name) is kept and on: run it as authored.\(id); its first real run is its proof.")
                 } else if candidate.program.entry.callable {
-                    receipt["detail"] = .string("\(name) is kept and on: \(Self.runWords(id, manifest)); its first real run is its proof.")
+                    let required = JSONValue.stringArray(manifest["inputSchema"]?.objectValue?["required"])
+                    if !required.isEmpty, manifest["answers"]?.objectValue?.isEmpty != false {
+                        let action = manifest["face"]?.objectValue?["action"]?.stringValue ?? ToolNameAliases.authoredAction(id)
+                        let args = Dictionary(uniqueKeysWithValues: Set(required).map { ($0, JSONValue.null) })
+                        receipt["next_call"] = .object(["action": .string(action), "args": .object(args)])
+                        receipt["detail"] = .string("\(name) is kept and on. Replace each null in next_call.args with the required input before calling \(action).")
+                    } else {
+                        receipt["detail"] = .string("\(name) is kept and on: \(Self.runWords(id, manifest)); its first real run is its proof.")
+                    }
                 } else {
                     receipt["next_call"] = .object(["action": .string("ability.read"), "args": .object(["id": .string(id)])])
                     receipt["detail"] = .string("\(name) is kept and on. It is a page, drawn by face(input), never called; it defines no run(input).")

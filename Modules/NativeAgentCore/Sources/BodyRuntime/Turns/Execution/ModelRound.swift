@@ -10,7 +10,9 @@ final class ModelRound: ModelRoundKernel.Stream {
     var emitted = false
     var toolBoundaryReason: LLMToolBoundaryReason?
     var arrivalCut = false
-    var associationBodies: Set<ContextAtomID> = []
+    var workShown: [AgentScreen.WorkRow] = []
+    var elsewhere: AgentNowCursor?
+    var associationPageReceipts: Set<String> = []
     var deliveredReminders: [TurnStem.Reminder] = []
     var closeClass: String?
     var closeOutcome: AdaptiveMemoryPromoter.ExperienceOutcome?

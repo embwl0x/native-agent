@@ -6,6 +6,27 @@ import MacNerves
 
 
 public struct AgentConversationRecord: Codable, Sendable, Equatable {
+    func replacement(of item: String) -> String? {
+        queued?.first(where: { $0.replaces == item })?.id
+            ?? exchanges?.last(where: { $0.replaces == item })?.id
+    }
+
+    func heldForResend(_ item: String) throws -> AgentConversationQueued {
+        guard queueReservation != item, let queued = queued?.first(where: { $0.id == item }),
+              queued.notSentReason != nil else {
+            throw AgentConversationStore.Failure(message: "This held message changed or already has a replacement. Open its conversation to read the current state.")
+        }
+        return queued
+    }
+
+    mutating func consumeHeld(_ resend: UserInitiatedSend.Resend, scope: String) throws {
+        guard id == resend.record else { throw AgentConversationStore.Failure.movedOn }
+        let held = try heldForResend(resend.item)
+        guard (held.scopeSessionID ?? scopeSessionID) == scope else { throw AgentConversationStore.Failure.movedOn }
+        queued?.removeAll { $0.id == resend.item }
+        if queued?.isEmpty == true { queued = nil }
+    }
+
     public var retainedReply: (text: String, resultID: UUID?)? {
         guard case .object(let value)? = receipt else { return nil }
         for key in ["reply", "answer"] {

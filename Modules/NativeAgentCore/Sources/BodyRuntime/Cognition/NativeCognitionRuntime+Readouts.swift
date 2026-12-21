@@ -46,7 +46,7 @@ extension NativeCognitionRuntime {
             canonicalAffect: await substrate.canonicalAffectProjection(at: inspectFixedAt), fixedAt: inspectFixedAt)
         let read = await substrate.frozenRead(at: inspectFixedAt)
         let configuration = read.configuration
-        let inspectRequest = await requestWithOrganismProjection(
+        let inspectRequest = requestWithOrganismProjection(
             CognitiveCapsuleRequest(
                 surface: "chat",
                 userMessage: lastInjectedCapsule?.userMessage ?? "observatory preview",

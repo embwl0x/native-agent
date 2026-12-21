@@ -73,6 +73,7 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
     public var elevatedSources: [String]?
     public var originPrincipal: String?
     public var userSpeakerAttested: Bool?
+    public var attribution: MessageAttribution?
     public var carriedSources: [String]?
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
     public var careWakes: [CognitiveCareWake]?
@@ -88,6 +89,7 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
                 occurredAt: Date? = nil, repliedAt: Date? = nil, took: String? = nil, standingAgentName: String? = nil,
                 envelope: JSONValue? = nil,
                 elevatedSources: [String]? = nil, originPrincipal: String? = nil, userSpeakerAttested: Bool? = nil,
+                attribution: MessageAttribution? = nil,
                 carriedSources: [String]? = nil, careWakes: [CognitiveCareWake]? = nil,
                 fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling? = nil) {
         self.sessionId = sessionId
@@ -106,6 +108,7 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
         self.elevatedSources = elevatedSources
         self.originPrincipal = originPrincipal
         self.userSpeakerAttested = userSpeakerAttested
+        self.attribution = attribution
         self.carriedSources = carriedSources
         self.fileAccessCeiling = fileAccessCeiling
         self.careWakes = careWakes
@@ -123,7 +126,7 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
     public var origin: AfterTurnOrigin? {
         guard let messageId else { return nil }
         var origin = AfterTurnOrigin(sessionId: sessionId, runId: runId, messageId: messageId,
-                                     occurredAt: occurredAt, userMessage: asked)
+                                     occurredAt: occurredAt, userMessage: asked, attribution: attribution)
         origin.took = took
         origin.careWakes = careWakes
         return origin

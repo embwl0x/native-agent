@@ -18,23 +18,69 @@ public struct TranscriptLook {
         public static let captionSize: CGFloat = 11
         public static let labelSize: CGFloat = 13
         public static let bodySize: CGFloat = 16
+        public static let titleSize: CGFloat = 20
         public static let roomGutter: CGFloat = 16
-        public static let replyLineSpacing: CGFloat = 8
-        public static let userBubbleMaxWidth: CGFloat = 640
+        public static let replyLeading: CGFloat = 1.5
+        public static let replyLineSpacing: CGFloat = TranscriptLook.lineSpacing(font(bodySize, scale: 1), leading: replyLeading)
+        public static let userBubbleMaxWidth: CGFloat = 512
         public static let messageGap: CGFloat = 16
         public static let trouble = Color.adaptive(dark: 0xFF9F0A, light: 0x864800)
+
+        public static let text = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark]) == .vibrantDark ? .white : .labelColor
+        }
+
+        public static let secondary = NSColor(name: nil) { appearance in
+            switch appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark]) {
+            case .vibrantDark?: NSColor.white.withAlphaComponent(GlassLook.secondaryInk)
+            case .vibrantLight?: NSColor.black.withAlphaComponent(0.85)
+            case .aqua?: NSColor.black.withAlphaComponent(0.6)
+            default: .secondaryLabelColor
+            }
+        }
+
+        public static let troubleInk = NSColor(name: nil) { appearance in
+            switch appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark]) {
+            case .vibrantDark?: NSColor(srgbRed: 1, green: 0xF0 / 255, blue: 0xD8 / 255, alpha: 1)
+            case .darkAqua?: NSColor(srgbRed: 1, green: 0x9F / 255, blue: 0x0A / 255, alpha: 1)
+            default: NSColor(srgbRed: 0x86 / 255, green: 0x48 / 255, blue: 0, alpha: 1)
+            }
+        }
+
+        public static func ink(_ paragraph: NSMutableAttributedString) {
+            paragraph.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: paragraph.length)) { value, range, _ in
+                guard let role = value as? NSColor, role.type == .catalog else { return }
+                let ink: NSColor? = switch role.colorNameComponent {
+                case NSColor.labelColor.colorNameComponent: text
+                case NSColor.secondaryLabelColor.colorNameComponent: secondary
+                case NSColor.systemOrange.colorNameComponent: troubleInk
+                default: nil
+                }
+                if let ink { paragraph.addAttribute(.foregroundColor, value: ink, range: range) }
+            }
+        }
 
         public static func font(_ size: CGFloat, scale: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
             .systemFont(ofSize: (size * scale).rounded(), weight: weight)
         }
+
+        public static func scaledFont(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
+            Font.system(.body, weight: weight).scaled(by: size / labelSize)
+        }
     }
     #endif
+
+    public static func lineSpacing(_ font: TranscriptFont, leading: CGFloat) -> CGFloat {
+        max(0, (font.pointSize * leading - (font.ascender - font.descender + font.leading)).rounded())
+    }
 
     public var gutter: CGFloat
     public var userSeatRoom: CGFloat
     public var userTextMax: CGFloat
     public var bubblePadH: CGFloat
     public var replyLineSpacing: CGFloat
+    public var headingLineSpacing: CGFloat
+    public var headingGap: CGFloat
     public var userLineSpacing: CGFloat
     public var quietLineSpacing: (_ role: String) -> CGFloat
     public var listMarkerColumn: CGFloat
@@ -68,12 +114,15 @@ public struct TranscriptLook {
                 code: TranscriptFont, caption: TranscriptFont, foldHeadline: TranscriptFont, codeLabel: TranscriptFont?,
                 label: TranscriptColor, secondary: TranscriptColor, listMarker: TranscriptColor, trouble: @escaping () -> TranscriptColor,
                 styleLink: @escaping (_ link: URL, _ base: TranscriptFont, _ attributes: inout [NSAttributedString.Key: Any]) throws -> Void,
-                foldLink: @escaping (_ group: String) throws -> Any) {
+                foldLink: @escaping (_ group: String) throws -> Any,
+                headingLineSpacing: CGFloat? = nil, headingGap: CGFloat = NativeAgentSpacing.xl) {
         self.gutter = gutter
         self.userSeatRoom = userSeatRoom
         self.userTextMax = userTextMax
         self.bubblePadH = bubblePadH
         self.replyLineSpacing = replyLineSpacing
+        self.headingLineSpacing = headingLineSpacing ?? replyLineSpacing
+        self.headingGap = headingGap
         self.userLineSpacing = userLineSpacing
         self.quietLineSpacing = quietLineSpacing
         self.listMarkerColumn = listMarkerColumn
@@ -116,7 +165,7 @@ public struct TranscriptRenderer {
             body: AttributedString(paragraph.body, including: TranscriptAttributes.self),
             separator: AttributedString(paragraph.separator, including: TranscriptAttributes.self),
             hidden: AttributedString(hidden, including: TranscriptAttributes.self),
-            mapping: TranscriptRevealMapping(block, rendered: paragraph.body.string))
+            mapping: .mapped([]))
     }
 
     public func render(_ block: TranscriptBlock, relativeTo day: Date = Date()) throws
@@ -159,7 +208,13 @@ public struct TranscriptRenderer {
         case .attachment:
             body = NSMutableAttributedString(string: "\u{FFFC}", attributes: [.font: look.body])
         }
-        if body.length == 0 { body.append(NSAttributedString(string: " ", attributes: [.font: baseFont(block)])) }
+        if body.length == 0 {
+            var placeholder: [NSAttributedString.Key: Any] = [.font: baseFont(block)]
+            if case .foldHeadline(_, let failed) = block.kind {
+                placeholder = [.font: look.foldHeadline, .foregroundColor: failed ? look.trouble() : look.secondary]
+            }
+            body.append(NSAttributedString(string: " ", attributes: placeholder))
+        }
         body.addAttributes(attributes, range: NSRange(location: 0, length: body.length))
         return (body, separator(block, attributes))
     }
@@ -173,6 +228,7 @@ public struct TranscriptRenderer {
     private func baseFont(_ block: TranscriptBlock) -> TranscriptFont {
         switch block.kind {
         case .code: look.code
+        case .heading: look.heading
         case .foldHeadline, .foldDetail: look.quiet
         case .gap: look.caption
         case .reply(_, let ink): ink == .quiet ? look.quiet : look.body
@@ -184,7 +240,7 @@ public struct TranscriptRenderer {
         var attributes: [NSAttributedString.Key: Any] = [
             TranscriptKey.kind: TranscriptParagraph(block.kind).rawValue,
             TranscriptKey.blockID: block.id,
-            TranscriptKey.topGap: NSNumber(value: Double(block.lead.topGap(message: look.messageGap))),
+            TranscriptKey.topGap: NSNumber(value: Double(topGap(block))),
             .paragraphStyle: try style(block),
         ]
         if let group = block.foldGroup { attributes[TranscriptKey.foldGroup] = group }
@@ -209,6 +265,11 @@ public struct TranscriptRenderer {
         return attributes
     }
 
+    private func topGap(_ block: TranscriptBlock) -> CGFloat {
+        if case .heading = block.kind, block.lead == .paragraph { return look.headingGap }
+        return block.lead.topGap(message: look.messageGap)
+    }
+
     public func style(_ block: TranscriptBlock) throws -> NSParagraphStyle {
         let gutter = look.gutter, tail = 0 - look.gutter
         switch block.kind {
@@ -218,7 +279,7 @@ public struct TranscriptRenderer {
             return Self.style(head: gutter, tail: tail,
                               lineSpacing: ink == .quiet ? look.quietLineSpacing(block.role) : look.replyLineSpacing)
         case .heading:
-            return Self.style(head: gutter, tail: tail, lineSpacing: look.replyLineSpacing)
+            return Self.style(head: gutter, tail: tail, lineSpacing: look.headingLineSpacing)
         case .quote:
             return Self.style(head: gutter + look.quoteIndent, tail: tail, lineSpacing: look.replyLineSpacing)
         case .listItem(_, let depth, _):
@@ -269,6 +330,7 @@ public struct TranscriptRenderer {
         style.lineSpacing = lineSpacing
         style.alignment = alignment
         style.tabStops = tabs
+        style.lineBreakStrategy = .hangulWordPriority
         return style
     }
 
@@ -342,25 +404,28 @@ extension TranscriptLook {
         func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
             Mac.font(size, scale: scale, weight: weight)
         }
-        let replyLineSpacing = Mac.replyLineSpacing
-        let userLineSpacing: CGFloat = 2
+        let body = font(Mac.bodySize), quiet = font(Mac.labelSize), heading = font(Mac.titleSize, .semibold)
+        let userLineSpacing = lineSpacing(body, leading: 1.3)
+        let quietLineSpacing = lineSpacing(quiet, leading: 1.4)
         let listMarkerColumn: CGFloat = 20
         let listMarkerGap = NativeAgentSpacing.sm
         return TranscriptLook(
             gutter: Mac.roomGutter, userSeatRoom: 60, userTextMax: Mac.userBubbleMaxWidth,
-            bubblePadH: NativeAgentSpacing.lg, replyLineSpacing: replyLineSpacing, userLineSpacing: userLineSpacing,
-            quietLineSpacing: { role in role == "user" ? userLineSpacing : replyLineSpacing },
+            bubblePadH: NativeAgentSpacing.lg, replyLineSpacing: lineSpacing(body, leading: Mac.replyLeading),
+            userLineSpacing: userLineSpacing,
+            quietLineSpacing: { role in role == "user" ? userLineSpacing : quietLineSpacing },
             listMarkerColumn: listMarkerColumn, listMarkerGap: listMarkerGap,
-            listIndent: { depth in CGFloat(max(0, depth)) * (listMarkerColumn + listMarkerGap) },
+            listIndent: { depth in CGFloat(min(max(0, depth), 8)) * (listMarkerColumn + listMarkerGap) / 2 },
             quoteIndent: NativeAgentSpacing.md, foldIndent: 18, codePad: NativeAgentSpacing.sm,
             messageGap: Mac.messageGap,
-            body: font(Mac.bodySize), quiet: font(Mac.labelSize), heading: font(Mac.bodySize, .semibold),
+            body: body, quiet: quiet, heading: heading,
             code: .monospacedSystemFont(ofSize: (Mac.labelSize * scale).rounded(), weight: .regular),
             caption: font(Mac.captionSize), foldHeadline: font(Mac.labelSize, .medium),
             codeLabel: font(Mac.captionSize, .medium),
-            label: .labelColor, secondary: .secondaryLabelColor, listMarker: .labelColor, trouble: { NSColor(Mac.trouble) },
-            styleLink: { _, _, attributes in attributes[.foregroundColor] = NSColor.controlAccentColor },
-            foldLink: { group in TranscriptFoldLink.url(group) })
+            label: .labelColor, secondary: .secondaryLabelColor, listMarker: .secondaryLabelColor, trouble: { .systemOrange },
+            styleLink: { _, _, attributes in attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue },
+            foldLink: { group in TranscriptFoldLink.url(group) },
+            headingLineSpacing: lineSpacing(heading, leading: 1.25))
     }
 }
 

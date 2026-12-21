@@ -81,6 +81,7 @@ public struct ContextFeedbackAtomState: Equatable, Sendable {
     public let temporaryActivation: Double
     public let decay: Double
     public let reachability: Double
+    let unpursued: Double
 }
 
 public struct ContextFeedbackSnapshot: Equatable, Sendable {
@@ -167,6 +168,7 @@ private extension ContextFeedbackReducer {
         var decay: Double
         var lastTimeBucket: Int64?
         var uses: [Int64] = []
+        var unpursued = 0.0
 
         init(seed: ContextFeedbackSeed, configuration: ContextFeedbackConfiguration) {
             atomID = seed.atomID
@@ -196,8 +198,10 @@ private extension ContextFeedbackReducer {
             let (elapsed, overflow) = bucket.subtractingReportingOverflow(lastTimeBucket)
             guard !overflow else { throw ContextFeedbackError.elapsedOverflow(atomID) }
             guard elapsed > 0 else { return }
-            outcomeUtility *= pow(configuration.utilityRetentionPerBucket, Double(elapsed))
-            retrievalUtility *= pow(configuration.utilityRetentionPerBucket, Double(elapsed))
+            let kept = pow(configuration.utilityRetentionPerBucket, Double(elapsed))
+            outcomeUtility *= kept
+            retrievalUtility *= kept
+            unpursued *= kept
             temporaryActivation *= pow(configuration.activationRetentionPerBucket, Double(elapsed))
             decay *= pow(configuration.decayRetentionPerBucket, Double(elapsed))
             self.lastTimeBucket = bucket
@@ -210,8 +214,9 @@ private extension ContextFeedbackReducer {
             try advance(to: event.timeBucket, configuration: configuration)
             switch event.signal {
             case .selection:
-                break
+                unpursued += 1
             case .expansion:
+                unpursued = 0
                 retrievalUtility += configuration.expansionUtilityDelta
                 temporaryActivation += 0.12
                 decay += 0.035
@@ -247,7 +252,8 @@ private extension ContextFeedbackReducer {
                 ),
                 temporaryActivation: temporaryActivation,
                 decay: decay,
-                reachability: reachability
+                reachability: reachability,
+                unpursued: unpursued
             )
         }
     }

@@ -416,6 +416,7 @@ extension AdaptiveMemoryPromoter {
         held.peerSteering = checkpoint
         held.envelope = TurnEnvelope.fromPersistedMetadata(turn.envelope)
         held.afterTurnOrigin = turn.origin
+        held.messageAttribution = turn.attribution
         held.careWakes = turn.careWakes ?? []
         let recoveryTurn = held
         return await TurnTraceContext.$turnId.withValue(recoveryTurn.id) {

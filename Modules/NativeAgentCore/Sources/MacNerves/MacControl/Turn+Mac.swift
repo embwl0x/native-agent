@@ -4,6 +4,7 @@ import Synchronization
 
 private enum MacContinuationPart: TurnPart { static let unset: MacWorkContinuation? = nil }
 private enum FullMacAdmittedPart: TurnPart { static let unset: Bool = false }
+private enum MacActSightPart: TurnPart { static let unset: MacFourVerbs.SightCarry? = nil }
 private enum InjectionCapabilityPart: TurnPart { static let unset: MacInjectionCapability? = nil }
 
 final class MacForegroundPart: TurnPart, Sendable {
@@ -42,8 +43,11 @@ extension Turn {
     package func openingMacForeground() -> Turn {
         var turn = self
         turn[MacForegroundPart.self] = MacForegroundPart(turnID: id)
+        turn[MacActSightPart.self] = MacFourVerbs.SightCarry()
         return turn
     }
+
+    var macActSight: MacFourVerbs.SightCarry? { self[MacActSightPart.self] }
 
     package var macForegroundAuthority: Turn? {
         guard macForeground != nil else { return nil }

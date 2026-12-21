@@ -7,7 +7,7 @@ import PersistenceCore
 import DeskCore
 import MindCore
 import NativeAgentShared
-// Blueprint: | `AppActions.swift` | One native/authored/guidance/sense inventory and policy bindings |
+// Blueprint: | `AppActions.swift` | One native/authored/sense inventory and policy bindings |
 
 public enum AppActions {
     public static var all: [AppAction] { get throws { try seedActions } }
@@ -18,7 +18,7 @@ public enum AppActions {
     }
 
     static func action(_ id: String, in own: [AppAction]) -> AppAction? {
-        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = ToolNameAliases.currentAction(id)
         guard !key.isEmpty else { return nil }
         if let action = own.first(where: { $0.id == key }) { return action }
         return strictest(own.filter { $0.authored && $0.tool.lowercased() == key })
@@ -39,20 +39,27 @@ public enum AppActions {
         actions.max { ($0.toolClass, $0.irreversible ? 1 : 0) < ($1.toolClass, $1.irreversible ? 1 : 0) }
     }
 
-    @concurrent static func resolvedAction(_ id: String, dataRoot: URL, turn: Turn?) async throws -> (action: AppAction, discovery: [String: JSONValue])? {
+    typealias Resolution = (action: AppAction, schema: JSONValue)
+
+    @concurrent static func resolvedAction(_ id: String, dataRoot: URL, turn: Turn?) async throws -> Resolution? {
         guard let action = try action(id, dataRoot: dataRoot, turn: turn) else { return nil }
-        return (action, try discovery(action).objectValue ?? [:])
+        return (action, try action.arguments.projection(action).schema)
     }
 
-    static func pagePrefixedAction(_ id: String, dataRoot: URL = PersistenceCore.defaultDataRoot(), turn: Turn?) throws -> AppAction? {
-        try pagePrefixedAction(id, in: checkedInventory(dataRoot: dataRoot, turn: turn).actions)
+    static func namedAction(_ id: String, dataRoot: URL, turn: Turn?) throws -> AppAction? {
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return try actionLookup(id, in: checkedInventory(dataRoot: dataRoot, turn: turn).actions).checked
     }
 
-    private static func pagePrefixedAction(_ id: String, in inventory: @autoclosure () throws -> [AppAction]) rethrows -> AppAction? {
+    static func actionLookup(_ id: String, in own: [AppAction]) -> (registered: AppAction?, checked: AppAction?) {
+        let registered = action(id, in: own)
+        return (registered, registered ?? pagePrefixedAction(id, in: own))
+    }
+
+    private static func pagePrefixedAction(_ id: String, in own: [AppAction]) -> AppAction? {
         let parts = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(separator: ".", maxSplits: 1)
         guard parts.count == 2 else { return nil }
         let page = AppDoorNames.resolve(String(parts[0])), verb = String(parts[1])
-        let own = try inventory()
         let actions = on(page: page, in: own).filter { $0.page != "*" }
         if let action = action(verb, in: own), actions.contains(where: { $0.id == action.id }) { return action }
         let family = String(parts[0])
@@ -64,7 +71,8 @@ public enum AppActions {
     }
 
     static func scriptActionIDs(in own: [AppAction], space: String) -> [String] {
-        let ids = own.map(\.id).filter { space.isEmpty || $0 == space || $0.hasPrefix(space + ".") }
+        let retired = ToolNameAliases.retiredActions.filter { _, current in own.contains { $0.id == current } }.keys.sorted()
+        let ids = (own.map(\.id) + retired).filter { space.isEmpty || $0 == space || $0.hasPrefix(space + ".") }
         let families = space.isEmpty ? Set(own.map(\.page)).union(AppDoorNames.aliases.keys).union(AppDoorNames.aliases.values) : [space]
         var candidates: Set<String> = []
         for family in families where family != "*" {
@@ -112,6 +120,17 @@ public enum AppActions {
 
     private static let authoredActionsMemo = Mutex<[String: (key: AuthoredActionsCacheKey, actions: [AppAction])]>([:])
 
+    static func answeredVerbLinks(_ verbs: Set<String>, part: String, snapshot: AbilityStore.CatalogSnapshot, dataRoot: URL,
+                                 turn: Turn?) throws -> JSONValue {
+        let catalog = try actions(snapshot, dataRoot: dataRoot, turn: turn).actions
+        let links = verbs.compactMap { verb -> (String, JSONValue)? in
+            guard let action = catalog.first(where: { $0.id == verb }), action.authored, action.tool == part,
+                  action.input["verb"] == .string(verb) else { return nil }
+            return (verb, .object(["tool": .string("app"), "input": .object(["find": .string(action.id)])]))
+        }
+        return .object(Dictionary(uniqueKeysWithValues: links))
+    }
+
     private static func actions(_ snapshot: AbilityStore.CatalogSnapshot, dataRoot: URL, turn: Turn?) throws -> (actions: [AppAction], authored: [AppAction]) {
         let records = try FileSenseRegistry(dataRoot: dataRoot).presentationRecords(snapshot)
         let own = try seedActions
@@ -143,14 +162,6 @@ public enum AppActions {
             }
             authored = built
         }
-        guard let read = own.first(where: { $0.id == "ability.read" }) else {
-            throw ToolFailureError("The action registry is missing ability.read.", effects: .none, code: "missing_action")
-        }
-        let skills = try InstalledSkillInventory.entries(dataRoot: dataRoot, includingSource: false, catalog: snapshot).map { entry in
-            AppAction(read.id, "skills", entry.name + ": " + entry.description, read.argSpecs,
-                tool: read.tool, input: read.input.merging(["id": .string(entry.id)]) { _, bound in bound }, read: true,
-                resultSchema: read.resultSchema)
-        }
         let discoveryOnlyItem = cognitionCapsuleRead?.id
         let items = AppDoorNames.items.sorted { $0.key < $1.key }.flatMap { page, items in
             items.sorted { $0.key < $1.key }.filter {
@@ -160,7 +171,8 @@ public enum AppActions {
                     tool: "app_page_read", input: ["page": .string(page), "item": .string(item)], read: true)
             }
         }
-        return (items + own + authored + skills + sense, authored)
+        let visible = turn.map(TurnAssembly.isAgentItself) != true ? own.filter { $0.id != TurnAssembly.action } : own
+        return (items + visible + authored + sense, authored)
     }
 
     public static func on(page: String, dataRoot: URL = PersistenceCore.defaultDataRoot(), turn: Turn?) throws -> [AppAction] {

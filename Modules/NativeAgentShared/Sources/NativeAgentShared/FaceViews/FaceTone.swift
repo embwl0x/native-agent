@@ -1,44 +1,43 @@
 import SwiftUI
-// Blueprint: | `FaceTone.swift` | `FaceTone`: the shared drawing's one palette: a row tone's ink (quiet ones secondary, attention amber, failed red, done green, live the system accent), the status colour a drawing token wears (`good`, `warn` and `bad` only, so `accent` and every other token draws in the primary ink), twelve categorical series hues (blue, gold, rose, violet, slate and clay, then each deeper, a dark and a light variant apiece, none on a status hue or the teal, one for each of a sector's twelve parts) and the sequential ramp a cell grid shades by (the first series hue from quiet to full) |
+// Blueprint: | `FaceTone.swift` | `FaceTone`: the shared drawing's one palette read through the door's inks: a row tone's ink (quiet ones the secondary level, attention the trouble ink, done the calm ink, failed the `bad` ink, live the door's live ink or else the foreground's full level, lit rather than coloured, never the accent or the teal), the status colour a drawing token wears (`good`, `warn` and `bad` only, so `accent` and every other token draws in the primary ink), the series hues (the inks' series, the public palette by default, repeating past its twelve) and the sequential ramp a cell grid shades by (the first series hue stepped in lightness from near the door's label plate (the ground it reads on) to full, mixed in a perceptual space so neighbouring values part by lightness rather than by see-through) |
 
 enum FaceTone {
-    static func color(_ tone: PartFace.Tone?) -> Color {
+    static func color(_ tone: PartFace.Tone?, inks: FaceStyle.Inks = .system) -> Color {
         switch tone ?? .plain {
         case .plain, .quiet: .secondary
-        case .attention: .orange
-        case .failed: .red
-        case .done: .green
-        case .live: .accentColor
+        case .attention: inks.trouble
+        case .failed: inks.bad
+        case .done: inks.calm
+        case .live: inks.live ?? inks.lead
         }
     }
 
-    static func status(_ token: String?) -> Color? {
+    static func ink(_ tone: PartFace.Tone?, inks: FaceStyle.Inks = .system) -> AnyShapeStyle {
+        switch tone ?? .plain {
+        case .plain, .quiet: AnyShapeStyle(.secondary)
+        case .live: inks.live.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary)
+        default: AnyShapeStyle(color(tone, inks: inks))
+        }
+    }
+
+    static func status(_ token: String?, inks: FaceStyle.Inks = .system) -> Color? {
         switch token {
-        case "good": color(.done)
-        case "warn": color(.attention)
-        case "bad": color(.failed)
+        case "good": inks.calm
+        case "warn": inks.trouble
+        case "bad": inks.bad
         default: nil
         }
     }
 
-    static let hues: [Color] = [
-        .adaptive(dark: 0x7FB0FF, light: 0x4571C6),
-        .adaptive(dark: 0xC3B351, light: 0x857500),
-        .adaptive(dark: 0xF387C7, light: 0xAF4A88),
-        .adaptive(dark: 0xC099FF, light: 0x835CBE),
-        .adaptive(dark: 0xA7B2C5, light: 0x6B7587),
-        .adaptive(dark: 0xD9A390, light: 0x986655),
-        .adaptive(dark: 0x507ED3, light: 0x194292),
-        .adaptive(dark: 0x918112, light: 0x574700),
-        .adaptive(dark: 0xBC5694, light: 0x7B165A),
-        .adaptive(dark: 0x8F68CB, light: 0x562C8B),
-        .adaptive(dark: 0x778193, light: 0x3F4858),
-        .adaptive(dark: 0xA57260, light: 0x673A2A)
-    ]
-
-    static func series(_ count: Int) -> [Color] {
-        (0..<max(count, 1)).map { hues[$0 % hues.count] }
+    static func series(_ count: Int, inks: FaceStyle.Inks = .system) -> [Color] {
+        (0..<max(count, 1)).map { inks.series[$0 % inks.series.count] }
     }
 
-    static var ramp: Gradient { Gradient(colors: [hues[0].opacity(0.14), hues[0]]) }
+    static func ramp(_ inks: FaceStyle.Inks = .system) -> Gradient {
+        Gradient(colors: (0...4).map { shade(Double($0) / 4, inks: inks) })
+    }
+
+    static func shade(_ share: Double, inks: FaceStyle.Inks = .system) -> Color {
+        inks.series[0].mix(with: inks.plate, by: 0.84 * (1 - min(max(share, 0), 1)), in: .perceptual)
+    }
 }

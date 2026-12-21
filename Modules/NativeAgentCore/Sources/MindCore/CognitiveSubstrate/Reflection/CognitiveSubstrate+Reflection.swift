@@ -187,7 +187,7 @@ extension CognitiveSubstrate {
         if durable, !configuration.persistenceEnabled { throw CognitivePersistenceError.storeUnavailable }
     }
 
-    public func persistReflectionResultChecked(_ input: CognitiveReflectionReceipt) async throws {
+    public func persistReflectionResultChecked(_ input: CognitiveReflectionReceipt, weight: Double = 1) async throws {
         let epoch = mindEpoch
         await waitForMaintenanceTransition()
         try requireMindEpoch(epoch)
@@ -223,8 +223,8 @@ extension CognitiveSubstrate {
                     throw CognitivePersistenceError.artifactWriteFailed(family: "reflection_disposition", detail: "retained affect input is missing")
                 }
                 if !reflectionDispositionClaims.contains(receipt.id) {
-                    if tone != 0 {
-                        integrateDispositionInMemory(tone: tone, at: at, source: "reflection")
+                    if tone != 0, weight > 0 {
+                        integrateDispositionInMemory(tone: tone, at: at, weight: weight, source: "reflection")
                         nudged = true
                     }
                     reflectionDispositionClaims.insert(receipt.id)

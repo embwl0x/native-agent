@@ -4,7 +4,7 @@ import PersistenceCore
 import SenseCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `ContextReceiptProjection.swift` | `ComposerContextReceiptRow`, `ComposerContextReceipt`, `ComposerContextReceiptState`, `ContextReceipts` |
+// Blueprint: | `ContextReceiptProjection.swift` | Context receipt from turn evidence and the checked session selection, independent of composer refresh |
 
 public struct ComposerContextReceiptRow: Identifiable, Equatable, Sendable {
     public let kind: ContextReceiptFace.Part.ID
@@ -425,9 +425,9 @@ extension ContextReceipts {
             let dataRoot = providers.dataRoot
             let reading = try await load(sessionId: sessionId, dataRoot: dataRoot)
             guard case .receipt(var receipt) = reading else { return reading }
-            let selection = await providers.refreshSession(sessionId)
+            let selection = await providers.sessionSelection(sessionId)
             guard let choice = selection.choice else {
-                if let issue = selection.error { return .unavailable(issue) }
+                if let issue = selection.error { return .unavailable(NativeAppSecretRedactor.redactText(issue)) }
                 return reading
             }
             receipt.nativeWindowTokens = ProviderRouting.verifiedContextLength(

@@ -6,7 +6,7 @@ import MindCore
 import PersistenceCore
 import MacNerves
 import DeskCore
-// Blueprint: | `OffDiskBackupRunner.swift` | Read backup deadlines, copy to protected off-disk storage and give Doctor the verified copies' evidence |
+// Blueprint: | `OffDiskBackupRunner.swift` | Give cadence the observed identity change and the newest verified capture, and report the settled copy to Doctor |
 
 let backupCadenceRepairStep = "Repair or restore the backup-cadence part."
 
@@ -16,32 +16,19 @@ struct OffDiskBackupRunner: EventDeadlineLoopRunner {
     var wake: OrganWake { .every(period) }
     let dataRoot: URL
 
-    var loopId: String { "offdisk_backup" }
+    static let id = "offdisk_backup"
+    var loopId: String { Self.id }
+    var reconcileBeforeDeadline: Bool { true }
     var needsAgent: Bool { true }
 
     func physiologyEvents() -> AsyncStream<Void> {
         guard dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL else {
             return EventDeadlinePhysiology.storeAndFileEvents(paths: [])
         }
-        let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        let identityFiles: [URL]
-        do {
-            identityFiles = try FileManager.default.contentsOfDirectory(
-                at: personaRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-                .filter { !$0.lastPathComponent.hasSuffix(".lock") }
-        } catch CocoaError.fileReadNoSuchFile {
-            identityFiles = []
-        } catch {
-            let cause = """
-                Off-disk backup source watches are incompletely armed at \(personaRoot.path): \(error.localizedDescription). Repair persona directory access \
-                and reopen NativeAgent to rearm its child watches; the parent watch remains active.
-                """
-            Task { await BackgroundLoopLifetimes.shared.recordOutOfBandOutcome(loopId: loopId, outcome: .failed(error: cause)) }
-            identityFiles = []
-        }
         return EventDeadlinePhysiology.storeAndFileEvents(
-            paths: [personaRoot, dataRoot.appendingPathComponent("memory/profile.json"), dataRoot.appendingPathComponent(".onboarded"),
-                dataRoot.appendingPathComponent("onboarding", isDirectory: true)] + identityFiles,
+            paths: [dataRoot.appendingPathComponent("memory/profile.json"), dataRoot.appendingPathComponent(".onboarded"),
+                dataRoot.appendingPathComponent("onboarding", isDirectory: true)],
+            notifications: [SelfInMind.changed],
             loopId: loopId
         )
     }
@@ -53,7 +40,7 @@ struct OffDiskBackupRunner: EventDeadlineLoopRunner {
         let parent = port.offDiskBackupParent()
         let port = port
         do {
-            let newest = try await VolumeIO.run { try port.offDiskCopies(in: parent).newest?.capturedAt }
+            let newest = try await VolumeIO.run(on: .archives) { try port.offDiskCopies(in: parent).newest?.capturedAt }
             return try await port.backupDeadline(dataRoot: dataRoot, input: .object([
                 "kind": .string("deadline"), "now": .double(now.timeIntervalSince1970),
                 "newest": newest.map { .double($0.timeIntervalSince1970) } ?? .null, "interval": .double(period)
@@ -81,15 +68,60 @@ struct OffDiskBackupRunner: EventDeadlineLoopRunner {
         let parent = port.offDiskBackupParent()
         let port = port
         do {
-            return try await VolumeIO.run { () -> String in
+            return try await VolumeIO.run(on: .archives) { () -> String in
                 guard FileManager.default.fileExists(atPath: parent.deletingLastPathComponent().path) else {
                     return "iCloud Drive is unavailable, so off-disk copies cannot be read"
                 }
-                return try port.offDiskCopies(in: parent).words
+                let copies = try port.offDiskCopies(in: parent)
+                guard let latest = copies.newest else { return copies.words }
+                return copies.words + ", " + TrustBackupPersistence.cloudStatus(of: latest.url, archived: latest.identity != nil)
             }
         } catch {
             return "off-disk copies could not be read: \(error.localizedDescription)"
         }
+    }
+
+    static func currentReading(dataRoot: URL) async -> JSONValue {
+        let manager = SenseCore.BackgroundLoopLifetimes.shared
+        guard dataRoot.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL,
+              let runner = await manager.loopRunner(loopId: id) as? OffDiskBackupRunner,
+              runner.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL,
+              let state = await manager.status(only: id).first else {
+            return .object(["status": .string("unavailable")])
+        }
+        var read: [String: JSONValue] = [
+            "status": .string(state.executing ? "running" : state.running ? "idle" : "off"),
+            "last_check_at": state.lastRun.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
+            "last_capture_completed_at": state.lastSuccessfulWorkAt.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null
+        ]
+        if let error = state.lastError {
+            read["last_error"] = .string(String(NativeAppSecretRedactor.redactText(error).prefix(500)))
+        } else if case .skipped(let reason, _, let kind) = state.lastOutcome {
+            read["last_skip"] = .string(String(NativeAppSecretRedactor.redactText(kind.words(reason)).prefix(300)))
+        }
+        guard let latest = TrustBackupPersistence.lastVerifiedOffDisk(in: runner.port.offDiskBackupParent()) else {
+            read["last_verified_this_launch"] = .null
+            return .object(read)
+        }
+        read["last_verified_this_launch"] = .string(latest.url.lastPathComponent)
+        read["captured_at"] = .string(NativeTimestampFormat.fractionalZulu(latest.capturedAt))
+        do {
+            let cloud = try await VolumeIO.run {
+                TrustBackupPersistence.cloudStatus(of: latest.url, archived: latest.identity != nil)
+            }
+            read["sync"] = .string(cloud)
+        } catch {
+            read["sync"] = .string("unavailable")
+        }
+        if let identity = latest.identity {
+            do {
+                let changed = try await runner.identityChangedAt(covered: identity, observedAt: Date())
+                read["identity_changed_since_capture"] = .bool(changed != nil)
+            } catch {
+                read["identity_changed_since_capture"] = .null
+            }
+        }
+        return .object(read)
     }
 
     private func cadenceFailure(_ error: any Error, operation: String, captured: String? = nil) -> LoopTickOutcome {
@@ -107,7 +139,7 @@ struct OffDiskBackupRunner: EventDeadlineLoopRunner {
         let port = port
         var captured = "verified off-disk copies were not read"
         do {
-            let drive = try await VolumeIO.run { () -> (available: Bool, copies: OffDiskCopyReading?) in
+            let drive = try await VolumeIO.run(on: .archives) { () -> (available: Bool, copies: OffDiskCopyReading?) in
                 guard FileManager.default.fileExists(atPath: parent.deletingLastPathComponent().path) else { return (false, nil) }
                 return (true, try port.offDiskCopies(in: parent))
             }
@@ -120,8 +152,9 @@ struct OffDiskBackupRunner: EventDeadlineLoopRunner {
             let newest = drive.copies?.newest?.capturedAt
             let identity: JSONValue
             do {
+                let change = try await identityChangedAt(covered: drive.copies?.newest?.identity, observedAt: now)
                 identity = .object(["status": .string("available"),
-                    "changedAt": try identityChangedAt().map { .double($0.timeIntervalSince1970) } ?? .null])
+                    "changedAt": change.map { .double($0.timeIntervalSince1970) } ?? .null])
             } catch {
                 identity = .object(["status": .string("unavailable"), "error": .string(error.localizedDescription)])
             }
@@ -156,25 +189,17 @@ struct OffDiskBackupRunner: EventDeadlineLoopRunner {
         }
     }
 
-    private func identityChangedAt() throws -> Date? {
-        let fm = FileManager.default
-        let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot)
-        guard fm.fileExists(atPath: personaRoot.appendingPathComponent("SOUL.md").path) else {
-            throw NSError(domain: "NativeAgentBackup", code: 422, userInfo: [
-                NSLocalizedDescriptionKey: "Live persona root has no SOUL.md: \(personaRoot.path)",
-            ])
+    private func identityChangedAt(covered: String?, observedAt: Date) async throws -> Date? {
+        let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        if let covered {
+            let parts = try await storage.selfInMind()
+            return try TrustBackupPersistence.offDiskIdentity(in: dataRoot, parts: parts) == covered ? nil : observedAt
         }
-        var files = try fm.contentsOfDirectory(
-            at: personaRoot,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ).filter { !$0.lastPathComponent.hasSuffix(".lock") }
         let profile = dataRoot.appendingPathComponent("memory/profile.json")
-        if fm.fileExists(atPath: profile.path) { files.append(profile) }
-        return try files.compactMap { url -> Date? in
-            let values = try url.resolvingSymlinksInPath()
-                .resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
-            return values.isRegularFile == true ? values.contentModificationDate : nil
-        }.max()
+        let profileAt = try FileManager.default.fileExists(atPath: profile.path)
+            ? profile.resolvingSymlinksInPath().resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate : nil
+        let selfAt = try await storage.selfLastChangedAt()
+            .flatMap { NativeTimestampFormat.parseISO8601FractionalFirst($0) }
+        return [profileAt, selfAt].compactMap { $0 }.max()
     }
 }

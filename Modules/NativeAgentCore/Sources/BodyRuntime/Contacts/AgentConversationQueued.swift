@@ -20,6 +20,7 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
     public var held: String?
     public var notSentReason: String? { waitingForMac == true ? nil : held }
     public var waitingForMac: Bool?
+    var replaces: String?
     package init(id: String,
                  scopeSessionID: String,
                  text: String,
@@ -45,7 +46,7 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case lifeID, id, scopeSessionID, text, queuedAt, byPerson, arguments, continuation, held, waitingForMac
+        case lifeID, id, scopeSessionID, text, queuedAt, byPerson, arguments, continuation, held, waitingForMac, replaces
     }
 
     public init(from decoder: any Decoder) throws {
@@ -60,6 +61,7 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
         continuation = fields.contains(.continuation) ? try fields.decode(JSONValue.self, forKey: .continuation) : nil
         held = try fields.decodeIfPresent(String.self, forKey: .held)
         waitingForMac = try fields.decodeIfPresent(Bool.self, forKey: .waitingForMac)
+        replaces = try fields.decodeIfPresent(String.self, forKey: .replaces)
     }
 
     func resumed(on turn: Turn) throws -> Turn {

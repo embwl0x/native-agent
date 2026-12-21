@@ -4,7 +4,7 @@ import Foundation
 import Synchronization
 import NativeAgentShared
 import ApplicationServices
-// Blueprint: | `MacAXAttributeRead.swift` | Checked AX reads isolate node gaps, retain sibling evidence and share ordering |
+// Blueprint: | `MacAXAttributeRead.swift` | Checked AX reads isolate node gaps, retain sibling evidence and share ordering; a title is drawn text even when the tooltip repeats it |
 
 package enum MacAXAttributeRead {
     final class Evidence: Sendable {
@@ -129,6 +129,14 @@ package enum MacAXAttributeRead {
                 gaps.record(error)
                 return nil
             }
+        }
+
+        func unsupported(_ attribute: String) -> Bool {
+            guard let slot = slots[attribute], CFGetTypeID(slot) == AXValueGetTypeID(), AXValueGetType(slot as! AXValue) == .axError else {
+                return false
+            }
+            var code = AXError.success
+            return unsafe AXValueGetValue(slot as! AXValue, .axError, &code) && code == .attributeUnsupported
         }
     }
 
@@ -437,6 +445,22 @@ package enum MacAXAttributeRead {
         }
     }
 
+    static func labelNamesNoSecret(_ element: AXUIElement, role: String, frame: MacAXFrame?, context: MacOperationContext) -> Bool {
+        let attributes = [kAXTitleAttribute, kAXDescriptionAttribute, "AXLabel", kAXHelpAttribute, kAXPlaceholderValueAttribute]
+        return collectingAttributeGaps(context: context) { gaps, context in
+            do {
+                let values = try checkedBatch(element, attributes, context: context, gaps: gaps)
+                let names = try attributes.map { try string(values[$0], attribute: $0) }
+                let caption = copyCaption(element, role: role, frame: frame, context: context, prepare: { $0 }, checkRelated: nil)
+                guard gaps.entries.allSatisfy({ $0.attribute == kAXDescriptionAttribute }), !caption.unreadable else { return false }
+                return !(names + [caption.text]).compactMap({ $0 }).contains {
+                    MacScreenViewBuilder.isSecretField(role: "AXTextField", subrole: nil, label: $0)
+                        || MacScreenViewTextRedaction.looksLikeSecretLabel($0)
+                }
+            } catch { return false }
+        }
+    }
+
     static func readLabel(_ element: AXUIElement, role: String, values: Values, context: MacOperationContext,
                           prepare: (AXUIElement) -> AXUIElement,
                           checkRelated: ((AXUIElement, MacOperationContext) throws -> Void)? = nil) throws -> Label {
@@ -462,7 +486,7 @@ package enum MacAXAttributeRead {
                 }
                 guard let own, isName(own) else { continue }
                 if identity == nil, attribute != kAXDescriptionAttribute || own != help { identity = own }
-                if display == nil, own != help { display = own }
+                if display == nil, attribute == kAXTitleAttribute || own != help { display = own }
                 if identity != nil, display != nil { break }
             }
             if identity == nil || display == nil {
@@ -644,14 +668,6 @@ package enum MacAXAttributeRead {
             throw MacAccessibilityReader.NativeReadFailure(detail: "Accessibility \(attribute) returned a non-text value.")
         }
         return value.isEmpty ? nil : value
-    }
-
-    package static func label(_ element: AXUIElement, context: MacOperationContext) -> String {
-        let role = text(element, kAXRoleAttribute, context: context)
-        let names = copyLabel(element, role: role, context: context)
-        guard !names.unreadable else { return "" }
-        return names.identity
-            ?? (role == kAXStaticTextRole ? copyString(element, kAXValueAttribute, context: context) : nil) ?? ""
     }
 
     package static func parent(_ element: AXUIElement, context: MacOperationContext) -> AXUIElement? {

@@ -10,6 +10,7 @@ import os
 
 extension AppDelegate {
     @MainActor private static var faceProcess: BodyFaceProcess?
+    @MainActor private static var initialFaceWindow: Task<Void, Never>?
 
     @MainActor
     static func installFaceProcess(dataRoot: URL, source: FaceFeedSource, handler: FaceActRouter, services: BodySettingsActHandler) throws {
@@ -23,7 +24,7 @@ extension AppDelegate {
                 guard let process = await MainActor.run(body: { faceProcess }) else { throw FaceWireError.disconnected }
                 try await handler.attachRenderer(sink: sink, call: { request in try await process.call(request, connection: sink) })
                 await services.rendererConnected(sink)
-            }, disconnected: { connection, detail, attached in
+            }, disconnected: { connection, detail, acceptedWindowOpen in
                 if let connection {
                     do { try await handler.detachRenderer(sink: connection) }
                     catch { ModuleLog.app("[face] release failed: %@", error.localizedDescription) }
@@ -31,10 +32,7 @@ extension AppDelegate {
                 await services.rendererDisconnected(connection)
                 ModuleLog.app("[face] connection closed: %@", detail)
                 await MainActor.run {
-                    guard !quitWaitingForTurns else { return }
-                    guard attached else {
-                        return presentFaceUnavailable(WireFailure(code: "face_not_attached", message: detail, cause: nil, effects: .none))
-                    }
+                    guard acceptedWindowOpen, !quitWaitingForTurns else { return }
                     Task {
                         do { try await openFaceWindow() }
                         catch { ModuleLog.app("[face] window did not come back: %@", error.localizedDescription) }
@@ -45,6 +43,8 @@ extension AppDelegate {
 
     @MainActor
     static func openFaceWindow(destination: FaceDestination? = nil) async throws {
+        try Task.checkCancellation()
+        guard !quitWaitingForTurns else { throw CancellationError() }
         guard let faceProcess else {
             throw WireFailure(code: "face_process_unattached", message: "The window process owner has not attached.",
                               cause: nil, effects: .none)
@@ -94,11 +94,33 @@ extension AppDelegate {
     }
 
     @MainActor
+    static func requestInitialFaceWindow() {
+        guard faceProcess != nil, !quitWaitingForTurns else { return }
+        initialFaceWindow = Task {
+            do {
+                try await openFaceWindow()
+                ModuleLog.app("[face] initial window open acknowledged")
+            } catch {
+                guard !quitWaitingForTurns else { return }
+                ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "open the window")
+                presentFaceUnavailable(error)
+            }
+        }
+    }
+
+    @MainActor
+    static func waitForInitialFaceWindow() async throws {
+        await initialFaceWindow?.value
+        guard !quitWaitingForTurns else { throw CancellationError() }
+    }
+
+    @MainActor
     static func requestFaceWindowIfInstalled(destination: FaceDestination? = nil) {
-        guard faceProcess != nil else { return }
+        guard faceProcess != nil, !quitWaitingForTurns else { return }
         Task {
             do { try await openFaceWindow(destination: destination) }
             catch {
+                guard !quitWaitingForTurns else { return }
                 let alert = NSAlert()
                 alert.messageText = "The NativeAgent window could not open."
                 alert.informativeText = error.localizedDescription
@@ -109,7 +131,11 @@ extension AppDelegate {
     }
 
     @MainActor
-    static func closeFaceProcess() async { await faceProcess?.close() }
+    static func closeFaceProcess() async {
+        initialFaceWindow?.cancel()
+        await faceProcess?.close()
+        await initialFaceWindow?.value
+    }
 
     @MainActor
     static func claimSingleAppInstance() -> Bool {

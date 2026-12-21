@@ -2,17 +2,21 @@ import SwiftUI
 import Foundation
 import NativeAgentShared
 
-// Blueprint: | `AgentScreenView.swift` | Read-only Home and room slots with live navigation |
+// Blueprint: | `AgentScreenView.swift` | Read-only Home and room slots with live navigation; the rooms column in the rail's words and bar, one focus stop whose up and down arrows choose the room and scroll it into view |
 
 struct AgentScreenView: View {
 
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var room: String
     @State private var feedback: String?
     @State private var activityTarget: ActivityTarget?
+    @Namespace private var roomBar
+    @FocusState private var roomsFocused: Bool
 
     private static let homeWidth: CGFloat = 1040
+    private static let roomsWidth: CGFloat = 200
 
     private struct ActivityTarget: Identifiable {
         let reference: WorkOverviewReference
@@ -23,19 +27,7 @@ struct AgentScreenView: View {
         let scope = appModel.activeChatSessionId
         SurfaceLayoutContent(appModel.shellLayout) { layout in
         ShellFrame {
-            List(ShellAgentRooms.names(layout), id: \.self,
-                 selection: Binding<String?>(get: { room }, set: { if let next = $0 { room = next } })) { name in
-                Text(name.prefix(1).uppercased() + name.dropFirst()).font(ShellType.label)
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .contentMargins(.top, NativeAgentSpacing.md, for: .scrollContent)
-            .padding(.top, NativeAgentShellLayout.titleBarInset)
-            .frame(width: 200)
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(NativeAgentShell.hairline).frame(width: 1).allowsHitTesting(false)
-            }
-            .accessibilityLabel("Rooms")
+            rooms(ShellAgentRooms.names(layout))
         } detail: {
             ScrollView {
                 if room == "home" {
@@ -46,8 +38,8 @@ struct AgentScreenView: View {
                         FaceReadStatus(state: pane?.state)
                         if let text = pane?.text {
                             Text(text)
-                                .font(ShellType.monoCaption)
-                                .foregroundStyle(NativeAgentShell.text)
+                                .font(ShellType.mono)
+                                .foregroundStyle(ShellInk.text)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
                                 .padding(AliveMetrics.rowInsetH)
@@ -57,7 +49,8 @@ struct AgentScreenView: View {
                     .padding(.horizontal, AliveMetrics.rowInsetH)
                     .padding(.top, NativeAgentSpacing.md)
                     .padding(.bottom, AliveMetrics.rowInsetH)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: Self.homeWidth, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, alignment: .top)
                 }
             }
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
@@ -71,13 +64,55 @@ struct AgentScreenView: View {
         }
     }
 
+    private func rooms(_ names: [String]) -> some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(spacing: NativeAgentSpacing.xs) {
+                    ForEach(names, id: \.self) { name in
+                        AgentRoomRow(title: name.prefix(1).uppercased() + name.dropFirst(), isSelected: name == room,
+                                     showsFocus: roomsFocused && name == room, barNamespace: roomBar) {
+                            room = name
+                            roomsFocused = true
+                        }
+                        .id(name)
+                        .accessibilityIdentifier("agent.room." + name)
+                    }
+                }
+                .animation(Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion), value: room)
+            }
+            .onChange(of: room) { _, next in
+                withAnimation(Animation.respecting(NativeAgentMotion.scrollJump, reduceMotion: reduceMotion)) { reader.scrollTo(next) }
+            }
+        }
+        .scrollIndicators(.never)
+        .contentMargins(.top, NativeAgentSpacing.md, for: .scrollContent)
+        .focusable()
+        .focused($roomsFocused)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+            guard !names.isEmpty else { return .ignored }
+            guard let index = names.firstIndex(of: room) else {
+                room = names[0]
+                return .handled
+            }
+            let next = press.key == .upArrow ? index - 1 : index + 1
+            if names.indices.contains(next) { room = names[next] }
+            return .handled
+        }
+        .padding(.top, NativeAgentShellLayout.titleBarInset)
+        .frame(width: Self.roomsWidth)
+        .padding(.leading, NativeAgentShellLayout.railPlateInset)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Rooms")
+    }
+
     @ViewBuilder private var home: some View {
         VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
             if let snapshot = appModel.face.slot(.page("home")).value(as: PartFaceSnapshot.self) {
                 FaceView(snapshot: snapshot, title: "Home", door: homeDoor,
                          session: appModel.pageSessions.page("home"), leaf: { FacePageView.leaf($0) })
             } else { FaceReadStatus(state: .waiting(on: "Home")) }
-            if let feedback { Text(feedback).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled) }
+            if let feedback { Text(feedback).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled) }
         }
         .padding(.horizontal, AliveMetrics.rowInsetH)
         .padding(.top, NativeAgentSpacing.md)
@@ -112,5 +147,40 @@ enum ShellAgentRooms {
                      + ["people", "helpers", "mac", "conversations", "windows", "arrivals", "work"]).map(AppDoorNames.resolve)
             where !names.contains(name) { names.append(name) }
         return names
+    }
+}
+
+private struct AgentRoomRow: View {
+    let title: String
+    let isSelected: Bool
+    let showsFocus: Bool
+    let barNamespace: Namespace.ID
+    let onSelect: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: onSelect) {
+            Text(title)
+                .font(ShellType.rail)
+                .foregroundStyle(isSelected || hovering ? ShellInk.text : ShellInk.quiet)
+                .animation(Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion), value: [isSelected, hovering])
+                .lineLimit(1)
+                .shellRowLabel()
+                .frame(minHeight: NativeAgentShellLayout.railItemHeight)
+                .overlay(alignment: .leading) {
+                    if reduceMotion {
+                        ShellRailBar().opacity(isSelected ? 1 : 0).animation(NativeAgentMotion.crossfade, value: isSelected)
+                    } else if isSelected {
+                        ShellRailBar().matchedGeometryEffect(id: "agent.rooms.bar", in: barNamespace)
+                    }
+                }
+                .overlay { if showsFocus { ShellRailFocusRing() } }
+        }
+        .buttonStyle(.shellRow)
+        .onHover { hovering = $0 }
+        .onDisappear { hovering = false }
+        .help(title)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }

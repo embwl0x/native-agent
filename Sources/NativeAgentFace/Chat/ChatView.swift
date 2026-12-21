@@ -7,7 +7,8 @@ import NativeAgentShared
 struct ChatView: View {
     @Environment(AppModel.self) var appModel
     @Environment(\.accessibilityReduceMotion) var reduceMotion
-    @Environment(\.chatPageIsVisible) var chatPageIsVisible
+    @Environment(\.chatStage) var chatStage
+    var chatPageIsVisible: Bool { chatStage.shown }
     @Environment(\.layoutProfile) var layoutProfile
     var inSimple: Bool { layoutProfile == SimpleViewMode.simple }
     @FacePreference(WorkPaneSnapshot.Preferences.sidebarsHiddenKey) var sidebarsHidden = false
@@ -37,11 +38,7 @@ struct ChatView: View {
     @State var composerCardState = ComposerShellState()
     @Environment(\.quietOffscreenRead) var quietOffscreenRead
 
-    @State var voiceInput = FaceVoiceInput()
-    @State var voiceDraftBeforeListening = ""
-    @State var voiceDraftRevision: UInt64 = 0
-    @State var voiceSessionId = ""
-    @State var voiceGeneration = 0
+    @State var voiceOwner = UUID()
     @State var isCapturing = false
     @State var toasts = ChatToastQueue()
     @FocusState var inputFocused: Bool
@@ -120,26 +117,20 @@ struct ChatView: View {
         .navigationTitle("Chat")
         .modifier(FaceObservation(demand: .key(.sessions)))
         .modifier(FaceObservation(demand: .key(.layout)))
-        .observeDictation(voiceInput, showToast: showToast)
+        .observeDictation(draft, owner: voiceOwner, showToast: showToast)
         .inlineCardSetup(inlineCards, sessionID: appModel.activeChatSessionId, active: chatPageIsVisible)
         .liveOnAppear {
             DispatchQueue.main.async { if chatPageIsVisible { inputFocused = true } }
         }
-        .liveOnAppear {
-            QuietSelfAdmin.shared.attach(cards: composerCardState)
-        }
-        .onDisappear {
-            QuietSelfAdmin.shared.detachComposer(cards: composerCardState)
-            endDictation()
-        }
+        .onDisappear { draft.endDictation(owner: voiceOwner) }
         .onChange(of: chatPageIsVisible) { _, visible in
-            if !visible { composerCardState.dismiss(); endDictation() }
+            if !visible { composerCardState.dismiss(); draft.endDictation(owner: voiceOwner) }
         }
-        .onChange(of: appModel.activeChatSessionId) {
+        .onChange(of: appModel.activeChatSessionId) { previous, _ in
             composerCardState.dismiss()
-            endDictation()
+            appModel.chatComposerDrafts[previous]?.endDictation(owner: voiceOwner)
         }
-        .onChange(of: appModel.pendingChatReveal, initial: true) { _, asked in
+        .onChange(of: HUDController.shared.isOn ? nil : appModel.pendingChatReveal, initial: true) { _, asked in
             guard let asked else { return }
             appModel.pendingChatReveal = nil
             transcriptHandle.reveal(asked)
@@ -150,12 +141,13 @@ struct ChatView: View {
 
 extension View {
     @MainActor
-    func observeDictation(_ input: FaceVoiceInput, showToast: @escaping @MainActor (String) -> Void) -> some View {
-        modifier(FaceDictationObservation(input: input))
-            .onChange(of: input.errorMessage) { _, message in
-                guard let message else { return }
+    func observeDictation(_ draft: ChatComposerDraft, owner: UUID, showToast: @escaping @MainActor (String) -> Void) -> some View {
+        modifier(FaceDictationObservation(draft: draft, owner: owner))
+            .onChange(of: draft.voiceInput.errorMessage) { _, message in
+                guard let message, draft.voiceInput.errorMessage == message,
+                      !draft.dictating || draft.ownsDictation(owner) else { return }
                 showToast(message)
-                input.errorMessage = nil
+                draft.voiceInput.errorMessage = nil
             }
     }
 }
@@ -178,7 +170,7 @@ struct StalePanelNotice: View {
         Label {
             Text(text)
                 .font(ShellType.caption)
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: "clock.arrow.circlepath")

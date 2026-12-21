@@ -19,11 +19,13 @@ public struct DeskToolDispatchRouter: Sendable {
             ? PersonAct(by: .tap(door: "mac", device: nil, chat: nil, page: "desk", row: input["handle"]?.stringValue ?? tool),
                         tool: tool, input: input) : nil
         let turn = Turn(dataRoot: dataRoot, session: Happening.stream).with(\.verifiedSessionID, Happening.stream).with(\.personAct, act)
-        return try await NativeAgentEngine.forRoot(dataRoot).withPartDoor(
+        let reply = try await NativeAgentEngine.forRoot(dataRoot).withPartDoor(
             envelope: .personOnMac("mac_ui:desk:" + tool, surface: Self.surface),
             approvalFiler: DeskClickApprovalFiler(dataRoot: dataRoot), turn: turn) { door in
             try await door.perform(tool, input)
         }
+        HandSense.felt(page: Self.surface, tool: tool, input: input, reply: reply, read: false, dataRoot: dataRoot)
+        return reply
     }
 }
 

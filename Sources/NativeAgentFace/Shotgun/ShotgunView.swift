@@ -32,7 +32,7 @@ struct ShotgunView: View {
                 full(sessionId: sessionId, running: running, isShown: isShown)
             }
         }
-        .environment(\.chatPageIsVisible, isShown)
+        .faceStage(\.chatStage, shown: isShown)
         .preferredColorScheme(AppearanceController.shared.colorScheme)
         .onChange(of: done && isShown, initial: true) { _, now in controller.setDone(now) }
         .onChange(of: sessionId) { _, _ in notice = nil }
@@ -61,7 +61,7 @@ struct ShotgunView: View {
             }
             ShotgunComposer(sessionId: sessionId, running: running, notice: $notice)
         }
-        .padding(14)
+        .padding(NativeAgentShellLayout.plateInsets.leading)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture())
@@ -119,7 +119,7 @@ private struct ShotgunWordButton: View {
     var body: some View {
         Button(action: action) {
             if emphasis {
-                Text(title).foregroundStyle(NativeAgentShell.text)
+                Text(title).foregroundStyle(ShellInk.text)
             } else {
                 Text(title)
             }
@@ -160,17 +160,17 @@ private struct ShotgunHeader: View {
             } else if let phase = state.phase {
                 Text(ShotgunView.endWord(phase))
                     .font(ShellType.labelSemibold)
-                    .foregroundStyle(NativeAgentShell.text)
+                    .foregroundStyle(ShellInk.text)
                 Text("·")
                     .font(ShellType.label)
-                    .foregroundStyle(NativeAgentShell.tertiary)
+                    .foregroundStyle(ShellInk.faint)
                     .accessibilityHidden(true)
                 ShotgunWordButton(title: "Open") { ShotgunController.shared.expand() }
                     .help("Open NativeAgent")
             } else {
                 Text(appModel.agentDisplayName)
                     .font(ShellType.labelSemibold)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
             }
             Spacer(minLength: NativeAgentSpacing.xs)
             if ShotgunController.shared.driverAllowed == false,
@@ -217,7 +217,7 @@ struct TurnStepLine: View {
         ZStack(alignment: .leading) {
             Text(line)
                 .font(ShellType.label)
-                .foregroundStyle(NativeAgentShell.text)
+                .foregroundStyle(ShellInk.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -264,12 +264,13 @@ private struct ShotgunComposer: View {
 
     @Environment(AppModel.self) private var appModel
     @FocusState private var composerFocused: Bool
+    @State private var voiceOwner = UUID()
 
     var body: some View {
         let draft = appModel.composerDraft(for: sessionId)
         let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = appModel.chatPendingAttachments[sessionId] ?? []
-        let shownTurn = appModel.turnFace(for: sessionId)?.turnID
+        let shownTurn = appModel.turnPart("turnID", for: sessionId) { $0?.turnID }
         VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
             MacChatOtherSessionsBanner(sessionID: sessionId)
             HStack(alignment: .bottom, spacing: NativeAgentSpacing.sm) {
@@ -287,18 +288,22 @@ private struct ShotgunComposer: View {
                 )
             }
             .padding(.horizontal, NativeAgentSpacing.md)
-            .padding(.vertical, 9)
+            .padding(.vertical, NativeAgentSpacing.sm)
             .background(
                 NativeAgentShell.softFill,
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
             )
             if let notice {
                 Text(notice)
                     .font(ShellType.caption)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
                     .lineLimit(2)
                     .onChange(of: draft.text) { _, _ in self.notice = nil }
             }
+        }
+        .onDisappear { draft.endDictation(owner: voiceOwner) }
+        .onChange(of: sessionId) { previous, _ in
+            appModel.chatComposerDrafts[previous]?.endDictation(owner: voiceOwner)
         }
     }
 
@@ -307,6 +312,10 @@ private struct ShotgunComposer: View {
     }
 
     private func send() {
+        let draft = appModel.composerDraft(for: sessionId)
+        if draft.settleDictation(owner: voiceOwner, model: appModel, toast: { notice = $0 }, then: {
+            if ShotgunController.shared.selectedSessionID == sessionId { send() }
+        }) { return }
         let submitted = appModel.readFaceComposer(session: sessionId)
         let text = submitted.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend(text, attachments: submitted.attachments) else { return }
@@ -347,7 +356,7 @@ private struct ShotgunSendButton: View {
             .animation(Animation.respecting(NativeAgentMotion.arrivalCurve, reduceMotion: reduceMotion), value: stops)
             .frame(width: 36, height: 36)
             .background(lit ? NativeAgentShell.pressedFill : NativeAgentShell.quietFill, in: Circle())
-            .foregroundStyle(lit ? NativeAgentShell.text : NativeAgentShell.tertiary)
+            .foregroundStyle(lit ? ShellInk.text : ShellInk.faint)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)

@@ -4,19 +4,21 @@ import ProviderRouting
 import NativeAgentShared
 import MacNerves
 import SenseCore
-// Blueprint: | `RecentTraceSummaryArgs.swift` | Declared arguments for `RecentTraceSummaryArgs` |
+// Blueprint: | `RecentTraceSummaryArgs.swift` | Trace selectors for events, receipts, scoped calls and usage |
 
 struct RecentTraceSummaryArgs: DoorArgs {
-    static let limitField = DoorFieldDescriptor.int("limit", "Maximum events per page, default 10, capped at 50.")
+    static let limitField = DoorFieldDescriptor.int("limit", "Maximum events per page, default 10, capped at 50; with view calls, default 1, at most 20.")
     static let offsetField = DoorFieldDescriptor.int("offset", "Continuation event offset; copy from next_call.")
     static let beforeField = DoorFieldDescriptor.string("before", """
-        Continuation anchor timestamp; copy from next_call. Reading continues from the newest retained event at or before it.
+        Inclusive cutoff for events, receipts or calls. Use ISO-8601 or epoch seconds. Copy from next_call when paging.
         """)
-    static let viewField = DoorFieldDescriptor.choice("view", ["receipts", "usage", "model_calls"], """
-        Use receipts for one line per finished dispatch across all conversations unless session_id is explicit. Non-read \
-        actions precede reads. usage sums recorded model calls across all conversations, defaults since to today, and reports \
-        missing measurements and retention coverage. Omit for all event kinds.
+    static let viewField = DoorFieldDescriptor.choice("view", ["receipts", "usage", "model_calls", "calls"], """
+        Omit for events in traces[] with kind, title, status and payload_keys. Use kind:"tool.dispatch" for dispatch events. \
+        receipts or effects_only:true gives traces[].line per finished dispatch, non-reads first. calls requires one action \
+        and returns calls[] with action, args and at. usage sums recorded model calls across conversations, defaults since \
+        to today and reports missing measurements and retention coverage.
         """)
+    static let actionField = DoorFieldDescriptor.string("action", "Required for calls. Selects one action by its exact name. For events and receipts this is equivalent to name.")
     static let byField = DoorFieldDescriptor.choice("by", ["model", "surface", "day", "turn"], """
         Usage grouping; default model. day uses local calendar dates. turn sums each turn's calls, newest first, up to limit; \
         turn_id narrows usage to one turn.
@@ -38,12 +40,11 @@ struct RecentTraceSummaryArgs: DoorArgs {
         """)
     static let statusField = DoorFieldDescriptor.string("status", "Optional exact status filter.")
     static let scopeField = DoorFieldDescriptor.choice("scope", ["conversation", "all"], """
-        Event reads with omitted scope or conversation require a verified calling conversation or a nonblank session_id. Receipts and usage \
-        span all by default. all reads every conversation and the agent's background life (rows with session_id null). Takes no session_id.
+        Event reads with omitted scope or conversation require a verified calling conversation or a nonblank session_id. Calls, receipts and \
+        usage span all by default. all reads every conversation and the agent's background life (rows with session_id null). Takes no session_id.
         """)
     static let sessionIDField = DoorFieldDescriptor.string("session_id", """
-        Optional exact conversation id filter. Includes sibling events from turns belonging to that conversation. For every \
-        conversation and the background life, use scope:all.
+        Exact conversation id for events, receipts or calls. For every conversation and the background life, use scope:all.
         """)
     static let turnIDField = DoorFieldDescriptor.string("turn_id", "Optional exact turn id filter.")
     static let receiptIDField = DoorFieldDescriptor.string("receipt_id", """
@@ -51,12 +52,13 @@ struct RecentTraceSummaryArgs: DoorArgs {
         retained evidence without repeating the operation.
         """)
     static let fieldsField = DoorFieldDescriptor.strings("fields", """
-        Optional payload keys, with or without a turn window. Up to 16 keys, 80 characters each; values share an 8 KiB cap.
+        Request traces[].payload keys on events or receipts. Only retained keys that fit are included. Up to 16 keys of \
+        80 characters each share 8 KiB per page. A row may have no payload.
         """, minItems: 1, maxItems: 16, maxItemLength: 80)
     static let doorFields = [
         limitField, offsetField, beforeField, viewField, byField, effectsOnlyField, sinceField,
         completedTurnsField, kindField, nameField, statusField, scopeField, sessionIDField, turnIDField,
-        receiptIDField, fieldsField,
+        receiptIDField, fieldsField, actionField,
     ]
     let limit: DoorNumberLiteral?
     let offset: DoorNumberLiteral?
@@ -74,6 +76,7 @@ struct RecentTraceSummaryArgs: DoorArgs {
     let turnID: String?
     let receiptID: String?
     let fields: [String]?
+    let action: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         limit = try door.numberLiteral(Self.limitField)
@@ -92,6 +95,7 @@ struct RecentTraceSummaryArgs: DoorArgs {
         turnID = try door.string(Self.turnIDField)
         receiptID = try door.string(Self.receiptIDField)
         fields = try door.strings(Self.fieldsField)
+        action = try door.string(Self.actionField)
     }
 
     var wire: [String: JSONValue] {
@@ -112,6 +116,7 @@ struct RecentTraceSummaryArgs: DoorArgs {
         fields[Self.turnIDField.name] = turnID.map(JSONValue.string)
         fields[Self.receiptIDField.name] = receiptID.map(JSONValue.string)
         fields[Self.fieldsField.name] = self.fields.map { .array($0.map(JSONValue.string)) }
+        fields[Self.actionField.name] = action.map(JSONValue.string)
         return fields
     }
 }

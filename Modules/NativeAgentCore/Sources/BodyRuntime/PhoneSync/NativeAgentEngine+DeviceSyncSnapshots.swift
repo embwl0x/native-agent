@@ -11,59 +11,31 @@ import ProviderRouting
 // Blueprint: | `NativeAgentEngine+DeviceSyncSnapshots.swift` | Publish phone snapshots and route phone face actions |
 
 extension NativeAgentEngine {
-    @concurrent func mobileChatMessages(sessionId: String, limit: Int, beforeID: String? = nil,
+    func mobileReceiptTitle() async -> String? {
+        await transcripts.readFirstConversationReceiptTitle().flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    @concurrent func mobileChatMessages(sessionId: String, limit: Int, receiptTitle: String?, beforeID: String? = nil,
                                         throughID: String? = nil) async throws
         -> (page: ChatTranscriptSnapshot, revision: TranscriptsFacade.PhoneTranscriptRevision) {
         guard let safeID = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { throw CocoaError(.fileReadInvalidFileName) }
-        let (projection, revision) = try await transcripts.readVersionedTranscript(safeSessionId: safeID)
+        let (selection, revision) = try await transcripts.readPhoneTranscript(
+            safeSessionId: safeID, limit: limit, beforeID: beforeID, throughID: throughID, receiptTitle: receiptTitle)
         var page = ChatTranscriptSnapshot(sessionId: sessionId, messages: [],
-            transcriptGeneration: revision.acknowledged ? revision.generation : nil)
-        let messages = projection.messages
-        var end = messages.endIndex
-        if let anchor = (beforeID ?? throughID)?.lowercased() {
-            guard !anchor.isEmpty, let index = messages.firstIndex(where: { Self.phoneMessageID($0.id).lowercased() == anchor }) else {
-                page.readError = "That message is no longer in this chat on the Mac."
-                return (page, revision)
+            transcriptGeneration: revision.generation)
+        if selection.missingAnchor {
+            page.readError = "That message is no longer in this chat on the Mac."
+            return (page, revision)
+        }
+        page.hasOlder = selection.hasOlder
+        let rows = selection.messages
+        guard !rows.isEmpty else { return (page, revision) }
+        let faces = await mobileTranscriptFaces(rows, folds: selection.folds, receiptTitle: receiptTitle)
+        for (index, message) in rows.enumerated() {
+            var events: [ToolEvent] = []
+            for tool in selection.tools[index] ?? [] {
+                if let event = Self.phoneToolEvent(tool, seq: events.count + 1) { events.append(event) }
             }
-            end = beforeID == nil ? index + 1 : index
-        }
-        let indices = Array((0..<end).reversed().lazy.filter { !messages[$0].isAgentOwnTurnInput }.prefix(limit + 1))
-        page.hasOlder = indices.count > limit
-        let selected = indices.prefix(limit).reversed()
-        guard var first = selected.first, var last = selected.last else { return (page, revision) }
-        func foldNeighbor(_ index: Int) -> Bool {
-            let row = messages[index]
-            return (row.role == "tool" && row.metadata?.interactionMirror == nil)
-                || (row.role == "system" && row.content.hasPrefix("[tool:"))
-        }
-        while first > 0 && foldNeighbor(first) && foldNeighbor(first - 1) { first -= 1 }
-        while last + 1 < messages.count && foldNeighbor(last) && foldNeighbor(last + 1) { last += 1 }
-        let rows = selected.map { messages[$0] }
-        let faces = await mobileTranscriptFaces(rows, context: messages[first...last])
-        var toolsByRun: [String: [ToolEvent]] = [:]
-        let replyRuns = Set(rows.compactMap { $0.role == "assistant" ? $0.runId : nil })
-        var lastReplyByRun: [String: String] = [:]
-        for row in messages where row.role == "assistant" {
-            if let run = row.runId, replyRuns.contains(run) { lastReplyByRun[run] = row.id }
-        }
-        let selectedIDs = Set(rows.map(\.id))
-        for row in messages where row.role == "tool" && row.metadata?.kind == "tool_use" {
-            if let run = row.runId, let reply = lastReplyByRun[run], selectedIDs.contains(reply), let rawName = row.metadata?.toolName {
-                let name = ToolNameAliases.shown(rawName, inputJSON: row.metadata?.inputJSON).name
-                let output = row.metadata?.resultSummary.flatMap { try? JSONValue.parse(Data($0.utf8)) }
-                let outcome = output.map { ToolResult($0).recordedActivityVerdict.wireValue } ?? "unknown"
-                let detail = output.map { [ChatToolOutcome.explanation($0), ChatToolOutcome.remedy($0)].compactMap { $0 }.joined(separator: " · ") }
-                let seq = toolsByRun[run, default: []].count + 1
-                let step = row.metadata?.inputJSON.flatMap { try? JSONValue.parse(Data($0.utf8)) }
-                    .flatMap { MacChatTurnActivityBoundary.sanitized(ToolNameAliases.stepWords(rawName, input: $0)) }
-                toolsByRun[run, default: []].append(ToolEvent(name: name,
-                    seq: seq,
-                    activity: ToolActivityPresentation.finished(name, outcome: outcome, detail: detail, title: step),
-                    outcome: outcome, resultDetail: detail))
-            }
-        }
-        for message in rows {
-            let events = message.runId.flatMap { lastReplyByRun[$0] == message.id ? toolsByRun[$0] : nil } ?? []
             var row = ChatMessageRecord(id: Self.phoneMessageID(message.id), sessionId: message.sessionId, role: message.role,
                 content: TurnSecretRedactor.redactText(message.content), createdAt: message.createdAt, runId: message.runId,
                 source: message.source, metadata: message.metadata)
@@ -103,6 +75,20 @@ extension NativeAgentEngine {
         return (page, revision)
     }
 
+    private nonisolated static func phoneToolEvent(_ row: ChatMessage, seq: Int) -> ToolEvent? {
+        guard row.role == "tool", row.runId != nil, row.metadata?.kind == "tool_use",
+              let rawName = row.metadata?.toolName else { return nil }
+        let name = ToolNameAliases.shown(rawName, inputJSON: row.metadata?.inputJSON).name
+        let output = row.metadata?.resultSummary.flatMap { try? JSONValue.parse(Data($0.utf8)) }
+        let outcome = output.map { ToolResult($0).recordedActivityVerdict.wireValue } ?? "unknown"
+        let detail = output.map { [ChatToolOutcome.explanation($0), ChatToolOutcome.remedy($0)].compactMap { $0 }.joined(separator: " · ") }
+        let step = row.metadata?.inputJSON.flatMap { try? JSONValue.parse(Data($0.utf8)) }
+            .flatMap { MacChatTurnActivityBoundary.sanitized(ToolNameAliases.stepWords(rawName, input: $0)) }
+        return ToolEvent(name: name, seq: seq,
+            activity: ToolActivityPresentation.finished(name, outcome: outcome, detail: detail, title: step),
+            outcome: outcome, resultDetail: detail)
+    }
+
     private nonisolated static func phoneDisplayJSON<Value: Encodable>(_ value: Value, encoder: JSONEncoder) throws -> JSONValue {
         let object = try JSONValue.parse(encoder.encode(value))
         return object.mapStrings(TurnSecretRedactor.redactText)
@@ -114,41 +100,20 @@ extension NativeAgentEngine {
     }
 
     @concurrent
-    private func mobileTranscriptFaces(_ messages: [ChatMessage], context: ArraySlice<ChatMessage>) async -> [String: TranscriptRowFace] {
-        let receiptTitle = await transcripts.readFirstConversationReceiptTitle()
+    private func mobileTranscriptFaces(_ messages: [ChatMessage], folds: [TranscriptsFacade.PhoneToolFold],
+                                       receiptTitle: String?) async -> [String: TranscriptRowFace] {
         let presentation = transcripts.presentation
-        var faces = Dictionary(uniqueKeysWithValues: messages.map {
+        var faces = Dictionary(messages.map {
             ($0.id, TranscriptRowFace.read($0, receiptTitle: receiptTitle))
-        })
-        var folds: [(key: String, rows: [ChatMessage])] = []
-        for group in TranscriptGrouping.groups(context) where group.isToolGroup {
-            if group.messages.count == 1, group.messages[0].metadata?.interactionMirror != nil { continue }
-            guard group.messages.contains(where: { row in
-                guard let face = faces[row.id] else { return false }
-                return face.asks != true && face.receipt == nil
-            }) else { continue }
-            let foldRows = group.messages.filter { row in
-                let face = faces[row.id] ?? TranscriptRowFace.read(row, receiptTitle: receiptTitle)
-                return face.asks != true && face.receipt == nil
-            }
-            guard let first = foldRows.first else { continue }
-            folds.append(("headline:" + first.id, foldRows))
-        }
-        let keys = folds.map(\.key)
-        let prior = await presentation.copies(keys)
-        var preparations: [String: String] = [:]
-        for fold in folds where prior[fold.key]?.copyWords(readyOnly: true) == nil {
-            preparations[fold.key] = await transcripts.prepareToolFold(fold.rows)
-        }
-        let copies = await presentation.copies(keys + messages.map { "detail:" + $0.id })
+        }, uniquingKeysWith: { first, _ in first })
         for fold in folds {
-            let copy = copies[fold.key]
-            if let prepared = preparations[fold.key], copy?.copyWords(readyOnly: true) == nil, prior[fold.key]?.copyWords() != prepared {
-                nativeLog("[DeviceSync] Tool fold %@ has no prepared headline: %@", fold.rows[0].id, prepared)
+            let copy = await presentation.prepareSnapshot("headline:" + fold.id,
+                input: ChatShellToolSummary.headlineInput(count: fold.count, failed: fold.failed, needsYou: fold.needsYou))
+            for id in fold.selectedIDs where faces[id]?.asks != true && faces[id]?.receipt == nil {
+                faces[id]?.headline = copy.copyWords()
             }
-            let headline = copy?.copyWords()
-            for row in fold.rows { faces[row.id]?.headline = headline }
         }
+        let copies = await presentation.copies(messages.map { "detail:" + $0.id })
         for message in messages {
             faces[message.id]?.detail = copies["detail:" + message.id]?.copyWords()
         }

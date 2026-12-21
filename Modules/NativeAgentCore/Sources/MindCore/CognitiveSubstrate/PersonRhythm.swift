@@ -47,12 +47,12 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
         public func contains(hour: Int) -> Bool {
             from < to ? (from..<to).contains(hour) : hour >= from || hour < to
         }
-        public func words(person: String, day: Date) -> String {
+        public func words(person: String) -> String {
             guard isValid else { return "The user's rhythm claim is invalid; its time is unavailable." }
             switch kind {
-            case .quiet: return "\(person) is usually quiet from \(PersonRhythm.time(from * 60, on: day)) to \(PersonRhythm.time(to * 60, on: day))."
-            case .startsBy: return "\(person) is usually up by \(PersonRhythm.time(to, on: day))."
-            case .activeIn: return "\(person) is usually active around \(PersonRhythm.time(from * 60, on: day))."
+            case .quiet: return "\(person) is usually quiet from \(PersonRhythm.time(from * 60)) to \(PersonRhythm.time(to * 60))."
+            case .startsBy: return "\(person) is usually up by \(PersonRhythm.time(to))."
+            case .activeIn: return "\(person) is usually active around \(PersonRhythm.time(from * 60))."
             }
         }
     }
@@ -78,20 +78,20 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
                 let observation = claim.kind == .quiet
                     ? "\(person) was active during their usual quiet hours."
                     : "I hadn't heard from \(person) by their usual start time."
-                return "\(observation) \(claim.words(person: person, day: at))"
+                return "\(observation) \(claim.words(person: person))"
             }
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = zone
             let minute = calendar.component(.hour, from: at) * 60 + calendar.component(.minute, from: at)
             if claim.kind == .quiet {
                 return """
-                    \(person) is up at \(PersonRhythm.time(minute, on: at)); \(person) is usually quiet from \(PersonRhythm.time(claim.from * 60, on: at)) to \
-                    \(PersonRhythm.time(claim.to * 60, on: at)).
+                    \(person) is up at \(PersonRhythm.time(minute)); \(person) is usually quiet from \(PersonRhythm.time(claim.from * 60)) to \
+                    \(PersonRhythm.time(claim.to * 60)).
                     """
             }
             return """
-                It's \(PersonRhythm.time(minute, on: at)) and I haven't heard from \(person) today; \(person) is usually up by \
-                \(PersonRhythm.time(claim.to, on: at)).
+                It's \(PersonRhythm.time(minute)) and I haven't heard from \(person) today; \(person) is usually up by \
+                \(PersonRhythm.time(claim.to)).
                 """
         }
     }
@@ -300,7 +300,7 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     public func started(on day: Date) -> Bool {
         starts.contains { Calendar.current.isDate($0, inSameDayAs: day) }
     }
-    public static func time(_ minute: Int, on _: Date) -> String {
+    public static func time(_ minute: Int) -> String {
         guard (0..<1440).contains(minute) else { return "time unavailable" }
         let hour = minute / 60
         return String(format: "%d:%02d %@", (hour + 11) % 12 + 1, minute % 60, hour < 12 ? "AM" : "PM")

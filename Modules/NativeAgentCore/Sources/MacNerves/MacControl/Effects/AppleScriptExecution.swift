@@ -3,6 +3,7 @@ import CoreFoundation
 import Dispatch
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import DeskCore
@@ -159,17 +160,17 @@ public final class AppleScriptExecution: Sendable {
         }
     }
 
-    private static func appProcess(at url: URL) async throws -> pid_t {
+    private static func appProcess(at url: URL, budget: OperationWaitBudget = .init()) async throws -> pid_t {
         try Task.checkCancellation()
         if let pid = try await onAppleScriptQueue({ _ in runningApp(at: url)?.processIdentifier }) { return pid }
-        return try await launchAppProcess(at: url)
+        return try await launchAppProcess(at: url, budget: budget)
     }
 
-    @MainActor private static func launchAppProcess(at url: URL) async throws -> pid_t {
+    @MainActor private static func launchAppProcess(at url: URL, budget: OperationWaitBudget) async throws -> pid_t {
         try Task.checkCancellation()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
-        let app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        let app = try await OpenTarget.workspaceOpen(url, configuration: configuration, application: true, budget: budget)
         try Task.checkCancellation()
         guard app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == url.standardizedFileURL.resolvingSymlinksInPath(),
               !app.isTerminated else {
@@ -259,7 +260,12 @@ public final class AppleScriptExecution: Sendable {
             }
             pid = running
         } else {
-            pid = try await Self.appProcess(at: url)
+            do { pid = try await Self.appProcess(at: url, budget: context.waitBudget) }
+            catch let failure as ToolFailureError {
+                return .object(["bundle_id": .string(bundleID), "state": .string("unavailable"), "effects": .string(failure.effects.rawValue),
+                                "timed_out": .bool(failure.status == .timeout),
+                                "status": .string(failure.status.rawValue), "detail": .string(failure.message + " No Apple event was sent.")])
+            }
         }
         let consentRoot = context.dataRoot
         let watched = context.life.map { ($0, $0.attach(Self.appLife(pid: pid, name: url.deletingPathExtension().lastPathComponent))) }

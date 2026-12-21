@@ -1,5 +1,8 @@
 import Foundation
 import Darwin
+import CoreGraphics
+import ApplicationServices
+import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
@@ -16,10 +19,26 @@ public struct MacOperationContext: Sendable {
     public var background = false
     package var phoneWriteAppend: Bool?
     var inputStartCounts = (requested: 0, recovery: 0)
+    var actBegan: TimeInterval?
+    var session: String?
     var holdsAcrossCalls = false
     var axSession: MacControl.AXSession?
     var axTargets: MacAXTargets?
     var capture: MacSightCaptureBinding?
+    var actSight: MacFourVerbs.SightCarry?
+    package var actAfter: MacFourVerbs.ActAfter?
+    var actStepNumber: Int?
+    var sentInput: MacFourVerbs.SentInput?
+    var keyBurst: MacFourVerbs.KeyBurst?
+    var attentionSight: (@Sendable (MacOperationContext) async -> String?)?
+    package var observingActResult = false
+    var defersActPicture = false
+    var structuralOnlyActRead = false
+    package var opportunisticActPixels = false
+    package func confirmedWindowImage() async -> CGImage? {
+        guard let capture, let image = capture.maskedImage, await capture.isCurrent() else { return nil }
+        return image
+    }
     var textRestore: MacTextRestore?
     var textDeedStop: URL?
     public var frameSource = "direct"
@@ -32,8 +51,11 @@ public struct MacOperationContext: Sendable {
     var requiredFrontPid: Int32?
     var afterOwnStep = false
     var sightedHandWindow: MacAXWindowIdentity?
+    var pointerPath: MacFourVerbs.PointerPath?
+    var keyFocus: MacFourVerbs.KeyFocus?
     var requiredFrontWindow: Int?
     var holdsActSerial = false
+    var actReadRetry: ActReadRetry?
     var restoring: MacForegroundSnapshot?
     package var foregroundRestoreHost: (@Sendable () async throws -> any MacControlClient)?
     public var dataRoot: URL
@@ -50,6 +72,25 @@ public struct MacOperationContext: Sendable {
         self.dataRoot = dataRoot
         self.deadline = deadline
         self.observationMode = observationMode
+    }
+
+    package func startingAct() -> Self {
+        with(\.actReadRetry, ActReadRetry()).with(\.actBegan, ProcessInfo.processInfo.systemUptime)
+    }
+
+    final class ActReadRetry: Sendable {
+        private let used = Atomic(false)
+        var attempted: Bool { used.load(ordering: .relaxed) }
+
+        func take(_ reason: String, context: MacOperationContext) -> MacOperationContext? {
+            guard reason.contains("(AX error \(AXError.cannotComplete.rawValue))"),
+                  !context.observingActResult, !context.afterOwnStep, context.textRestore == nil,
+                  !Task.isCancelled, !context.expired, context.driver?.handedBack != true, context.driver?.yieldedToPerson != true else { return nil }
+            let read = context.readDeadline ?? Date().addingTimeInterval(MacAXLimits.readSeconds)
+            let deadline = min(read, context.wallDate ?? read)
+            guard deadline > Date(), !used.exchange(true, ordering: .relaxed) else { return nil }
+            return context.with(\.readDeadline, deadline)
+        }
     }
 
     public var expired: Bool { deadline.map { ContinuousClock.now >= $0 } == true }

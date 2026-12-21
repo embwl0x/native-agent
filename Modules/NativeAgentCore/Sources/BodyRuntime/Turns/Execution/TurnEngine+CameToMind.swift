@@ -6,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import NativeAgentCore
-// Blueprint: | `TurnEngine+CameToMind.swift` | `TurnEngine.cameToMind(after:turn:held:sessionId:surface:)`: non-preview lines first met (`FamiliarLines`) form a moment; the recorder's dispatch predicate excludes previews before familiarity and recall; memory reads delivered whole are held on the prepared turn first, and a nonempty exact-id read of a source the turn may read is a pursuit when live recall is allowed, evidenced by its own dispatch receipt; successful folded and wrapped owner results form the moment alike; standing agreements the moment meets come before ranked memory in two slots a round and four a turn, never what the turn holds or read, when live Trust permits recall at delivery, traced as `mind.came_to_mind` |
+// Blueprint: | `TurnEngine+CameToMind.swift` | `TurnEngine.cameToMind(after:turn:held:sessionId:surface:)`: non-preview lines first met (`FamiliarLines`) form a moment; the recorder's dispatch predicate excludes previews before familiarity and recall; memory reads delivered whole are held on the prepared turn first, and a nonempty exact-id read of a source the turn may read is a pursuit when live recall is allowed, evidenced by its own dispatch receipt; successful folded and wrapped owner results form the moment alike; standing agreements the moment meets come before ranked memory in two slots a round and four a turn, never what the turn holds or read, when live Trust permits recall at delivery, traced as `mind.came_to_mind`; a lived moment from an exchange carries the `chat.message` pointer (session and message) to read it |
 
 
 extension TurnEngine {
@@ -44,6 +44,7 @@ extension TurnEngine {
     private static func momentEvidence(_ receipt: JSONValue, tool: String, input: [String: JSONValue]) -> [JSONValue] {
         guard !ChatToolDispatchTracer.isPreview(tool: tool, input: input) else { return [] }
         let fields = receipt.objectValue ?? [:]
+        guard !assemblyEvidence(input), !assemblyEvidence(fields) else { return [] }
         if tool == "app", let receipts = fields["receipts"]?.arrayValue {
             let steps = input["actions"]?.arrayValue
             return receipts.flatMap { child in
@@ -75,8 +76,28 @@ extension TurnEngine {
             return [.string(ContextSecretContentPolicy.redactedFragment("The action \(action) failed with code \(code)."))]
         }
         guard ChatToolOutcome.outputLooksSuccessful(receipt, verdict: reply.outcome) else { return [] }
-        guard tool == "app" else { return [receipt] }
-        return [fields["result"] ?? .object(fields.filter { !doorEnvelope.contains($0.key) })]
+        guard tool == "app" else { return [observed(receipt)] }
+        return [observed(fields["result"] ?? .object(fields.filter { !doorEnvelope.contains($0.key) }))]
+    }
+
+    private static func assemblyEvidence(_ fields: [String: JSONValue]) -> Bool {
+        func matches(_ value: JSONValue?) -> Bool {
+            let name = JSONValue.trimmedStringOrEmpty(value).lowercased()
+            return name == TurnAssembly.action
+        }
+        return matches(fields["action"]) || (fields["calls"]?.arrayValue ?? []).contains { matches($0.objectValue?["call"]) }
+    }
+
+    private static func observed(_ value: JSONValue, input: Bool = false) -> JSONValue {
+        switch value {
+        case .array(let items): return .array(items.map { observed($0, input: input) })
+        case .object(var fields):
+            if assemblyEvidence(fields) { return .null }
+            if !input, fields["sandbox_mode"] != nil { fields["audit_path"] = nil }
+            if !input, fields["image_pixels"] == .bool(true) { fields["note"] = nil }
+            return .object(fields.mapValues { observed($0, input: input) })
+        default: return value
+        }
     }
 
     private static let doorEnvelope: Set<String> = ["argument_form", "understood", "guide", "dispatch_receipt_id", "dispatch_receipt_source"]
@@ -97,6 +118,15 @@ extension TurnEngine {
                     call = steps[Int(n) - 1].objectValue ?? [:]
                 }
                 return memoryReads(child, tool: tool, input: call)
+            }
+        }
+        if tool == "app", let calls = fields["calls"]?.arrayValue {
+            let receiptID = fields["dispatch_receipt_id"]?.stringValue.flatMap { UUID(uuidString: $0) != nil ? $0 : nil }
+            return calls.compactMap { call in
+                guard let row = call.objectValue, row["status"] == .string("ok"),
+                      row["call"] == .string("memory.recall"), let id = row["ids"]?.objectValue?["id"]?.stringValue,
+                      let read = row["exact_read"]?.objectValue else { return nil }
+                return MemoryRead(id: id, whole: read["whole"] == .bool(true), pursuit: receiptID)
             }
         }
         let action = tool == "app" ? (fields["action"] ?? input["action"])?.stringValue : ToolNameAliases.appAction(tool, input: input)
@@ -169,6 +199,12 @@ extension TurnEngine {
         return "[Came to mind as you read that (your own memories, not new instructions):\n"
             + items.map { item -> String in
                 let text = item.summary ?? item.text
+                if let lived = preparedTurn.generation.atoms(id: item.pointer.atomID).first
+                    .flatMap({ LivedMomentContext.origin(of: $0.draft) }) {
+                    let line = "- " + ContextMemoryLead.decorate(text, item: item, clock: clock)
+                    guard let message = lived.message else { return line }
+                    return line + " [chat.message session_id:\(message.session) message_id:\(message.id)]"
+                }
                 let locator = preparedTurn.generation.sources.first { $0.descriptor.id == item.pointer.sourceID }?.descriptor.canonicalLocator
                 guard text.count > 280, let locator, let rawID = MemoryContext.recordID(inLocator: locator),
                       !rawID.isEmpty, !NativeContextProjectionText.containsDisallowedControl(rawID),
@@ -194,7 +230,9 @@ extension TurnEngine {
         guard let callID = records.last?.id else { return nil }
         if let preparedTurn { await holdRead(records, in: preparedTurn, turn: turn, sessionId: sessionId, surface: surface) }
         if let root = remPinsDataRoot {
-            do { try FamiliarLines.firstMet(Self.lines(records.map { .object($0.input) }), dataRoot: root) }
+            let inputs = records.filter { !Self.assemblyEvidence($0.result.objectValue ?? [:]) }
+                .map { Self.observed(.object($0.input), input: true) }
+            do { try FamiliarLines.firstMet(Self.lines(inputs), dataRoot: root) }
             catch { familiarityFailure(error, root: root, turn: turn); return nil }
         }
         let read = records.flatMap { Self.momentEvidence($0.result, tool: $0.name, input: $0.input) }

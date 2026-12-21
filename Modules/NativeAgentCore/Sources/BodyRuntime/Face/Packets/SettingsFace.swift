@@ -67,7 +67,7 @@ extension NativeAgentEngine {
         let extras = snapshot.extras.sections()
         return (PartFace(title: "Settings", line: "These make up who I am. Everything else I carry is below.", sections: [
             .init(id: "preferences", title: "Preferences", style: .list,
-                  footer: snapshot.settings.isEmpty ? "The settings registry returned no controls." : nil,
+                  footer: snapshot.settings.isEmpty ? "I couldn't read my settings." : nil,
                   rows: Self.preferenceGroups(rows, search: search)),
             notifications,
         ] + status + extras), epoch)
@@ -104,16 +104,12 @@ extension NativeAgentEngine {
     }
 
     private static func groupValue(_ rows: [PartFace.Row]) -> String? {
+        let unavailable = rows.filter { $0.tone == .failed }.count
+        if unavailable > 0 { return "\(unavailable) unavailable" }
         let switches = rows.compactMap { $0.control?.on }
         let on = switches.filter { $0 }.count
-        var words: [String] = []
-        if !switches.isEmpty { words.append(on == switches.count ? "All on" : on == 0 ? "None on" : "\(on) of \(switches.count) on") }
-        words += rows.compactMap { row in
-            row.control?.selected.flatMap { selected in row.control?.options?.first(where: { $0.id == selected })?.label }
-        }
-        let unavailable = rows.filter { $0.tone == .failed }.count
-        if unavailable > 0 { words.append("\(unavailable) unavailable") }
-        return words.isEmpty ? nil : words.joined(separator: " · ")
+        guard !switches.isEmpty else { return nil }
+        return on == switches.count ? "On" : on == 0 ? "Off" : "\(on) of \(switches.count) on"
     }
 
     private func settingsFaceNotifications() async throws -> PartFace.Section {
@@ -139,7 +135,7 @@ extension NativeAgentEngine {
 
     private func settingsFaceSearchService(setting: QuietSetting.Descriptor?) async throws -> PartFace.Row {
         guard let setting else {
-            return .init(id: Self.searchService, title: "Search service", detail: "The settings registry has no search service setting.",
+            return .init(id: Self.searchService, title: "Search service", detail: "I couldn't find the search service setting.",
                          value: "Unavailable", tone: .failed)
         }
         let placeholder = "http://localhost:8888, or auto"
@@ -147,7 +143,7 @@ extension NativeAgentEngine {
         do {
             let url = try await configuration.readSearXNG(dataRoot: dataRoot)
             return .init(id: setting.id, title: setting.label, detail: setting.note,
-                         value: url.isEmpty ? "No search service configured." : nil, actions: find,
+                         value: url.isEmpty ? "Not set" : nil, actions: find,
                          control: .field(url, placeholder: placeholder, call: settingSetCall(setting.id)))
         } catch is CancellationError { throw CancellationError() }
         catch {

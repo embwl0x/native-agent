@@ -7,6 +7,7 @@ public struct CognitiveCareProvenance: Sendable, Equatable {
     public var appAuthored: Bool
     public var source: String
     public var at: Date
+    public static let senderMetadataKey = "otherSender"
 
     public init(speaker: String, trusted: Bool, appAuthored: Bool, source: String, at: Date) {
         self.speaker = Self.personKey(speaker)

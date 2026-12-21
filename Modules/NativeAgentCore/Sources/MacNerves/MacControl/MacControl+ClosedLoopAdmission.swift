@@ -72,9 +72,9 @@ extension MacControl {
         } else { direction = .down }
         let scrollAmount: Int
         if let raw = body["scroll_amount"], raw != .null {
-            guard let value = raw.exactIntegerValue, (0...120).contains(value) else {
+            guard let value = raw.exactIntegerValue, (0...MacScrollEvent.maxLines).contains(value) else {
                 return .refused(injectionRefusal(action: "act",
-                    error: "invalid_scroll_amount: scroll_amount must be an integer from 0 to 120; 0 means default", status: 400))
+                    error: "invalid_scroll_amount: scroll_amount is a whole number of lines up to \(MacScrollEvent.maxLines); 0 means default", status: 400))
             }
             scrollAmount = value
         } else { scrollAmount = 0 }
@@ -96,8 +96,7 @@ extension MacControl {
                   afterFields["within_ms"] == nil || withinMs.map({ (0...MacActClosedLoop.maxWaitMs).contains($0) }) == true else {
                 return .refused(injectionRefusal(action: "act", error: "invalid_answer_readout", status: 400,
                     extra: ["effects": .string("none"), "guidance": .string("""
-                        Use after:{expect:"answer", target:"<another readout handle from the same look>"}, optionally with within_ms. \
-                        cleanup belongs only to a text deed.
+                        \(MacFourVerbs.ActAfter.guidance) Use a different handle from the acted control. Only text supports cleanup.
                         """)]))
             }
             answerHandle = target
@@ -109,7 +108,7 @@ extension MacControl {
                   afterFields["within_ms"] == nil || withinMs.map({ (0...MacActClosedLoop.maxWaitMs).contains($0) }) == true,
                   let after, after.utf8.count == 64, after.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
                 return .refused(injectionRefusal(action: "act", error: "invalid_reversible_deed", status: 400,
-                    extra: ["effects": .string("none"), "guidance": .string("Use exact type/replace with after.expect text and after.value a lowercase UTF-8 SHA-256. surface, state, selected, focus, dismissed, window_title and ax_path_exists are unavailable.")]))
+                    extra: ["effects": .string("none"), "guidance": .string(MacFourVerbs.ActAfter.guidance + " Cleanup requires exact type/replace with a text declaration.")]))
             }
             if hasCleanup {
                 guard let cleanupFields, cleanupFields["verb"] == .string("restore_text"),
@@ -209,9 +208,17 @@ extension MacControl {
     }
 
     func matchActWindow(handle: String, frame: MacLookFrame, framePid: Int32,
-                        context: MacOperationContext) -> MacActGate<(actWindows: [MacAXWindowRef], actWindow: MacAXWindowRef)> {
+                        context: MacOperationContext) async -> MacActGate<(actWindows: [MacAXWindowRef], actWindow: MacAXWindowRef)> {
+        func windows(_ context: MacOperationContext) -> Result<[MacAXWindowRef], Error> {
+            Result { try accessibilityActSource(context: context).windows(pid: framePid, context: context) }
+        }
+        var listing = windows(context)
+        if case .failure(let error) = listing, let retry = context.actReadRetry?.take(error.localizedDescription, context: context) {
+            if let refusal = await macAdmissionRefusal(pid: framePid, action: "act", reading: false, context: retry) { return .refused(refusal) }
+            listing = windows(retry)
+        }
         let actWindows: [MacAXWindowRef]
-        do { actWindows = try accessibilityActSource(context: context).windows(pid: framePid, context: context) }
+        do { actWindows = try listing.get() }
         catch { return .refused(injectionRefusal(action: "act", error: "window_evidence_unavailable", status: 409,
             extra: ["guidance": .string(error.localizedDescription), "posted_events": .int(0), "effects": .string("none")])) }
         if actWindows.isEmpty, MacScreenLock.blocksAccess() {
@@ -292,12 +299,14 @@ extension MacControl {
     func readActIdentity(_ body: [String: JSONValue], handle: String, frame: MacLookFrame, framePid: Int32, context: MacOperationContext) async
         -> MacActGate<(identityLimits: MacAXLimits, identityRead: MacAXRead, identityScoped: MacAXRead, identityPercept: MacLookPercept)> {
         let identityLimits = Self.axLimits(from: body)
-        let identityAnchor = anchoredSnapshot(
-            limits: identityLimits,
-            pid: framePid,
-            window: frame.windowIdentity,
-            complete: frame.completeWindow
-        , context: context)
+        func snapshot(_ context: MacOperationContext) -> MacAnchoredRead {
+            anchoredSnapshot(limits: identityLimits, pid: framePid, window: frame.windowIdentity, complete: frame.completeWindow, context: context)
+        }
+        var identityAnchor = snapshot(context)
+        if case .rendererUnavailable(let reason) = identityAnchor, let retry = context.actReadRetry?.take(reason, context: context) {
+            if let refusal = await macAdmissionRefusal(pid: framePid, action: "act", reading: false, context: retry) { return .refused(refusal) }
+            identityAnchor = snapshot(retry)
+        }
         let identityRead: MacAXRead
         switch identityAnchor {
         case .read(let hit):
@@ -350,7 +359,7 @@ extension MacControl {
 
     func resolveActTarget(entry: MacLookFrameEntry, handle: String, frame: MacLookFrame, framePid: Int32, actWindow: MacAXWindowRef,
                           identityScoped: MacAXRead, identityPercept: MacLookPercept,
-                          verb: MacActVerb, context: MacOperationContext) -> MacActGate<(live: MacLookAffordance, target: MacAXActTarget)> {
+                          verb: MacActVerb, context: MacOperationContext) async -> MacActGate<(live: MacLookAffordance, target: MacAXActTarget)> {
         if let drift = MacActClosedLoop.identityDrift(
             entry: entry,
             live: MacActClosedLoop.liveIdentity(entry: entry, percept: identityPercept)
@@ -399,7 +408,15 @@ extension MacControl {
             return .refused(injectionRefusal(action: "act", error: "handle_drifted", status: 409))
         }
         let target: MacAXActTarget
-        switch accessibilityActSource(context: context).resolve(path: live.path, inWindow: actWindow, readEnabled: verb != .scroll, context: context) {
+        func resolve(_ context: MacOperationContext) -> MacAXPidResolution {
+            accessibilityActSource(context: context).resolve(path: live.path, inWindow: actWindow, readEnabled: verb != .scroll, context: context)
+        }
+        var resolution = resolve(context)
+        if case .unavailable(let reason) = resolution, let retry = context.actReadRetry?.take(reason, context: context) {
+            if let refusal = await macAdmissionRefusal(pid: framePid, action: "act", reading: false, context: retry) { return .refused(refusal) }
+            resolution = resolve(retry)
+        }
+        switch resolution {
         case .unavailable(let detail):
             return .refused(injectionRefusal(action: "act", error: "ax_evidence_unavailable", status: 409,
                 extra: ["guidance": .string(detail), "posted_events": .int(0)]))

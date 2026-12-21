@@ -6,6 +6,45 @@ import NativeAgentCore
 import Synchronization
 // Blueprint: | `DeskStore+DependencyTransitions.swift` | Dependencies, hierarchy settlement and locked revalidation |
 extension DeskStore {
+    package func takeBack(_ handle: String, note: String?, peers: [String], fileAccess: ICloudChatFileAccessPolicy.Ceiling)
+        async throws -> (move: DeskNextMove, ops: [DeskOp]) {
+        try await DurableFiles.withFileLock(opsPath) {
+            let feed = try await readFeedUnlocked()
+            let state = try inCurrentLife(Self.compact(base: feed.base, feed.ops))
+            guard let item = state.items.first(where: { $0.handle == handle }), !item.status.isTerminal,
+                  item.step?.canRun != false else {
+                throw ToolFailureError("Hand back an open item. Reconcile a stopped or unreadable step first.", effects: .none)
+            }
+            if let conflict = try await runHold(handle) { throw conflict }
+            var bodies: [DeskOpBody] = []
+            if var step = item.step, step.action == nil, step.say == nil, step.rhythm == nil {
+                step.causalWait = nil
+                if MyQueue.When(step.when, card: step.card)?.card == nil {
+                    step.when = MyQueue.When.ownTurn.stored
+                    step.clockStart = nil
+                }
+                if step != item.step {
+                    step.peers = Array(Set(step.peers + peers)).sorted()
+                    step.fileAccessCeiling = step.fileAccessCeiling.map { $0.intersecting(fileAccess) } ?? fileAccess
+                    step.filedAt = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)
+                    bodies.append(.addRef(ref: DeskRef(kind: .step(step))))
+                }
+            }
+            bodies.append(.setStatus(status: .next, blockedReason: nil, waitingOn: nil, progress: nil,
+                                     assignee: item.assignee.trimmedNonEmpty == nil ? nil : "agent", laneOf: nil))
+            if let note { bodies.append(.appendNote(text: note, author: "agent")) }
+            let ops = bodies.map { DeskOp(handle: handle, body: $0) }
+            for op in ops {
+                try Self.validateHierarchyTransition(op, in: state)
+                try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
+            }
+            let committed = try await commitUnlocked(ops, feed: feed, atomicBatch: ops.count > 1)
+            guard let saved = committed.state.items.first(where: { $0.handle == handle }) else { throw DeskError.unknownHandle(handle) }
+            let plan = DeskSequencing.compute(committed.state).byHandle[handle]
+            return (DeskNextMove(saved, in: committed.state, plan: plan, dataRoot: dataRoot), committed.ops)
+        }
+    }
+
     private static func sameInstant(_ recorded: String, _ expected: String) -> Bool {
         guard let recorded = NativeTimestampFormat.parseISO8601FractionalFirst(recorded),
               let expected = NativeTimestampFormat.parseISO8601FractionalFirst(expected) else { return false }
@@ -109,17 +148,18 @@ extension DeskStore {
         }
     }
     @discardableResult
-    public func closeItem(_ handle: String, outcomeSummary: String, canceled: Bool = false) async throws -> DeskOp {
-        guard let result = try await finishItem(handle, expectedUpdatedAt: nil, outcomeSummary: outcomeSummary, canceled: canceled) else {
+    public func closeItem(_ handle: String, outcomeSummary: String, canceled: Bool = false, sources: [String] = []) async throws -> DeskOp {
+        guard let result = try await finishItem(handle, expectedUpdatedAt: nil, outcomeSummary: outcomeSummary, canceled: canceled, sources: sources) else {
             throw MyQueue.Superseded()
         }
+        try result.settlement.get()
         return result.op
     }
     package enum SubtreeClosure: Sendable {
         case closed(aliases: [String], ops: [DeskOp]), already(DeskStatus), changed
     }
 
-    package func closeSubtree(_ handle: String, expectedUpdatedAt: String?, outcome: String, canceled: Bool) async throws -> SubtreeClosure {
+    package func closeSubtree(_ handle: String, expectedUpdatedAt: String?, outcome: String, canceled: Bool, sources: [String]) async throws -> SubtreeClosure {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             var reduction = Reduction(base: feed.base, feed.ops)
@@ -142,7 +182,8 @@ extension DeskStore {
             var ops: [DeskOp] = []
             for item in closing {
                 let summary = item.handle == handle ? outcome : (item.summary?.trimmedNonEmpty ?? "closed with " + root.alias)
-                let op = DeskOp(handle: item.handle, body: .closeItem(outcomeSummary: summary, status: canceled ? .canceled : .done))
+                var op = DeskOp(handle: item.handle, body: .closeItem(outcomeSummary: summary, status: canceled ? .canceled : .done))
+                if item.laneOf != nil { op.endingSources = sources }
                 let staged = reduction.state
                 try Self.validateHierarchyTransition(op, in: staged)
                 try Self.validatePursuitInvariants(op, in: staged, viaGenericPath: false)
@@ -150,7 +191,11 @@ extension DeskStore {
                 ops.append(op)
             }
             let committed: [DeskOp]
-            do { committed = try await MyQueue.finish(ops, items: closing, feed: feed, store: self, atomicBatch: true).ops }
+            do {
+                let result = try await MyQueue.finish(ops, items: closing, feed: feed, store: self, atomicBatch: true)
+                try result.settlement.get()
+                committed = result.ops
+            }
             catch is CancellationError { throw CancellationError() }
             catch let error as DeskError { throw error }
             catch let error as ToolFailureError { throw error }
@@ -162,13 +207,17 @@ extension DeskStore {
         }
     }
     @discardableResult
-    public func closeItemIfUnchanged(_ handle: String, expectedUpdatedAt: String, outcomeSummary: String, canceled: Bool = false) async throws -> DeskOp? {
-        try await finishItem(handle, expectedUpdatedAt: expectedUpdatedAt, outcomeSummary: outcomeSummary, canceled: canceled)?.op
+    public func closeItemIfUnchanged(_ handle: String, expectedUpdatedAt: String, outcomeSummary: String, canceled: Bool = false,
+                                     sources: [String] = []) async throws -> DeskOp? {
+        guard let result = try await finishItem(handle, expectedUpdatedAt: expectedUpdatedAt, outcomeSummary: outcomeSummary,
+                                               canceled: canceled, sources: sources) else { return nil }
+        try result.settlement.get()
+        return result.op
     }
 
     func finishItem(_ handle: String, expectedUpdatedAt: String?, outcomeSummary: String, canceled: Bool,
-                    releasingCheckpointFor entry: MyQueue.Entry? = nil)
-        async throws -> (op: DeskOp, finishedHabit: Bool)? {
+                    sources: [String], releasingCheckpointFor entry: MyQueue.Entry? = nil)
+        async throws -> (op: DeskOp, finishedHabit: Bool, settlement: Result<Void, any Error>)? {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
             let state = Self.compact(base: feed.base, feed.ops)
@@ -177,11 +226,12 @@ extension DeskStore {
             }
             if let expectedUpdatedAt, item.status.isTerminal || !Self.sameInstant(item.updatedAt, expectedUpdatedAt) { return nil }
             let status: DeskStatus = canceled ? .canceled : .done
-            let op = DeskOp(handle: handle, body: .closeItem(outcomeSummary: outcomeSummary, status: status))
+            var op = DeskOp(handle: handle, body: .closeItem(outcomeSummary: outcomeSummary, status: status))
+            if item.laneOf != nil { op.endingSources = sources }
             try Self.validateHierarchyTransition(op, in: state)
             try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
             let result = try await MyQueue.finish([op], items: [item], feed: feed, store: self, releasingCheckpointFor: entry)
-            return (result.ops[0], result.finishedHabit)
+            return (result.ops[0], result.finishedHabit, result.settlement)
         }
     }
     @discardableResult

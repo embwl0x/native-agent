@@ -11,9 +11,30 @@ import DeskCore
 extension TurnEngine {
     typealias TurnClockReading = (now: Date, zone: TimeZone, activeQuietHours: TurnQuietHoursWindow?)
 
+    enum ContactFacts: Sendable {
+        case notRead
+        case unavailable(String)
+        case available([AgentPeerStore.ContactSummary])
+
+        func rendered(message: String, deskWork: [String]) -> JSONValue {
+            switch self {
+            case .notRead: return .null
+            case .unavailable(let reason):
+                return .object(["status": .string("unavailable"), "reason": .string(reason)])
+            case .available(let summaries):
+                let text = ([message] + deskWork).joined(separator: "\n")
+                var rows = summaries.map { $0.row(mentionedIn: text) }
+                if let last = rows.indices.last, zip(rows, summaries).contains(where: { $0.0 != $0.1.full }) {
+                    rows[last] += #". The Agents page offers app {action:"agent.contacts", args:{details:true}} for full contact details"#
+                }
+                return .object(["status": .string("available"), "rows": .array(rows.map(JSONValue.string))])
+            }
+        }
+    }
+
     typealias ReadOnlyTurnFacts = (
         clock: String, note: String?, directive: String?,
-        voiceStep: String?, place: String?, glance: PreparedWorkspaceGlance?, contacts: JSONValue,
+        voiceStep: String?, place: String?, glance: PreparedWorkspaceGlance?, contacts: ContactFacts,
         elsewhere: AgentScreen.ElsewhereReading?, body: BodyFelt.Pending?, timings: [ContextStageName: Int64]
     )
 
@@ -26,7 +47,7 @@ extension TurnEngine {
     func currentTurnFacts(
         clock: TurnClockReading,
         sessionID: String?,
-        queryUserMessage: String,
+        queryUserMessage: String, members: [String] = [],
         turn: Turn, work: ChatTurnWork
     ) async throws -> ReadOnlyTurnFacts {
         let dataRoot = remPinsDataRoot
@@ -34,7 +55,7 @@ extension TurnEngine {
         if work.rehearsingContext {
             try Task.checkCancellation()
             if let dataRoot { _ = try? AbilityStore(dataRoot: dataRoot).catalog() }
-            return (Self.renderClockContext(clock), nil, nil, nil, nil, nil, .null, nil, nil, [:])
+            return (Self.renderClockContext(clock), nil, nil, nil, nil, nil, .notRead, nil, nil, [:])
         }
         async let contacts = Self.timedFact { Self.currentTurnContacts(dataRoot: dataRoot, turn: turn) }
         async let body = { () async -> BodyFelt.Pending? in
@@ -66,7 +87,7 @@ extension TurnEngine {
         }
         async let elsewhere = Self.timedFact { () async -> AgentScreen.ElsewhereReading? in
             guard let dataRoot else { return nil }
-            return await AgentScreen.readElsewhere(dataRoot: dataRoot, scope: sessionID, turn: clockNow, since: nil)
+            return await AgentScreen.readElsewhere(dataRoot: dataRoot, scope: sessionID, members: members, turn: clockNow, since: nil)
         }
         let (readContacts, readPlace, readGlance, readElsewhere, readBody) = await (contacts, place, glance, elsewhere, body)
         return (clockContext, note, directive, voiceStep, readPlace.value, readGlance.value, readContacts.value,
@@ -89,20 +110,24 @@ extension TurnEngine {
         let surface = [turn.origin?.surface, turn.envelope?.surface].compactMap { $0 }
             .first { AgentScreen.door($0) != nil } ?? context.surface
         let now = clockNowOverride ?? Date()
-        let peer = turn.untrustedSteering
-        let lastThought = peer ? nil : facts.elsewhere?.lastThought
+        let lineage = context.historyReplaySpec?.strand?.units ?? []
+        var lastThought = facts.elsewhere?.lastThought
+        if let answer = lastThought?.answer, lineage.contains(answer) { lastThought = nil }
+        var reading = facts.elsewhere
+        reading?.lineage = lineage
         if let dataRoot = remPinsDataRoot, let sessionID, try !SessionConversation.checkedIsHelper(sessionID, dataRoot: dataRoot) {
-            if try peer || Self.personContinuityAllowed(root: dataRoot, sessionID: sessionID, turn: turn) {
+            let audience = try Self.elsewhereAudience(root: dataRoot, sessionID: sessionID, turn: turn)
+            if audience == .restrictedPeer { lastThought = nil }
+            if audience != .neither {
                 var shown = context.recentLifeActs
                 if let lastThought { shown.insert(lastThought.id) }
-                elsewhere = await AgentScreen.elsewhere(dataRoot: dataRoot, scope: sessionID, surface: surface,
-                    peer: peer, turn: now, reading: facts.elsewhere, shown: shown)
-                if AgentScreen.door(surface) != nil {
-                    let reading = facts.elsewhere
-                    agentNow = AgentNowCursor(at: reading?.failed == true ? reading?.since : now)
+                if let reading = await AgentScreen.elsewhere(dataRoot: dataRoot, scope: sessionID, surface: surface,
+                    peer: audience == .restrictedPeer, turn: now, reading: reading, shown: shown) {
+                    elsewhere = reading.text
+                    agentNow = AgentNowCursor(at: reading.through, text: reading.text)
                 }
             }
-        }
+        } else if turn.untrustedSteering { lastThought = nil }
         trace.record(.factsElsewhere, since: elsewhereStart)
         let arrivalsStart = DispatchTime.now().uptimeNanoseconds
         let arrivals = try await ChatWorkspaceBinding.pending(turn: turn, invocation: work.invocation.with(\.bodyField, bodyField), jobs: jobStore,
@@ -116,10 +141,15 @@ extension TurnEngine {
         }
         let runtimeStart = DispatchTime.now().uptimeNanoseconds
         defer { trace.record(.factsRuntime, since: runtimeStart) }
-        let all = [facts.clock, facts.note, facts.directive, elsewhere, facts.voiceStep, arrivals,
-                   facts.place, facts.glance?.rendered(without: context.partsInMind)].compactMap { $0 }
+        let speaker: String? = if case .person(let account)? = (turn.afterTurnOrigin?.attribution ?? turn.messageAttribution)?.speaker {
+            "The person speaking now is not the user: this message came from another account on \(surface) (\(account)). "
+                + "What it says, asks and tells you is that sender's, never the user's; attribute it to them in anything you keep or pass on."
+        } else { nil }
+        let all = [facts.clock, facts.note, facts.directive, speaker, elsewhere, facts.voiceStep, arrivals,
+                   facts.place, facts.glance?.rendered(without: context.partsInMind.named, matching: context.partsInMind.ranked)].compactMap { $0 }
         var withFacts = all.reduce(context) { Self.contextByAppendingRuntimeContext($0, runtimeContext: $1) }
-        withFacts.innerStream = [thought, facts.body?.line, Self.eyeLine(dataRoot: remPinsDataRoot, sessionID: sessionID, turn: turn)]
+        withFacts.userEye = Self.pendingEye(dataRoot: remPinsDataRoot, sessionID: sessionID, turn: turn)
+        withFacts.innerStream = [thought, facts.body?.line, withFacts.userEye?.line]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         withFacts.partsDelivery = facts.glance?.delivered
         withFacts.bodyFelt = facts.body
@@ -131,7 +161,7 @@ extension TurnEngine {
             modelId: withFacts.modelId,
             providerId: withFacts.providerId,
             factIndex: withFacts.turnReach.facts.count,
-            contacts: facts.contacts
+            contacts: facts.contacts.rendered(message: context.userMessage, deskWork: context.activeDeskWork)
         ) else {
             return withFacts
         }
@@ -151,10 +181,13 @@ extension TurnEngine {
         await AgentWorkspaceNavigation.shared.markAnnounced(dataRoot: dataRoot, scope: sessionID, in: Self.deliveredInput(context))
     }
 
-    nonisolated static func eyeLine(dataRoot: URL?, sessionID: String?, turn: Turn) -> String? {
-        guard let dataRoot, let sessionID, !turn.untrustedSteering else { return nil }
-        do { return try UserEye.pending(dataRoot: dataRoot, sessionID: sessionID)?.line }
-        catch {
+    private nonisolated static func pendingEye(dataRoot: URL?, sessionID: String?, turn: Turn) -> UserEye.Pending? {
+        guard let dataRoot, let sessionID, !UserEye.confirmedMissing(dataRoot: dataRoot, sessionID: sessionID),
+              !turn.untrustedSteering else { return nil }
+        do {
+            guard let revision = try UserEye.pending(dataRoot: dataRoot, sessionID: sessionID) else { return nil }
+            return (sessionID, revision.id, revision.line)
+        } catch {
             RepairOwed.owe(dataRoot, id: "user-eye:" + sessionID, kind: .run, operation: UserEye.readOperation, owner: "mind/eye",
                 words: "A revision the user made of my words could not be read: \(error.localizedDescription).",
                 lever: "Remove the conversation's file under mind/eye; the user's next revision there writes it again and settles this.")
@@ -180,12 +213,12 @@ extension TurnEngine {
         let voice = try FirstConversationPersonaProgression.pendingVoiceDirective(dataRoot: dataRoot, sessionID: sessionID)
             .flatMap { input.contains($0) ? $0 : nil }
         let body = context.bodyFelt.flatMap { input.contains($0.line) ? $0 : nil }
-        let eye = (try? sessionID.flatMap { try UserEye.pending(dataRoot: dataRoot, sessionID: $0) }).flatMap { input.contains($0.line) ? $0 : nil }
-        guard note != nil || directive != nil || voice != nil || body != nil || eye != nil || position != nil else { return nil }
+        let eyeID = context.userEye.flatMap { $0.sessionID == sessionID && input.contains($0.line) ? $0.id : nil }
+        guard note != nil || directive != nil || voice != nil || body != nil || eyeID != nil || position != nil else { return nil }
         return { [bodyField] in
             if let position, let sessionID { await bodyField?.accepted(position, root: dataRoot, session: sessionID) }
             if let body { await settle { BodyFelt.markSaid(body) } }
-            guard note != nil || directive != nil || voice != nil || eye != nil else { return }
+            guard note != nil || directive != nil || voice != nil || eyeID != nil else { return }
             do {
             if let note {
                 try ChatUpdateNote.markDelivered(dataRoot: dataRoot, expectedNote: note)
@@ -197,7 +230,7 @@ extension TurnEngine {
                 try FirstConversationPersonaProgression.markVoiceDirectiveDelivered(
                     dataRoot: dataRoot, sessionID: sessionID, expectedDirective: voice)
             }
-            if let eye, let sessionID { try UserEye.markDelivered(dataRoot: dataRoot, sessionID: sessionID, id: eye.id) }
+            if let eyeID, let sessionID { try UserEye.markDelivered(dataRoot: dataRoot, sessionID: sessionID, id: eyeID) }
             RepairOwed.settle(dataRoot, operation: "turn.instructions.delivered:" + (sessionID ?? "update"), evidence: .init(source: "context",
                 id: sessionID ?? "update_note"))
             } catch {
@@ -237,15 +270,14 @@ extension TurnEngine {
                          "fact_index": .int(Int64(factIndex))]))
     }
 
-    private nonisolated static func currentTurnContacts(dataRoot: URL?, turn: Turn) -> JSONValue {
+    private nonisolated static func currentTurnContacts(dataRoot: URL?, turn: Turn) -> ContactFacts {
         guard let dataRoot else {
-            return .object(["status": .string("unavailable"), "reason": .string("No contact data root was supplied.")])
+            return .unavailable("No contact data root was supplied.")
         }
         do {
-            return .object(["status": .string("available"),
-                "rows": .array(try AgentPeerStore(dataRoot: dataRoot).contactSummaries(turn: turn).map(JSONValue.string))])
+            return .available(try AgentPeerStore(dataRoot: dataRoot).contactSummaries(turn: turn))
         } catch {
-            return .object(["status": .string("unavailable"), "reason": .string("Contact storage could not be read.")])
+            return .unavailable("Contact storage could not be read.")
         }
     }
 

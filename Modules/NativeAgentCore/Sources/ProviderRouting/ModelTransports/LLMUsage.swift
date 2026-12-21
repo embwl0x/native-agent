@@ -3,7 +3,7 @@ import PersistenceCore
 import NativeAgentCore
 import os
 import SenseCore
-// Blueprint: | `LLMUsage.swift` | Provider usage parsing, counter semantics, streaming accumulation and saturating logical input totals |
+// Blueprint: | `LLMUsage.swift` | Provider usage parsing and streaming accumulation |
 
 public struct LLMUsage: Sendable, Equatable {
     public var additiveInputCounters: Bool
@@ -49,21 +49,12 @@ public struct LLMUsage: Sendable, Equatable {
     }
 
     public static func persistedAdditiveInputCounters(_ value: JSONValue?, provider: String) -> Bool {
-        if case .bool(let flag)? = value { return flag }
-        return provider.lowercased().contains("anthropic")
+        value?.boolValue ?? LLMUsageAccounting.additiveInputCounters(for: provider)
     }
 
     public func logicalInputTokens() -> Int? {
-        guard let inputTokens, inputTokens >= 0 else { return nil }
-        if additiveInputCounters {
-            guard let read = cacheReadInputTokens, read >= 0,
-                  let created = cacheCreationInputTokens, created >= 0 else { return nil }
-            let (subtotal, firstOverflow) = inputTokens.addingReportingOverflow(read)
-            guard !firstOverflow else { return nil }
-            let (total, overflow) = subtotal.addingReportingOverflow(created)
-            return overflow ? nil : total
-        }
-        return inputTokens
+        LLMUsageAccounting.logicalInputTokens(input: inputTokens, cacheRead: cacheReadInputTokens,
+                                              cacheCreation: cacheCreationInputTokens, additive: additiveInputCounters)
     }
 
     static func intValue(_ raw: Any?) -> Int? {
@@ -110,6 +101,18 @@ public struct LLMUsage: Sendable, Equatable {
             cacheCreationInputTokens: nil,
             cacheWriteInputTokens: intValue(details?["cache_write_tokens"])
         )
+    }
+
+    static func fromDeepSeekChatCompletions(_ obj: [String: Any]) -> LLMUsage {
+        var usage = fromOpenAIChatCompletions(obj)
+        if let hit = intValue(obj["prompt_cache_hit_tokens"]) {
+            usage.cacheReadInputTokens = hit
+            if usage.inputTokens == nil, let miss = intValue(obj["prompt_cache_miss_tokens"]) {
+                let (total, overflow) = hit.addingReportingOverflow(miss)
+                if !overflow { usage.inputTokens = total }
+            }
+        }
+        return usage
     }
 
     public mutating func merge(_ other: LLMUsage) {

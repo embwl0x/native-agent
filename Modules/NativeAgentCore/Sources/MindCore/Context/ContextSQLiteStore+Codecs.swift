@@ -1,8 +1,9 @@
 import CryptoKit
 import Foundation
 import GRDB
+import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ContextSQLiteStore+Codecs.swift` | `ContextSQLiteStore` persisted atom payloads, row decoding (a feedback row naming a retired signal reads as absent), JSON dates and vector bytes |
+// Blueprint: | `ContextSQLiteStore+Codecs.swift` | Context row and vector codecs, exact usable retained embeddings |
 
 extension ContextSQLiteStore {
     struct PersistedAtomPayload: Codable {
@@ -160,6 +161,43 @@ extension ContextSQLiteStore {
 
     static func encodeVector(_ values: [Float]) -> Data {
         values.withUnsafeBufferPointer { unsafe Data(buffer: $0) }
+    }
+
+    package func retainedEmbeddings(for wanted: [ContextAtomID: (source: ContextSourceID, body: String)],
+                                    owner: String, epoch: String, dimensions: Int) async throws
+        -> [ContextAtomID: ContextEmbedding] {
+        try Task.checkCancellation()
+        guard !wanted.isEmpty else { return [:] }
+        let requests = try Self.encodeJSON(wanted.map { [$0.key.rawValue, $0.value.source.rawValue, $0.value.body] })
+        return try await dbPool.read { db in
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT a.atom_id, e.vector
+                FROM json_each(?) AS w
+                CROSS JOIN context_atom_versions AS a ON a.rowid = (
+                    SELECT rowid FROM context_atom_versions
+                    WHERE atom_id = json_extract(w.value, '$[0]')
+                    ORDER BY valid_from_generation DESC LIMIT 1
+                )
+                CROSS JOIN context_source_versions AS s ON s.source_id = a.source_id
+                    AND s.valid_from_generation = a.valid_from_generation AND s.valid_to_generation = a.valid_to_generation
+                CROSS JOIN context_embeddings AS e ON e.atom_version_key = a.version_key
+                WHERE a.valid_to_generation IS NOT NULL
+                  AND a.source_id = json_extract(w.value, '$[1]')
+                  AND a.body = json_extract(w.value, '$[2]') COLLATE BINARY
+                  AND s.health = 'healthy' AND json_extract(s.descriptor_json, '$.owner') = ?
+                  AND e.model_fingerprint = ? AND e.dimensions = ?
+                """, arguments: [requests, owner, epoch, dimensions])
+            var found: [ContextAtomID: ContextEmbedding] = [:]
+            while let row = try rows.next() {
+                try Task.checkCancellation()
+                let id = try ContextAtomID(rawValue: row.decode(forColumn: "atom_id"))
+                guard let values = try? Self.decodeVector(row.decode(forColumn: "vector"), expectedCount: dimensions),
+                      (try? VectorMath.requireUsable(values, dimensions: dimensions)) != nil else { continue }
+                found[id] = ContextEmbedding(modelFingerprint: epoch, values: values)
+            }
+            try Task.checkCancellation()
+            return found
+        }
     }
 
     private static func decodeVector(_ data: Data, expectedCount: Int) throws -> [Float] {

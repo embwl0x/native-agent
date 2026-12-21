@@ -8,7 +8,7 @@ import PersistenceCore
 import ProviderRouting
 import Darwin
 import MindCore
-// Blueprint: | `ToolDispatcher+ContactPresentation.swift` | Retained contact and conversation history projection |
+// Blueprint: | `ToolDispatcher+ContactPresentation.swift` | Project contact availability and thread limits, including individual doors in detailed lists |
 extension ToolDispatcher {
     static func recordHostConnectionOutcome(store: AgentPeerStore, contact: AgentPeerContact,
                                              ran: Bool, replied: Bool, probe: Bool,
@@ -149,14 +149,22 @@ extension ToolDispatcher {
         + "A message to it is held in the conversation and goes out in the result of its next call through this app's entry "
         + "(any agent_message or agent_reply call); its own messages arrive as ordinary inbound turns."
     static func agentLaneContacts(peers: [AgentPeerContact], selectedPeers: [AgentPeerContact], dot: ChatGPTDotIPCTransport.Snapshot,
+                                  recipes: AgentRecipeStore.Snapshot, details: Bool,
                                   readCredential: (String) throws -> String? = { try AgentPeerCredentials.read(peerID: $0) }) -> [JSONValue] {
         let selected = Set(selectedPeers.map { peer in (peers.first { $0.id == peer.who } ?? peer).id })
         let credentials = AgentPeerCredentials.credentialReads(peers, readCredential: readCredential)
+        func project(_ peer: AgentPeerContact) -> JSONValue {
+            let contact = peerProjection(peer, credentials: credentials, dot: dot, recipes: recipes)
+            guard details, let lastRead = peer.lastRead, case .object(var row) = contact else { return contact }
+            row["last_table_activity"] = .string(lastRead.words(desk: "your Desk"))
+            return .object(row)
+        }
         return peers.filter { selected.contains($0.id) }.map { who in
-            guard case .object(var projection) = peerProjection(who, credentials: credentials, dot: dot) else { return .null }
+            let primary = project(who)
+            guard details, case .object(var projection) = primary else { return primary }
             projection["handles"] = .array((who.handles ?? []).map(JSONValue.string))
             projection["doors"] = .array(peers.filter { $0.id == who.id || $0.who == who.id }.map {
-                peerProjection($0, credentials: credentials, dot: dot)
+                $0.id == who.id ? primary : project($0)
             })
             return .object(projection)
         }
@@ -177,11 +185,15 @@ extension ToolDispatcher {
     }
     static func compactContact(_ value: JSONValue) -> JSONValue {
         guard case .object(let row) = value else { return value }
-        let keys: Set<String> = ["agent", "name", "state", "last_answered", "capabilities", "can_start_turn", "state_failure"]
+        let keys: Set<String> = ["agent", "name", "state", "last_answered", "capabilities", "can_start_turn", "state_failure", "supports_new_conversation"]
         return .object(row.filter { keys.contains($0.key) })
     }
-    static func peerProjection(_ peer: AgentPeerContact, credentials: [AgentPeerCredentials.CredentialRead], dot: ChatGPTDotIPCTransport.Snapshot) -> JSONValue {
-        guard case .object(var value) = peerHistoryProjection(peer, dot: dot) else { return .null }
+    static func peerProjection(_ peer: AgentPeerContact, credentials: [AgentPeerCredentials.CredentialRead], dot: ChatGPTDotIPCTransport.Snapshot,
+                               recipes: AgentRecipeStore.Snapshot = AgentRecipeStore.snapshot()) -> JSONValue {
+        guard case .object(var value) = peerHistoryProjection(peer, dot: dot, recipes: recipes) else { return .null }
+        if AgentConversationSession.singleConversation(peer, dot: ChatGPTDotIPCTransport.owns(peer, recipes: recipes)) {
+            value["supports_new_conversation"] = .bool(false)
+        }
         if let ability = peer.ability { value["ability"] = .string(ability) }
         let availability = AgentPeerCredentials.availability(peer, reads: credentials)
         if case .failure(let failure) = availability {
@@ -201,7 +213,8 @@ extension ToolDispatcher {
         }
         return .object(value)
     }
-    private static func peerHistoryProjection(_ peer: AgentPeerContact, dot: ChatGPTDotIPCTransport.Snapshot) -> JSONValue {
+    private static func peerHistoryProjection(_ peer: AgentPeerContact, dot: ChatGPTDotIPCTransport.Snapshot,
+                                              recipes: AgentRecipeStore.Snapshot) -> JSONValue {
         if peer.transport == .grokBot {
             var value: [String: JSONValue] = ["agent": .string("peer:" + peer.id), "name": .string(peer.name),
                 "kind": .string("agent_host"), "transport": .string("grokBot"),
@@ -228,9 +241,11 @@ extension ToolDispatcher {
             }
             return .object(value)
         }
+        let canStart = peer.canStartTurn(dotAvailable: dot.available, recipes: recipes)
+        let state = peer.state
         var value: [String: JSONValue] = ["agent": .string("peer:" + peer.id), "name": .string(peer.name),
-            "can_start_turn": .bool(peer.canStartTurn(dotAvailable: dot.available)), "can_answer_back": .bool(peer.canAnswerBack),
-            "state": .string(peer.state.rawValue), "state_detail": .string(peer.state.detail)]
+            "can_start_turn": .bool(canStart), "can_answer_back": .bool(peer.canAnswerBack),
+            "state": .string(state.rawValue), "state_detail": .string(state.detail)]
         if let workspace = peer.hostWorkspace { value["workspace"] = .string(workspace) }
         if let stamp = peer.provenOutboundAt { value["last_message_out"] = .string(stamp) }
         if let proof = peer.roundTripProof {
@@ -249,8 +264,8 @@ extension ToolDispatcher {
         if let step = peer.unavailableStep { value["person_step"] = .string(step) }
         if peer.transport == .acp {
             value["kind"] = .string("agent_host")
-            if peer.state == .setUp {
-                value["state_detail"] = .string(!peer.canStartTurn
+            if state == .setUp {
+                value["state_detail"] = .string(!canStart
                     ? "The saved executable cannot currently be verified. Reconnect to review the changed or missing program; earlier replies remain recorded."
                     : peer.unavailableAt != nil
                         ? (peer.unavailableStep.map { $0 + " " } ?? "The last connection attempt was unavailable. ")
@@ -269,25 +284,25 @@ extension ToolDispatcher {
                 """)
             value["executable"] = peer.approvedExecutablePath.map(JSONValue.string) ?? .null
             value["working_directory"] = peer.acpWorkingDirectory.map(JSONValue.string) ?? .null
-            if let id = AgentPeerStore.hostRowID(peer.endpoint), let line = AgentHostDirectory.row(named: id)?.acp {
+            if let id = AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes),
+               let line = AgentHostDirectory.named(id, in: recipes.hosts, { $0 })?.acp {
                 value["version_note"] = .string(line.versionNote(peer.acpExecutable?.version))
             }
             return .object(value)
         }
         if peer.transport == .mcpHost {
-            let row = AgentPeerStore.hostRowID(peer.endpoint).flatMap { id in
-                AgentHostDirectory.rows.first { $0.id == id }
-            }
+            let row = AgentPeerStore.hostRowID(peer.endpoint, recipes: recipes).flatMap { recipes.hostsByID[$0] }
             let line = row?.commandLine
             value["kind"] = .string("agent_host")
             value["transport"] = .string("mcpHost")
             value["host"] = .string(row?.id ?? "")
             value["route"] = .string(row?.route.rawValue ?? "mcp-settings-only")
             value["outbound_route"] = .string(row?.outboundRoute ?? "none")
-            if let presence = AgentContactHealth.checkIn(peer) { value["state_detail"] = .string(presence.detail) }
+            if let presence = AgentContactHealth.checkIn(peer, recipes: recipes) { value["state_detail"] = .string(presence.detail) }
             value["credential_configured"] = .bool(peer.credentialKey != nil)
             value["readiness"] = .string("not_checked")
-            value["capabilities"] = .array([.string("message")])
+            let sessions = peer.sessionCapabilities(host: row)
+            value["capabilities"] = .array(sessions.isEmpty ? [.string("message")] : sessions.map(JSONValue.string))
             value["read_inputs"] = .array(line?.continuesConversations == true ? [.string("conversation_id")] : [])
             value["setup"] = .string(row?.localChat.map { chat in """
                 A message to this contact goes to the model \(row?.displayName ?? peer.name) has loaded, through its local server at \
@@ -300,6 +315,20 @@ extension ToolDispatcher {
                        ? " The app remembers the conversation within your current chat; use conversation to select a named discussion."
                        : " This connection starts a separate conversation for each message.")
                     + " It also reaches this app any time through its own entry."))
+            if !sessions.isEmpty, row?.isCodexBridge == true {
+                value["setup"] = .string("""
+                    agent.message exchanges messages with this contact. Find local chats with codex.sessions and read one with codex.read. \
+                    agent.job starts a chat or resumes codex_thread by exact ID and brings back its answer. For a busy chat, codex.queue \
+                    leaves a message for its client. Live sends give job for agent.read; the answer comes back by itself. Queue and stop require Full Mac and contact elevation.
+                    """)
+            }
+            if !sessions.isEmpty, row?.isClaudeCodeLine == true {
+                value["setup"] = .string("""
+                    agent.message exchanges messages with this contact. Find the user's Claude Code sessions with claude.sessions and read \
+                    one with claude.read. claude.send gives job for agent.read when a session receives or holds a message; the answer comes back by itself. \
+                    agent.job starts work and brings back its answer. Sends require Full Mac and contact elevation.
+                    """)
+            }
             if row?.format == .shellEnvironment {
                 value["state_detail"] = .string(dot.detail)
                 value["outbound_route"] = .string("chatgpt-dot-ipc")

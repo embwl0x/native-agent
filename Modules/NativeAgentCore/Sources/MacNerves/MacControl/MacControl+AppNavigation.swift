@@ -80,8 +80,9 @@ extension MacControl {
                 var output = extra
                 output["status"] = .string(status)
                 output["pid"] = .int(Int64(pid))
-                let observation = restorationObservation(restoration, status: status,
+                var observation = restorationObservation(restoration, status: status,
                     failure: (extra["diagnostic"] ?? extra["message"])?.stringValue, appOnly: appOnly, context: context)
+                observation["diagnostic"] = extra["diagnostic"]
                 output["foreground_readback"] = .object(observation)
                 output["verified"] = .bool(observation["matches"] == .bool(true))
                 let emitted = status == "restore_requested"
@@ -181,7 +182,9 @@ extension MacControl {
         }
         let outcome = held.value
         if restoration != nil, outcome.status == .unverified || outcome.status == .performed {
-            return finish("restore_requested", outcome.receipt.merging(held.receipt) { _, new in new })
+            var extra = outcome.receipt.merging(held.receipt) { _, new in new }
+            extra["diagnostic"] = outcome.cause.map(JSONValue.string)
+            return finish("restore_requested", extra)
         }
         guard outcome == .performed else {
             var extra = outcome.receipt.merging(held.receipt) { _, new in new }
@@ -240,8 +243,7 @@ extension MacControl {
                 observation["matches"] = .bool(false)
             } else if let wanted = expected.window?.nativeWindow, let actual = seen?.window?.nativeWindow {
                 observation["matches"] = .bool(wanted == actual)
-            } else if let seen, !PersonOnlyWindows.isOwnProcess(app.processIdentifier),
-                      expected.window == nil || seen.window == nil {
+            } else if let seen, expected.window == nil || seen.window == nil {
                 observation["matches"] = .bool(expected.window == nil && seen.window == nil)
             } else {
                 observation["reason"] = .string("The focused window could not be identified exactly.")
@@ -268,6 +270,11 @@ extension MacControl {
             output["verified"] = .bool(false)
             return MacControlResult(ok: true, action: "open_target", output: .object(output),
                 error: nil, durationMs: Int(now().timeIntervalSince(started) * 1000))
+        } catch let failure as ToolFailureError {
+            return MacControlResult(ok: false, action: "open_target",
+                output: .object(["status": .string(failure.status.rawValue), "timed_out": .bool(failure.status == .timeout), "verified": .bool(false),
+                                 "effects": .string(failure.effects.rawValue), "message": .string(failure.message)]),
+                error: failure.message, durationMs: Int(now().timeIntervalSince(started) * 1000))
         } catch is CancellationError {
             throw CancellationError()
         } catch {

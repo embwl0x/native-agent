@@ -1,6 +1,7 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `TurnSummaryComputer.swift` | Content-free phone summary projection and transport budgets |
+import PersistenceCore
+// Blueprint: | `TurnSummaryComputer.swift` | Content-free phone summary metrics, projection and transport budgets |
 
 public enum TurnSummaryComputer {
 
@@ -26,6 +27,7 @@ public enum TurnSummaryComputer {
         }
 
         let all: [TurnSummaryRecord] = groups.prefix(maxTurns).map { group in
+            let (tokens, ttft) = llmSummary(group.events)
             var kinds: [String: Int] = [:]
             for event in group.events {
                 let key = allowedKinds.contains(event.kind) ? event.kind : otherKindBucket
@@ -39,8 +41,8 @@ public enum TurnSummaryComputer {
                 lastAt: group.lastAt,
                 eventCount: group.eventCount,
                 wallMs: group.wallMs,
-                llmTokens: group.llmTokens,
-                ttftMs: group.ttftMs,
+                llmTokens: tokens,
+                ttftMs: ttft,
                 kinds: kinds
             )
         }
@@ -60,6 +62,27 @@ public enum TurnSummaryComputer {
         }
         guard let bounded else { return try encoder.encode(current) }
         return bounded.data
+    }
+
+    private static func llmSummary(_ events: [TurnTraceEvent]) -> (tokens: Int?, ttftMs: Int?) {
+        var tokenTotal: Int64?
+        var ttft: Int?
+        do {
+            for event in events where event.kind == "llm.call" {
+                guard let payload = event.payload.objectValue else { continue }
+                for key in ["inputTokens", "outputTokens"] {
+                    if let count = try TraceMeasurement.value(payload[key], field: key) {
+                        tokenTotal = try TraceMeasurement.add(tokenTotal ?? 0, count, field: key)
+                    }
+                }
+                if ttft == nil, let count = try TraceMeasurement.value(payload["ttftMs"], field: "ttftMs") {
+                    ttft = Int(exactly: count)
+                }
+            }
+        } catch {
+            return (nil, nil)
+        }
+        return (tokenTotal.flatMap(Int.init(exactly:)), ttft)
     }
 
     public static func makeEncoder() -> JSONEncoder {

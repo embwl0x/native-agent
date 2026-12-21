@@ -164,12 +164,7 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
     func retainingWindow(_ ref: MacAXElementRef, in source: any MacAXElementSource, context: MacOperationContext) -> Self {
         if let source = source as? SystemMacAXElementSource, let window = source.element(ref) {
             var identity = retaining(window)
-            identity.document = MacAXExecutionLane.sync { () -> String? in
-                for attribute in [kAXDocumentAttribute, kAXFilenameAttribute] {
-                    if let name = try? MacAXAttributeRead.checkedText(window, attribute, context: context), !name.isEmpty { return name }
-                }
-                return nil
-            }
+            identity.document = MacAXExecutionLane.sync { try? Self.readDocument(window, context: context) }
             return identity
         }
         return self
@@ -191,6 +186,51 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
         self.frame = frame
         self.attributeGaps = attributeGaps
     }
+    struct Focus: Sendable, Equatable {
+        let window: MacAXNativeElementIdentity?
+        let element: MacAXNativeElementIdentity?
+
+        static func read(pid: Int32, context: MacOperationContext) -> Focus? {
+            MacAXExecutionLane.sync {
+                try? MacAXAttributeRead.checked(context: context) { context in
+                    let app = AXUIElementCreateApplication(pid)
+                    return Focus(
+                        window: (MacAXAttributeRead.copyElement(app, kAXFocusedWindowAttribute, context: context)
+                            ?? MacAXAttributeRead.copyElement(app, kAXMainWindowAttribute, context: context))
+                            .map(MacAXNativeElementIdentity.init(element:)),
+                        element: MacAXAttributeRead.copyElement(app, kAXFocusedUIElementAttribute, context: context)
+                            .map(MacAXNativeElementIdentity.init(element:))
+                    )
+                }
+            }
+        }
+    }
+
+    static func readDocument(_ window: AXUIElement, context: MacOperationContext) throws -> String? {
+        for attribute in [kAXDocumentAttribute, kAXFilenameAttribute] {
+            let name = try MacAXAttributeRead.checkedText(window, attribute, context: context)
+            if !name.isEmpty { return name }
+        }
+        return nil
+    }
+
+    func isCurrent(context: MacOperationContext) -> Bool {
+        guard let element = nativeWindow?.element, let frame else { return false }
+        return MacAXExecutionLane.sync {
+            do {
+                return try MacAXAttributeRead.checkedFrame(element, context: context) == frame
+                    && Self.readDocument(element, context: context) == document
+            } catch { return false }
+        }
+    }
+
+    func holdsDocument(context: MacOperationContext) -> Bool {
+        guard let element = nativeWindow?.element else { return false }
+        return MacAXExecutionLane.sync {
+            do { return try Self.readDocument(element, context: context) == document } catch { return false }
+        }
+    }
+
     public static let rectTolerance = 2.0
     static func rectsMatch(_ lhs: MacAXFrame?, _ rhs: MacAXFrame?) -> Bool {
         guard let lhs, let rhs else { return false }

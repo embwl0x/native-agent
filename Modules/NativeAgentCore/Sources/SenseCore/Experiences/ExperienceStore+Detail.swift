@@ -1,8 +1,9 @@
 import Foundation
+import NativeAgentShared
 import GRDB
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ExperienceStore+Detail.swift` | `ExperienceStore`: ordered detail writes that stand once committed, maintenance at a quiet moment that compacts only when the disk has room, its own storage accounting, bounded indexed reads, retained attention provenance and the off-disk snapshot of the record |
+// Blueprint: | `ExperienceStore+Detail.swift` | Checked commits and unchanged reads, detail storage, exchange lookup keys, quiet maintenance, retained attention provenance and off-disk snapshots |
 
 extension ExperienceStore {
     public struct Detail: Sendable, Equatable {
@@ -13,6 +14,7 @@ extension ExperienceStore {
         public let kind: String
         public let row: Data
         public let once: String?
+        package var reviewAnchor: String { SHA256Hex.of(row) }
 
         public init(source: String, at: Date, subject: String, kind: String, row: Data, once: String? = nil) {
             (self.seq, self.source, self.at, self.subject, self.kind, self.row, self.once) = (0, source, at, subject, kind, row, once)
@@ -45,10 +47,13 @@ extension ExperienceStore {
         public var newestFirst: Bool
         public var holding: [String: String] = [:]
         public var conversation: String?
+        var includeUnreadableScope = false
         public var closingDispatchIDs: Set<String>?
+        var dispatchMessageIDs: Set<String>?
         public var dispatchAction: String?
         public var lacking: [String] = []
         public var bearing: [String] = []
+        public var bearingObject: [String] = []
 
         public init(sources: [String]? = nil, subjects: [String]? = nil, kinds: [String]? = nil, from: Date? = nil, through: Date? = nil,
                     after: Int64? = nil, before: Int64? = nil, limit: Int? = nil, newestFirst: Bool = false, subjectPrefix: String? = nil) {
@@ -98,16 +103,20 @@ extension ExperienceStore {
 
     @discardableResult
     public func note(_ detail: Detail, durable: Bool = false, unless already: @Sendable ([Detail]) throws -> Bool) throws -> Bool {
+        try noteGuarded(detail, durable: durable, unless: already) != nil
+    }
+
+    func noteGuarded(_ detail: Detail, durable: Bool, unless already: @Sendable ([Detail]) throws -> Bool) throws -> Int64? {
         guard detail.row.count <= Self.maxRowBytes else { throw DetailError.tooLarge(detail.kind, detail.row.count) }
         return try write(
             durable: durable,
             changesExperiences: false,
-            changesLLMCalls: { $0 && Self.isLLMCall(detail) }
-        ) { db -> Bool in
+            changesLLMCalls: { $0 != nil && Self.isLLMCall(detail) }
+        ) { db -> Int64? in
             let existing = try Row.fetchAll(db, sql: "SELECT \(Self.detailColumns) FROM detail WHERE subject = ? AND source = ? ORDER BY seq",
                                             arguments: [detail.subject, detail.source]).map(Detail.init(row:))
-            guard try !already(existing) else { return false }
-            return try Self.insert(detail, db) != nil
+            guard try !already(existing) else { return nil }
+            return try Self.insert(detail, db)
         }
     }
 
@@ -163,14 +172,14 @@ extension ExperienceStore {
         var postStamps: ProjectionStamps?
         var dataVersionBefore: Int64?
         var dataVersionAfter: Int64?
-        var evictBirthKinds: Set<Experience.Kind>?
+        var evictBirthKinds: Set<Experience.Kind>? = []
         var didChangeLLMCalls = false
         var uncertain = false
         defer {
             if completedCleanly && committed {
                 finishCommittedWrite(
                     poolID: poolID,
-                    changesExperiences: changesExperiences,
+                    changesExperiences: changesExperiences && wroteRows,
                     changesLLMCalls: didChangeLLMCalls,
                     evictBirthKinds: evictBirthKinds,
                     preStamps: preStamps,
@@ -225,11 +234,7 @@ extension ExperienceStore {
             guard let outcome else { throw DetailError.missingTransactionResult }
             return try outcome.get()
         }
-        if changesExperiences {
-            evictBirthKinds = affectedBirthKinds?(result)
-        } else {
-            evictBirthKinds = []
-        }
+        if changesExperiences && wroteRows { evictBirthKinds = affectedBirthKinds?(result) }
         didChangeLLMCalls = changesLLMCalls?(result) ?? false
         completedCleanly = !uncertain
         return result
@@ -240,6 +245,17 @@ extension ExperienceStore {
         return try database().read { try Self.selectDetails(query, in: $0).items }
     }
 
+    func sameDetailWindow(_ query: DetailQuery, count: Int, lastSeq: Int64) throws -> Bool {
+        guard query.limit == nil, query.offset == nil, query.byteBudget == nil,
+              let found = try Self.conditions(query), !found.clauses.isEmpty else { return false }
+        return try database().read { db in
+            guard try !Self.hasUnreadableScope(query, in: db) else { return false }
+            let sql = "SELECT COUNT(*) AS n, MAX(seq) AS lastSeq FROM detail WHERE " + found.clauses.joined(separator: " AND ")
+            guard let row = try Row.fetchOne(db, sql: sql, arguments: found.arguments) else { return false }
+            return row["n"] as Int == count && row["lastSeq"] as Int64? == lastSeq
+        }
+    }
+
     public func recordedDetails(_ query: DetailQuery) throws -> (total: Int, items: [Detail], scopeUnchecked: Bool) {
         try readRecorded { db in
             let page = try Self.selectDetails(query, in: db, counting: true)
@@ -248,9 +264,25 @@ extension ExperienceStore {
         }
     }
 
+    package func recordedReview(kind: String, after: (seq: Int64, anchor: String)?, limit: Int, byteBudget: Int) throws
+        -> (total: Int, items: [Detail], lostAnchor: Bool) {
+        try readRecorded { db in
+            var query = DetailQuery(sources: [TurnTracePersistLane.source], kinds: [kind], limit: limit)
+            if let after {
+                let row = try Row.fetchOne(db, sql: "SELECT \(Self.detailColumns) FROM detail WHERE seq = ? AND source = ? AND kind = ?",
+                    arguments: [after.seq, TurnTracePersistLane.source, kind])
+                if let row, Detail(row: row).reviewAnchor == after.anchor { query.after = after.seq }
+            }
+            query.byteBudget = byteBudget
+            let page = try Self.selectDetails(query, in: db, counting: true)
+            return (page.total, page.items, after != nil && query.after == nil)
+        }
+    }
+
     private static func hasUnreadableScope(_ query: DetailQuery, in db: Database) throws -> Bool {
-        guard query.conversation != nil else { return false }
-        return try Int.fetchOne(db, sql: "SELECT 1 FROM detail WHERE NOT \(detailJSONValid) LIMIT 1") != nil
+        guard query.conversation != nil || query.dispatchAction != nil else { return false }
+        let scope = query.conversation == nil ? " AND (source = 'trace' AND kind = 'tool.dispatch') IS TRUE" : ""
+        return try Int.fetchOne(db, sql: "SELECT 1 FROM detail WHERE NOT \(detailJSONValid)\(scope) LIMIT 1") != nil
     }
 
     package nonisolated func recordedDispatchOutcomes(turnID: String) throws -> [String] {
@@ -272,14 +304,22 @@ extension ExperienceStore {
         }
     }
 
-    public nonisolated func recordedDetailValues(_ query: DetailQuery, at value: String) throws -> [String] {
-        guard let found = try Self.conditions(query) else { return [] }
-        var clauses = found.clauses, arguments = found.arguments
-        clauses.append("json_type(row, ?) = 'text'")
-        arguments += [value]
-        let sql = "SELECT DISTINCT json_extract(row, ?) FROM detail WHERE " + clauses.joined(separator: " AND ")
-        do { return try readRecorded { try String.fetchAll($0, sql: sql, arguments: StatementArguments([value]) + arguments) } }
-        catch CocoaError.fileReadNoSuchFile { return [] }
+    nonisolated func readDispatchReceipts(_ query: DetailQuery, visit: (String, [String: JSONValue]) -> Void) throws {
+        guard let found = try Self.conditions(query) else { return }
+        let sql = """
+            SELECT subject, json_remove(row -> '$.payload', '$.args', '$.result', '$._preview', '$.called') AS payload
+            FROM detail WHERE \(found.clauses.joined(separator: " AND ")) AND subject = (row ->> '$.turnId')
+            """
+        do {
+            try readRecorded { db in
+                let rows = try Row.fetchCursor(db, sql: sql, arguments: found.arguments)
+                while let row = try rows.next() {
+                    let payload: String = row["payload"]
+                    guard let fields = try JSONValue.parse(Data(payload.utf8)).objectValue else { throw CocoaError(.fileReadCorruptFile) }
+                    visit(row["subject"], fields)
+                }
+            }
+        } catch CocoaError.fileReadNoSuchFile { return }
     }
 
     private static func conditions(_ query: DetailQuery) throws -> (clauses: [String], arguments: StatementArguments)? {
@@ -287,6 +327,11 @@ extension ExperienceStore {
         if let ids = query.closingDispatchIDs {
             guard !ids.isEmpty else { return nil }
             clauses.append("\(closingDispatch) AND \(receiptID) IN (SELECT value FROM json_each(?))")
+            arguments += [String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)]
+        }
+        if let ids = query.dispatchMessageIDs {
+            guard !ids.isEmpty else { return nil }
+            clauses.append("\(closingDispatch) AND (row ->> '$.payload.receipt.resultReceipt.message_facts.id') IN (SELECT value FROM json_each(?))")
             arguments += [String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)]
         }
         if let action = query.dispatchAction {
@@ -322,7 +367,8 @@ extension ExperienceStore {
             arguments += [key, json]
         }
         if let conversation = query.conversation {
-            clauses.append("\(detailConversation) = ?")
+            let match = "\(detailConversation) = ?"
+            clauses.append(query.includeUnreadableScope ? "(\(match) OR seq IN (SELECT seq FROM detail WHERE NOT \(detailJSONValid)))" : match)
             arguments += [conversation]
         }
         for key in query.lacking {
@@ -331,6 +377,10 @@ extension ExperienceStore {
         }
         for key in query.bearing {
             clauses.append("json_type(row, ?) = 'text'")
+            arguments += [key]
+        }
+        for key in query.bearingObject {
+            clauses.append("json_type(row, ?) = 'object'")
             arguments += [key]
         }
         return (clauses, arguments)
@@ -368,6 +418,20 @@ extension ExperienceStore {
         let items = try Row.fetchAll(db, sql: "SELECT \(detailColumns) FROM detail WHERE seq IN (SELECT value FROM json_each(?))" + order,
                                      arguments: [String(decoding: try JSONEncoder().encode(chosen), as: UTF8.self)]).map(Detail.init(row:))
         return (counting ? total : items.count, items)
+    }
+
+    func attentionLanding(on node: String) throws -> (boundary: Detail?, after: [Detail], through: Int64) {
+        try database().read { db in
+            let attention = "SELECT \(Self.detailColumns) FROM detail WHERE source = '\(Attention.detailSource)' AND kind = "
+            let boundary = try Row.fetchOne(db, sql: attention + "'\(Attention.igniteKind)' AND subject = ? ORDER BY seq DESC LIMIT 1",
+                                            arguments: [node]).map(Detail.init(row:))
+            let after = boundary?.seq ?? Int64.min
+            let weighed = attention + "'\(Attention.weighKind)' AND \(Self.weighedNode)"
+            let rows = try Row.fetchAll(db, sql: attention + "'\(Attention.restoreKind)' AND subject = ? AND seq > ?"
+                + " UNION ALL " + weighed + " = ? AND seq > ? UNION ALL " + weighed + " IS NULL AND seq > ? ORDER BY seq",
+                arguments: [node, after, node, after, after])
+            return (boundary, rows.map(Detail.init(row:)), try Int64.fetchOne(db, sql: "SELECT MAX(seq) FROM detail") ?? 0)
+        }
     }
 
     public func lastDetailSeq() throws -> Int64? {
@@ -547,9 +611,30 @@ extension ExperienceStore {
         (CASE WHEN \(detailJSONValid) THEN json_extract(row,
             CASE WHEN source = 'trust' AND kind = 'consent' THEN '$.origin.session_id' ELSE '$.sessionId' END) END)
         """
+    private static let weighedNode = """
+        (CASE WHEN \(detailJSONValid) THEN CASE json_type(row, '$.node') WHEN 'text' THEN row ->> '$.node' END END)
+        """
     private static let closingDispatch = "kind = 'tool.dispatch' AND CASE WHEN json_valid(row, 5) THEN row ->> '$.payload.phase' END = 'end'"
     private static let receiptID = "(row ->> '$.payload.receipt.id')"
     private static let dispatchedAction = "(CASE WHEN json_valid(row, 5) THEN row ->> '$.payload.receipt.action' END)"
+    static let transcriptMessageKey = """
+        (CASE WHEN json_valid(born) THEN CASE
+            WHEN json_array_length(born, '$.evidence') > 3
+              OR json_extract(born, '$.evidence[1].source') GLOB 'chat/messages/*'
+              OR json_extract(born, '$.evidence[2].source') GLOB 'chat/messages/*' THEN ''
+            WHEN json_extract(born, '$.evidence[0].source') GLOB 'chat/messages/*' THEN CASE
+                WHEN json_type(born, '$.evidence[0].id') = 'text'
+                 AND length(json_extract(born, '$.evidence[0].id')) = length(CAST(json_extract(born, '$.evidence[0].id') AS BLOB))
+                THEN json_extract(born, '$.evidence[0].id') ELSE '' END
+        END END)
+        """
+    static let answerCauseKey = """
+        (CASE WHEN json_valid(born) THEN CASE
+            WHEN json_array_length(born, '$.cause') = 1 AND json_type(born, '$.cause[0]') = 'text'
+                THEN json_extract(born, '$.cause[0]')
+            WHEN json_array_length(born, '$.cause') > 0 THEN ''
+        END END)
+        """
 
     static let detailSchema = """
         CREATE TABLE IF NOT EXISTS detail (seq INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, at REAL NOT NULL,
@@ -559,6 +644,8 @@ extension ExperienceStore {
         CREATE INDEX IF NOT EXISTS detail_kind_at ON detail(kind, at);
         CREATE INDEX IF NOT EXISTS detail_kind_seq ON detail(kind, seq);
         CREATE INDEX IF NOT EXISTS detail_source_kind_subject_seq ON detail(source, kind, subject, seq);
+        CREATE INDEX IF NOT EXISTS detail_weighed_node ON detail(\(weighedNode), seq)
+            WHERE source = '\(Attention.detailSource)' AND kind = '\(Attention.weighKind)';
         CREATE INDEX IF NOT EXISTS detail_closing_receipt ON detail(\(receiptID), at) WHERE \(closingDispatch);
         CREATE INDEX IF NOT EXISTS detail_dispatch_action ON detail(\(dispatchedAction), seq) WHERE kind = 'tool.dispatch';
         CREATE INDEX IF NOT EXISTS detail_at ON detail(at);
@@ -566,6 +653,8 @@ extension ExperienceStore {
         CREATE INDEX IF NOT EXISTS detail_unreadable ON detail(seq) WHERE NOT \(detailJSONValid);
         CREATE INDEX IF NOT EXISTS detail_conversation ON detail(\(detailConversation), seq);
         CREATE INDEX IF NOT EXISTS experience_kind_at ON experience(kind, at);
+        CREATE INDEX IF NOT EXISTS experience_transcript_message ON experience(\(transcriptMessageKey)) WHERE kind IN ('heard', 'answer');
+        CREATE INDEX IF NOT EXISTS experience_answer_cause ON experience(\(answerCauseKey)) WHERE kind = 'answer';
         CREATE INDEX IF NOT EXISTS experience_open_domain ON experience(
             CASE WHEN json_valid(born) THEN json_extract(born, '$.outcome.domain') END
         ) WHERE open;

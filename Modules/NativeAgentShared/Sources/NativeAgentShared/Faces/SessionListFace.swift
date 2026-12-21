@@ -6,6 +6,7 @@ public struct SessionListFace: FaceValue {
     public var working: [String] = []
     public var briefs: [String] = []
     public var emptyIDs: [String] = []
+    public var uncountedIDs: [String] = []
     public var navigationIDs: [String] = []
     public var pinnedIDs: [String] = []
     public init() {}

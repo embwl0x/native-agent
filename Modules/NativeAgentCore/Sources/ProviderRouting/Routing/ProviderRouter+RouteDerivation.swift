@@ -280,6 +280,7 @@ extension ProviderRouter {
                     ))
                 : canonical.model
             var effectiveModel = retiredOverrideSurfaces.contains(surface) ? "" : model
+            if route == "deepseek" { effectiveModel = FirstPartyModelCatalog.deepSeekModelID(effectiveModel) }
             if !effectiveModel.isEmpty, let route,
                let family = inferProviderForModel(model),
                !Self.providerCanServeModel(route, inferredProvider: family) {
@@ -407,6 +408,7 @@ extension ProviderRouter {
         if lower.hasPrefix("gpt") { return "openai_oauth_direct" }
         if lower.hasPrefix("grok") { return "xai_oauth_direct" }
         if lower.hasPrefix("gemini-") { return "google" }
+        if lower.hasPrefix("deepseek-") { return "deepseek" }
         if FirstPartyModelCatalog.shippedDescriptor(for: lower, providerID: "amazon_bedrock") != nil { return "amazon_bedrock" }
         if FirstPartyModelCatalog.kimiCodeModelIDSet.contains(lower) { return "kimi-code" }
         let metaRow = if let dataRoot { FirstPartyModelCatalog.descriptor(for: lower, providerID: "meta", dataRoot: dataRoot) }
@@ -486,7 +488,7 @@ extension ProviderRouter {
 public func verifiedContextLength(
     forModel modelId: String,
     providerID: String?,
-    dataRoot: URL? = nil, preview: Bool = false
+    dataRoot: URL? = nil
 ) -> Int? {
     let model = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !model.isEmpty else { return nil }
@@ -495,7 +497,7 @@ public func verifiedContextLength(
     guard provider == "openrouter" || CodexAccountModelCatalog.isAccountBackedProvider(provider)
         || FirstPartyModelCatalog.hasCatalog(provider) else { return nil }
     let root = dataRoot ?? PersistenceCore.defaultDataRoot()
-    let rows = ProviderRouter(dataRoot: root).catalogRows(provider, preview: preview).rows
+    let rows = ProviderRouter(dataRoot: root).catalogRows(provider).rows
     let listed = FirstPartyModelCatalog.listedSpelling(model, providerID: provider, dataRoot: root) ?? model
     return ProviderRouter.contextLength(of: listed, in: rows)
 }

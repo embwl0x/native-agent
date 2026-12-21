@@ -24,6 +24,8 @@ struct TableBoardTools: View {
     let zoom: (CGFloat) -> Void
     let fit: () -> Void
     var popOut: (() -> Void)? = nil
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
 
     @MainActor static let windowMinimumSize: NSSize = {
         let toolbar = Self(tool: .constant(.select), picking: .constant(false), choices: [],
@@ -48,6 +50,7 @@ struct TableBoardTools: View {
         .buttonStyle(.shellPlain).font(ShellType.label).padding(NativeAgentSpacing.sm)
         .houseSurface(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous))
         .onChange(of: picking) { _, now in if !now && tool == .card { tool = .select } }
+        .onChange(of: pageShown) { _, shown in if !shown, picking { picking = false } }
     }
     private var tools: some View {
         ForEach(TableBoardTool.allCases, id: \.self) { option in
@@ -59,7 +62,7 @@ struct TableBoardTools: View {
             }
             .buttonStyle(BoardToolButtonStyle(selected: tool == option))
             .help(option.help)
-            .popover(isPresented: Binding(get: { picking && option == .card }, set: { picking = $0 }),
+            .popover(isPresented: Binding(get: { picking && option == .card && pageShown }, set: { picking = $0 }),
                      attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) { TableCardPicker(choices: choices, choose: choose) }
         }
     }
@@ -67,7 +70,7 @@ struct TableBoardTools: View {
         Button { zoom(BoardCamera.zoomOutFactor) } label: {
             Label("Zoom out", systemImage: "minus.magnifyingglass").fixedSize()
         }.help("Make the table smaller.")
-        Text("\(percent)%").monospacedDigit().foregroundStyle(NativeAgentShell.secondary).fixedSize()
+        Text("\(percent)%").monospacedDigit().foregroundStyle(ShellInk.quiet).fixedSize()
             .padding(.horizontal, NativeAgentSpacing.xs)
         Button { zoom(BoardCamera.zoomInFactor) } label: {
             Label("Zoom in", systemImage: "plus.magnifyingglass").fixedSize()
@@ -96,6 +99,7 @@ private struct BoardToolButtonBody: View {
     let selected: Bool
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous)
@@ -108,7 +112,7 @@ private struct BoardToolButtonBody: View {
             .background(selected || pressed ? NativeAgentShell.pressedFill : lifted ? NativeAgentShell.quietFill : Color.clear, in: shape)
             .contentShape(shape)
             .onHover { hovering = $0 }
-            .animation(NativeAgentMotion.quickCurve, value: [hovering, configuration.isPressed])
+            .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: [hovering, configuration.isPressed])
     }
 }
 
@@ -125,7 +129,7 @@ struct TableElementTools: View {
     var body: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             HStack(spacing: NativeAgentSpacing.xs) {
-                if starting { Text("Start").font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary) }
+                if starting { Text("Start").font(ShellType.caption).foregroundStyle(ShellInk.quiet) }
                 Button(action: cross) { Label("Cross off", systemImage: "checkmark") }.help("Cross off the selected element.")
                 Button(action: connect) { Label("Connect", systemImage: "arrow.up.right") }.disabled(!connectable)
                     .help("Start an arrow from the selected card.")
@@ -188,7 +192,9 @@ struct TableCardPicker: View {
     var body: some View {
         let items = identifiedMatches()
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            TextField("Search title or Desk number", text: $search).textFieldStyle(.roundedBorder)
+            NativeSearchField(text: $search, prompt: "Search title or Desk number", identifier: "table.card.search",
+                              accessibilityLabel: "Search title or Desk number")
+                .faceInput()
             if items.isEmpty {
                 NativeEmptyState(title: choices.isEmpty ? "Nothing to add yet" : "Nothing matches these words",
                                  detail: choices.isEmpty ? "There are no Desk items or pieces to add yet." : "")
@@ -199,8 +205,8 @@ struct TableCardPicker: View {
                     ForEach(items) { item in
                         Button { choose(item.choice) } label: {
                             VStack(alignment: .leading) {
-                                Text(item.choice["label"]?.stringValue ?? "").foregroundStyle(NativeAgentShell.text)
-                                Text(item.choice["detail"]?.stringValue ?? "").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                                Text(item.choice["label"]?.stringValue ?? "").foregroundStyle(ShellInk.text)
+                                Text(item.choice["detail"]?.stringValue ?? "").font(ShellType.label).foregroundStyle(ShellInk.quiet)
                             }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.vertical, NativeAgentSpacing.sm)
                         }.buttonStyle(BoardToolButtonStyle())
                     }

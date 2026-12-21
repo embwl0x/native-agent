@@ -32,13 +32,13 @@ extension NativeAgentEngine {
                     "updatedAt": faceText(doc.updatedAt)])
             })])
         } catch { facts["documents"] = unavailable(error); documentsUnread = error }
+        facts["lately"] = await personalityLately()
         facts["identityInitialized"] = .bool(initialized)
         facts["becoming"] = await personalityBecoming()
         do {
             let diary = try await cognitionView.dreamDiary(limit: 5)
             keys["dreams"] = .object(["open": .string("page:personality/dreams")])
             facts["dreams"] = .object(["state": .string("available"), "enabled": .bool(diary.enabled),
-                "unreadable": diary.unreadableEntries.map { JSONValue.int(Int64($0)) } ?? .null,
                 "entries": .array(diary.entries.map { entry -> JSONValue in
                     keys["dream:" + entry.date] = .object(["open": .string("dream:" + entry.date)])
                     return .object(["date": .string(entry.date),
@@ -73,12 +73,11 @@ extension NativeAgentEngine {
     }
 
     @MainActor var personalityPaths: [URL] {
-        PersonaEngine.personalityDocSpecsFixed.map { persona.personaRoot.appendingPathComponent($0.filename) }
-            + [dataRoot.appendingPathComponent("memory/profile.json"), CognitiveSelfKnowledge.path(dataRoot),
-               dataRoot.appendingPathComponent("providers", isDirectory: true), dataRoot.appendingPathComponent("providers/surfaces.json"),
-               dataRoot.appendingPathComponent("providers/active.json"), dataRoot.appendingPathComponent("providers/pending-surface-configuration.json"),
-               dataRoot.appendingPathComponent("dream_diary", isDirectory: true),
-               TrustCenter.policyURL(dataRoot: dataRoot)]
+        [dataRoot.appendingPathComponent("memory/profile.json"), CognitiveSelfKnowledge.path(dataRoot),
+         dataRoot.appendingPathComponent("providers", isDirectory: true), dataRoot.appendingPathComponent("providers/surfaces.json"),
+         dataRoot.appendingPathComponent("providers/active.json"), dataRoot.appendingPathComponent("providers/pending-surface-configuration.json"),
+         dataRoot.appendingPathComponent("memory/memory.sqlite"), dataRoot.appendingPathComponent("memory/memory.sqlite-wal"),
+         TrustCenter.policyURL(dataRoot: dataRoot)]
     }
 
     @MainActor func watchPersonalityAvailability() {

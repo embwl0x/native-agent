@@ -41,21 +41,21 @@ extension MacControl {
         let decision = MacControlGate.gate(policy, category: category, trigger: trigger)
         if !decision.allowed {
             let result = Self.refusalResult(action: action, reason: decision.reason, remedy: decision.remedy)
-            await emitBlockedAudit(action: action, category: category, reason: decision.reason, trigger: trigger, policy: policy, body: body, turn: turn)
+            await emitBlockedAudit(action: action, category: category, reason: decision.reason, trigger: trigger, policy: policy, turn: turn)
             return .refuse(result)
         }
         if TrustCenterMacControlPolicyProvider.requiresFullMac(for: action),
            !(policy.trustPolicy.map { PermissionLaw.posture($0) == .fullMac } ?? false) {
             let reason = TrustCenterMacControlPolicyProvider.fullMacInactive(for: action)
             let result = Self.refusalResult(action: action, reason: reason)
-            await emitBlockedAudit(action: action, category: category, reason: reason, trigger: trigger, policy: policy, body: body, turn: turn)
+            await emitBlockedAudit(action: action, category: category, reason: reason, trigger: trigger, policy: policy, turn: turn)
             return .refuse(result)
         }
         let pathKeys = macControlFilePolicyPathKeys(forAction: action)
         if let answer = await provider.authorize(tool: action, input: body, turn: turn), answer.level != .auto {
             let reason = (answer.level == .confirm ? "needs_approval: " : "blocked: ") + answer.reason
             let result = Self.refusalResult(action: action, reason: reason, remedy: answer.remedy)
-            await emitBlockedAudit(action: action, category: category, reason: reason, trigger: trigger, policy: policy, body: body, turn: turn)
+            await emitBlockedAudit(action: action, category: category, reason: reason, trigger: trigger, policy: policy, turn: turn)
             return .refuse(result)
         }
         if !pathKeys.isEmpty {
@@ -67,7 +67,7 @@ extension MacControl {
             if !anySensitive, !paths.isEmpty,
                let reason = MacControlGate.fileReason(policy, forPaths: paths) {
                 let result = Self.refusalResult(action: action, reason: reason)
-                await emitBlockedAudit(action: action, category: category, reason: reason, trigger: trigger, policy: policy, body: body, turn: turn)
+                await emitBlockedAudit(action: action, category: category, reason: reason, trigger: trigger, policy: policy, turn: turn)
                 return .refuse(result)
             }
         }
@@ -179,7 +179,6 @@ extension MacControl {
                 reason: reason,
                 trigger: body["trigger"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? "user",
                 policy: policy,
-                body: body,
                 turn: turn
             )
         }

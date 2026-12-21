@@ -14,7 +14,11 @@ struct MobileFacePage: View {
         let title = openToday == nil ? (face?.title ?? QuietToolPage.page(named: page)?.title ?? page)
             : ShellSurface.desk.title(agentName: "", simple: true)
         AlivePage(title: title, line: face?.line, style: style) {
-            if let openToday { Button("Today", systemImage: "sun.max", action: openToday) }
+            if let openToday {
+                Button(action: openToday) { AliveTitleControlWord("Today") }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens what waits on you today")
+            }
         } content: {
             MobileFaceRows(page: page) { pushed = $0 }
             if openToday != nil {

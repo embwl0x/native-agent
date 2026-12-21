@@ -1,11 +1,12 @@
 import SenseCore
 import Foundation
+import Darwin
 import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 
-// Blueprint: | `UserEye.swift` | `UserEye`: the agent's attunement to the user's eye: a revision the user made of the agent's words, held for its next turn in that conversation as one line in its inner stream, stamped on provider acceptance |
+// Blueprint: | `UserEye.swift` | A revision the user made of the agent's words is held for its next turn in that conversation as one line in its inner stream. Only the revision shown is stamped on provider acceptance |
 
 public enum UserEye {
     public struct Revision: Codable, Equatable, Sendable {
@@ -71,6 +72,15 @@ public enum UserEye {
                 words: "The revision could not be released after the send was refused or failed: \(error.localizedDescription).",
                 lever: "Check the conversation's revision file and its lock under mind/eye.")
         }
+    }
+
+    typealias Pending = (sessionID: String, id: String, line: String)
+
+    static func confirmedMissing(dataRoot: URL, sessionID: String) -> Bool {
+        guard let url = url(dataRoot: dataRoot, sessionID: sessionID) else { return false }
+        var entry = stat()
+        guard unsafe lstat(url.path, &entry) == -1 else { return false }
+        return errno == ENOENT
     }
 
     public static func pending(dataRoot: URL, sessionID: String) throws -> (id: String, line: String)? {

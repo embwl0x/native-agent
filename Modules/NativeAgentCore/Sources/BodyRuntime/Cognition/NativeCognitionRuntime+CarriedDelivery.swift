@@ -50,8 +50,8 @@ extension NativeCognitionRuntime {
             let resultNamesOutcome = result.objectValue.map { fields in
                 ["status", "state", "ok", "success", "error", "isError", "is_error"].contains { fields[$0] != nil }
             } ?? false
-            let finished = reply.outcome == .succeeded
-                && !Self.hasUnknownHabitEffects(reply.payload)
+            let unknownEffects = Self.hasUnknownHabitEffects(reply.payload)
+            let finished = reply.outcome == .succeeded && !unknownEffects
                 && (!resultNamesOutcome || returnedReply.outcome == .succeeded)
                 && !ChatToolOutcome.isWaitingApproval(reply.payload) && !reply.isWaitingInteraction
                 && !ChatToolOutcome.isWaitingApproval(returnedReply.payload) && !returnedReply.isWaitingInteraction
@@ -80,9 +80,8 @@ extension NativeCognitionRuntime {
                 pending = nil
             }
             guard completed else {
-                let handedOff = await post(entry.item, once: once, at: at, receipt: reply.payload, admission: admission)
-                if handedOff, reply.payload.objectValue?["status"] != .string("outcome_unknown"),
-                   !Self.hasUnknownHabitEffects(reply.payload) {
+                let handedOff = await post(entry.item, once: once, at: at, receipt: (reply, unknownEffects), admission: admission)
+                if handedOff, reply.payload.objectValue?["status"] != .string("outcome_unknown"), !unknownEffects {
                     await settle { _ = await self.settleQueueRepair(operation: "habit", owner: carried, id: carried) }
                 }
                 return
@@ -145,7 +144,8 @@ extension NativeCognitionRuntime {
             guard ChatTurnSteering.liveSessions(dataRoot: root).isEmpty, await admits(admission) else { return false }
             let engine = try rootEngine()
             let chat = engine.chatClient(tools: engine.toolDispatchClient(enforceAppAutonomy: false))
-            let turn = Turn(dataRoot: root, session: anchor).with(\.envelope, route)
+            var turn = Turn(dataRoot: root, session: anchor).with(\.envelope, route)
+            turn.peerSteering = PeerDataTaint(dataRoot: root, restoring: entry.step.peers, elevated: entry.step.elevated)
             let outcome = try await chat.speakProactively(content: words, caller: .reachOut,
                 idempotencyKey: key, sessionId: anchor, turn: turn)
             switch outcome {

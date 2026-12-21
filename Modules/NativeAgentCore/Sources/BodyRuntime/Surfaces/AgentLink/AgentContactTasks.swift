@@ -67,7 +67,7 @@ public actor AgentContactTasks {
     }
 
     func send(_ send: NativeAgentA2AWire.Send, principal: AgentBridgePrincipal, digest: String, protocolName: String,
-              naming: (conversation: String, name: String)?) async throws -> AgentContactTask {
+              naming: (conversation: String, name: String)?, reportedThread: UUID? = nil) async throws -> AgentContactTask {
         let pushConfig: AgentContactPushConfig?
         if let value = send.pushConfig { pushConfig = try await AgentContactPushConfig.parse(value, taskID: send.taskID) }
         else { pushConfig = nil }
@@ -143,9 +143,22 @@ public actor AgentContactTasks {
                 throw AgentContactFailure(code: -32603, message: detail)
             }
         }
+        let roster = try? AgentPeerStore(dataRoot: dataRoot).readIfPresent()
+        let identity = roster.map { AgentContactIdentity(contacts: $0.peers) }
+        var reportedCodexThread: UUID?
+        if protocolName == "mcp", let reportedThread, let roster, let id = principal.peerID, principal.id == id,
+           let sender = roster.peers.first(where: { $0.id == id }),
+           sender.credentialKey == AgentPeerContact.credentialKey(for: id),
+           let key = sender.recipeID(recipes: roster.recipes),
+           sender.sessionCapabilities(host: roster.recipes.hostsByID[key]).contains("codex.sessions") {
+            reportedCodexThread = reportedThread
+        }
         let (saved, mark) = AsyncStream<Void>.makeStream()
         let turn = AgentContactTurn(taskID: acceptedTask.id, context: acceptedTask.context, requestID: send.request,
                                     principal: principal, parts: send.parts,
+                                    attribution: .contact(credential: principal.peerID, via: protocolName,
+                                        conversationID: acceptedTask.context, replyTo: acceptedTask.replyTo,
+                                        identity: identity, reportedCodexThread: reportedCodexThread),
                                     bindRun: { session, run in
                                         try await self.bindRun(acceptedTask.id, session: session, run: run, awaitingInputCommit: true)
                                     },

@@ -3,7 +3,7 @@ import NativeAgentShared
 import Foundation
 import PersistenceCore
 
-// Blueprint: | `CognitiveSubstrate+AttentionSignals.swift` | `CognitiveSubstrate.makeAttentionSignals`: bounded resident attention |
+// Blueprint: | `CognitiveSubstrate+AttentionSignals.swift` | Bounded resident attention and removal of forgotten memory nodes and cooldowns |
 
 extension CognitiveSubstrate {
     func makeAttentionSignals(at date: Date) -> CognitiveAttentionSignals? {
@@ -75,7 +75,8 @@ extension CognitiveSubstrate {
             await waitForLifecycleHold()
             await waitForMaintenanceTransition(includingReplay: true)
         } while restoreInFlight || forgettingInFlight
-        guard field.evictNodes(where: { !normalized.isDisjoint(with: Self.memoryRecordIDs(from: $0)) }) > 0 else { return false }
+        let evicted = field.evictNodes { !normalized.isDisjoint(with: Self.memoryRecordIDs(from: $0)) }
+        guard removeForgottenRefeelEntries(normalized) || evicted > 0 else { return false }
         if let pendingCompletion, field.node(forKey: pendingCompletion.nodeKey) == nil {
             self.pendingCompletion = nil
         }

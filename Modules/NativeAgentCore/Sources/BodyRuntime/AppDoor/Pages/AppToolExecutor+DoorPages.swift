@@ -236,8 +236,9 @@ extension AppToolExecutor {
         let hasSettings = if case .array(let rows)? = read["settings"] { !rows.isEmpty } else { false }
         let actions = try await Self.doorPageActions(resolved.id, hasSettings: hasSettings, dataRoot: root, turn: turn)
         if !actions.isEmpty {
+            let allAbilities = resolved.id == "tools"
             read["page_actions"] = .object([
-                "ids": .array(actions.map { .string($0.id) }),
+                "ids": .array(actions.compactMap { $0.hasDeclaredPage || allAbilities ? .string($0.id) : nil }),
                 "read": .object(["page": .string(resolved.id), "item": .string("actions")]),
             ])
         }

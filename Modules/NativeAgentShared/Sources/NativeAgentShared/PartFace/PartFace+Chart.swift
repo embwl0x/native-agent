@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `PartFace+Chart.swift` | A chart block's mark (line, bar, area, point, a sector's parts of a whole or a cell grid's rows), axis labels, series of points (given, or bound to one list of its reads, x counting the elements only when it is not bound, a bound point whose x misses or is not the chart's one axis kind left out and named with its row), how several bar or area series stack, its grid, legend and tick hints, its reference lines and bands, the stale freshness its binds took, and its reading as a compact table, a sector's parts with their shares and total, with each reference named and its staleness said |
+// Blueprint: | `PartFace+Chart.swift` | A chart block's mark (line, bar, area, point, a sector's parts of a whole or a cell grid's rows), axis labels, series of points (given, or bound to one list of its reads, x counting the elements only when it is not bound, a bound point whose x misses or is not the chart's one axis kind (the given points' kind, else its references' x kind) left out and named with its row; its x numeric when every point's x is a number, or with no points every reference's x), how several bar or area series stack, its grid, legend and tick hints, its reference lines and bands, the stale freshness its binds took, and its reading as a compact table, a sector's parts with their shares and total, with each reference named and its staleness said; what newer renderers draw and older ones ignore as unknown keys: a point's uncertainty band (`[x, y, low, high]`, both or neither, low at most high, bindable as low and high, a bound row whose low lies above its high drawing no band there and named among the misses, one whose low or high misses (named by the bind) none either), a series' palette ink (1 to 12), the one highlighted series, a link name shared by charts whose pointed x moves together, small multiples (line and point charts only, since an older renderer stacks bar and area series it would draw together), a callout at a point (`at`) and a shaded x range (`span`) among its references |
 
 extension PartFace {
     public struct Chart: Codable, Sendable, Equatable {
@@ -35,18 +35,35 @@ extension PartFace {
         public struct Point: Codable, Sendable, Equatable {
             public let x: X
             public let y: Double
-            public init(x: X, y: Double) { self.x = x; self.y = y }
+            public let low: Double?
+            public let high: Double?
+            public init(x: X, y: Double, low: Double? = nil, high: Double? = nil) {
+                self.x = x; self.y = y
+                (self.low, self.high) = low != nil && high != nil ? (low, high) : (nil, nil)
+            }
 
             public init(from decoder: any Decoder) throws {
                 var pair = try decoder.unkeyedContainer()
                 x = try pair.decode(X.self)
                 y = try pair.decode(Double.self)
+                let low = try pair.isAtEnd ? nil : pair.decodeIfPresent(Double.self)
+                let high = try pair.isAtEnd ? nil : pair.decodeIfPresent(Double.self)
+                (self.low, self.high) = low != nil && high != nil ? (low, high) : (nil, nil)
             }
 
             public func encode(to encoder: any Encoder) throws {
                 var pair = encoder.unkeyedContainer()
                 try pair.encode(x)
                 try pair.encode(y)
+                if let low, let high {
+                    try pair.encode(low)
+                    try pair.encode(high)
+                }
+            }
+
+            var words: String {
+                let band = low.flatMap { low in high.map { ", " + PartFace.amount(low) + "\u{2013}" + PartFace.amount($0) } } ?? ""
+                return "(" + x.words + ", " + PartFace.amount(y) + band + ")"
             }
         }
 
@@ -54,15 +71,19 @@ extension PartFace {
             public let name: String
             public let points: [Point]
             public let bind: [String: String]?
-            public init(name: String, points: [Point], bind: [String: String]? = nil) { self.name = name; self.points = points; self.bind = bind }
+            public let ink: Int?
+            public init(name: String, points: [Point], bind: [String: String]? = nil, ink: Int? = nil) {
+                self.name = name; self.points = points; self.bind = bind; self.ink = ink
+            }
 
-            private enum CodingKeys: String, CodingKey { case name, points, bind }
+            private enum CodingKeys: String, CodingKey { case name, points, bind, ink }
 
             public init(from decoder: any Decoder) throws {
                 let fields = try decoder.container(keyedBy: CodingKeys.self)
                 name = try fields.decode(String.self, forKey: .name)
                 points = try fields.decodeIfPresent([Point].self, forKey: .points) ?? []
                 bind = try fields.decodeIfPresent([String: String].self, forKey: .bind)
+                ink = try fields.decodeIfPresent(Int.self, forKey: .ink)
             }
         }
 
@@ -76,11 +97,20 @@ extension PartFace {
             public let y: Double?
             public let from: Double?
             public let to: Double?
+            public let at: Point?
+            public let span: [X]?
             public let label: String?
             public let tone: String?
 
+            public init(x: X? = nil, y: Double? = nil, from: Double? = nil, to: Double? = nil, at: Point? = nil, span: [X]? = nil,
+                        label: String? = nil, tone: String? = nil) {
+                self.x = x; self.y = y; self.from = from; self.to = to; self.at = at; self.span = span; self.label = label; self.tone = tone
+            }
+
             var said: String {
                 let named = label.map { " \u{201C}\($0)\u{201D}" } ?? ""
+                if let at { return "note" + named + " at " + at.words }
+                if let span, span.count == 2 { return "range" + named + " from x " + span[0].words + " to " + span[1].words }
                 if let y { return "line" + named + " at y " + PartFace.amount(y) }
                 if let from, let to { return "band" + named + " from y " + PartFace.amount(from) + " to " + PartFace.amount(to) }
                 return "line" + named + " at x " + (x?.words ?? "")
@@ -96,6 +126,10 @@ extension PartFace {
         public static let referenceLimit = 6
         public static let tickCounts = 2...12
         public static let tones = ["secondary", "accent", "good", "warn", "bad"]
+        public static let inks = 1...12
+        public static let linkLimit = 40
+        public static let banded = ["line", "area", "point"]
+        public static let multiplied = ["line", "point"]
 
         public let mark: String
         public let x: String?
@@ -106,19 +140,36 @@ extension PartFace {
         public let ticks: Ticks?
         public let references: [Reference]?
         public let stack: String?
+        public let highlight: String?
+        public let link: String?
+        public let multiples: Bool?
         public var stale: [String: String]? = nil
         public init(mark: String, x: String? = nil, y: String? = nil, series: [Series], grid: Bool? = nil, legend: Bool? = nil,
-                    ticks: Ticks? = nil, references: [Reference]? = nil, stack: String? = nil) {
+                    ticks: Ticks? = nil, references: [Reference]? = nil, stack: String? = nil, highlight: String? = nil,
+                    link: String? = nil, multiples: Bool? = nil) {
             self.mark = mark; self.x = x; self.y = y; self.series = series
             self.grid = grid; self.legend = legend; self.ticks = ticks; self.references = references; self.stack = stack
+            self.highlight = highlight; self.link = link; self.multiples = multiples
         }
 
-        private enum CodingKeys: String, CodingKey { case mark, x, y, series, grid, legend, ticks, stack, references = "marks", stale }
+        private enum CodingKeys: String, CodingKey {
+            case mark, x, y, series, grid, legend, ticks, stack, highlight, link, multiples, references = "marks", stale
+        }
+
+        var marked: [X] {
+            (references ?? []).flatMap { reference -> [X] in [reference.x, reference.at?.x].compactMap { $0 } + (reference.span ?? []) }
+        }
+
+        var numeric: Bool {
+            let points = series.flatMap(\.points)
+            return points.isEmpty ? marked.allSatisfy { $0.numeric != nil } : points.allSatisfy { $0.x.numeric != nil }
+        }
 
         func bound(_ binder: inout Binder) -> Chart {
             guard series.contains(where: { $0.bind != nil }) else { return self }
             let place = binder.place
             var labelled = series.lazy.compactMap { $0.bind == nil ? $0.points.first.map { $0.x.numeric == nil } : nil }.first
+                ?? marked.first.map { $0.numeric == nil }
             var drawn: [Series] = []
             for entry in series {
                 guard let bind = entry.bind, let upPath = bind["y"] else { drawn.append(entry); continue }
@@ -144,12 +195,19 @@ extension PartFace {
                         continue
                     }
                     labelled = words
-                    points.append(Point(x: across, y: up))
+                    var low = bind["low"].flatMap { binder.number("low", $0, from: row["low"]) }
+                    var high = bind["high"].flatMap { binder.number("high", $0, from: row["high"]) }
+                    if let below = low, let above = high, below > above {
+                        binder.missed("low", bind["low"] ?? upPath, "its low lies above its high, so this point draws no band")
+                        (low, high) = (nil, nil)
+                    }
+                    points.append(Point(x: across, y: up, low: low, high: high))
                 }
-                drawn.append(Series(name: entry.name, points: points, bind: bind))
+                drawn.append(Series(name: entry.name, points: points, bind: bind, ink: entry.ink))
             }
             binder.at(place)
-            var chart = Chart(mark: mark, x: x, y: y, series: drawn, grid: grid, legend: legend, ticks: ticks, references: references, stack: stack)
+            var chart = Chart(mark: mark, x: x, y: y, series: drawn, grid: grid, legend: legend, ticks: ticks, references: references,
+                              stack: stack, highlight: highlight, link: link, multiples: multiples)
             chart.stale = binder.freshness()
             return chart
         }
@@ -158,14 +216,16 @@ extension PartFace {
             let kind = mark.prefix(1).uppercased() + String(mark.dropFirst()) + " chart"
             let total: Double = series.first?.points.reduce(0) { $0 + $1.y } ?? 0
             let parted = mark == "sector" && total > 0
-            let heads: [String?] = [kind, x.map { "x: " + $0 }, y.map { "y: " + $0 }, parted ? "total " + PartFace.amount(total) : nil, stack, PartFace.asOf(stale)]
+            let heads: [String?] = [kind, x.map { "x: " + $0 }, y.map { "y: " + $0 }, parted ? "total " + PartFace.amount(total) : nil,
+                                    multiples == true && Self.multiplied.contains(mark) && series.count > 1 ? "small multiples" : stack, highlight.map { "highlight " + $0 },
+                                    link.map { "linked cursor " + $0 }, PartFace.asOf(stale)]
             var lines = [heads.compactMap { $0 }.joined(separator: " · ")]
             for entry in series {
-                var line = "- " + entry.name + ": "
+                var line = "- " + entry.name + (entry.ink.map { " (ink \($0))" } ?? "") + ": "
                 var shown = 0
                 for point in entry.points {
                     let share = parted ? " " + String(Int((point.y / total * 100).rounded())) + "%" : ""
-                    let words = (shown == 0 ? "" : ", ") + "(" + point.x.words + ", " + PartFace.amount(point.y) + share + ")"
+                    let words = (shown == 0 ? "" : ", ") + (parted ? "(" + point.x.words + ", " + PartFace.amount(point.y) + share + ")" : point.words)
                     let rest = entry.points.count - shown - 1
                     let tail = rest > 0 ? ", … \(rest) more" : ""
                     guard shown == 0 || line.count + words.count + tail.count <= limit else { break }

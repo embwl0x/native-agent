@@ -132,11 +132,23 @@ public struct TurnPresentationState: Sendable, Equatable {
     public internal(set) var firstReplyAt: Date? = nil
     public internal(set) var writing: TurnCallWriting? = nil
     public internal(set) var lastCallName: String? = nil
+    public internal(set) var waitingOnUser: String? = nil
 
     public var isTerminal: Bool { phase.isTerminal }
 
     public var runningStep: TurnPresentationActivity? {
         isTerminal ? nil : activities.last { $0.runningCall != nil }
+    }
+
+    public var presenceLine: String? {
+        guard !isTerminal, firstReplyAt == nil else { return nil }
+        if let waitingOnUser { return "Waiting on you: \(waitingOnUser)" }
+        if let writing { return writing.line }
+        switch phase {
+        case .acknowledged: return "Heard you"
+        case .blocked: return currentAction.map { "Waiting on you: \($0)" } ?? "Waiting on you"
+        default: return runningStep.flatMap { $0.title ?? $0.detail } ?? currentAction ?? "Working on it"
+        }
     }
 
     public init(startedAt: Date) {
@@ -299,6 +311,17 @@ public enum TurnPresentationReducer {
             resetStreamLength: resetStreamLength,
             additionalRedactor: additionalRedactor
         )
+    }
+
+    public static func recordWaitingOnUser(
+        _ state: TurnPresentationState,
+        step: String,
+        additionalRedactor: AdditionalRedactor? = nil
+    ) -> TurnPresentationState {
+        guard !state.isTerminal, let step = sanitized(step, additionalRedactor: additionalRedactor) else { return state }
+        var next = state
+        next.waitingOnUser = step
+        return next
     }
 
     public static func sanitized(

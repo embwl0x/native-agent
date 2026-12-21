@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import NativeAgentCore
 import PersistenceCore
@@ -375,12 +376,16 @@ extension FileActions {
             ),
             ActionDescriptor(TrashFileArgs.self, name: "trash_file",
                 run: { context, args in
-                    try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
+                    try await withTaskExecutorPreference(DispatchQueue.global(qos: .utility)) {
+                        try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation,
+                            tool: context.tool, input: args, surface: context.surface)
+                    }
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
                     Move a file or folder to the Trash for delete, remove or clean-up requests. Reversible: returns the original path and \
-                    trash_path; restore from the Trash if needed. Uses the same workspace or Full Mac file access as writing files.
+                    trash_path; restore from the Trash if needed. Uses the same workspace or Full Mac file access as writing files. \
+                    If a recoverable move fails, tell the user why and leave the item in place.
                     """
             ),
             ActionDescriptor(MoveFileArgs.self, name: "move_file",

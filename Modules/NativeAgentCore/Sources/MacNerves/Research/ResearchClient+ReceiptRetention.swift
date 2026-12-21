@@ -35,14 +35,13 @@ extension ResearchClient {
 
     private static let aging = Mutex<[String: RetentionState]>([:])
 
-    nonisolated static func receiptRetentionStatus(in directory: URL) -> JSONValue {
+    nonisolated static func receiptRetentionFailure(in directory: URL) -> JSONValue? {
         aging.withLock { states in
-            let state = states[directory.path] ?? RetentionState()
+            guard let error = states[directory.path]?.error else { return nil }
             return .object([
-                "status": .string(state.error != nil ? "failed" : (state.running ? "pending" : (state.completed ? "ok" : "unmeasured"))),
-                "in_flight": .bool(state.running),
-                "error": state.error.map(JSONValue.string) ?? .null,
-                "remedy": state.error == nil ? .null : .string("""
+                "status": .string("failed"),
+                "error": .string(error),
+                "remedy": .string("""
                     Check receipt file metadata and write access in \(directory.path). The next fetch requests a new retention pass; the completed fetch is \
                     still valid.
                     """),

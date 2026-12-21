@@ -2,6 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
+import ProviderRouting
 // Blueprint: | `ToolDispatcher+AgentBridge.swift` | Execute driven-agent launches through admitted routes |
 
 extension ToolDispatcher {
@@ -23,16 +24,24 @@ extension ToolDispatcher {
             let current = try contact.flatMap { contact in try store.list().first(where: { $0.id == contact.id }) }
             if contact != nil, current == nil { return disconnected }
             if let current, let row = AgentPeerStore.hostRowID(current.endpoint).flatMap(AgentHostDirectory.row(named:)),
-               let line = row.commandLine, let installed = row.resolveExecutable(line.executable) {
-                if installed != current.verifiedExecutablePath {
-                    guard try store.approveExecutable(peerID: current.id, path: installed) else {
-                        return disconnected
-                    }
-                }
-                guard let bound = try store.list().first(where: { $0.id == current.id }) else { return disconnected }
-                if let path = bound.verifiedExecutablePath {
-                    return .admitted(.init(permission: permission, executable: path,
+               let line = row.commandLine {
+                if row.isCodexBridge, current.transport == .mcpHost {
+                    let bound = try row.currentProgram(for: current, store: store)
+                    try bound.verify()
+                    return .admitted(.init(permission: permission, executable: bound.path,
                         arguments: line.permissionFlags.map(permission.arguments) ?? []))
+                }
+                if let installed = row.resolveExecutable(line.executable) {
+                    if installed != current.verifiedExecutablePath {
+                        guard try store.approveExecutable(peerID: current.id, path: installed) else {
+                            return disconnected
+                        }
+                    }
+                    guard let bound = try store.list().first(where: { $0.id == current.id }) else { return disconnected }
+                    if let path = bound.verifiedExecutablePath {
+                        return .admitted(.init(permission: permission, executable: path,
+                            arguments: line.permissionFlags.map(permission.arguments) ?? []))
+                    }
                 }
             }
         } catch {

@@ -6,7 +6,7 @@ import SenseCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `OwnLineDoor.swift` | `OwnLineDoor`: agent.job self runs a turn of the agent's in its own work conversation, admitted like any turn; an ended line continues there with the words it was last given, which a restart mid-turn carries; a restart leaves the line open |
+// Blueprint: | `OwnLineDoor.swift` | Run a commissioned line with the current helper assignment, notebook access and saved model choice |
 
 public struct OwnLineDoor: Sendable {
     private static let surface = "chat"
@@ -66,7 +66,8 @@ public struct OwnLineDoor: Sendable {
     private func turn(_ job: AgentJob, message: String, elevated: [String], progress: @escaping TurnEventSink) async throws -> (ChatResponse, [String])? {
         let session = job.id
         var origin = ChatMessageOrigin(surface: Self.surface, agent: "self", authored: .agent)
-        origin.peerSources = Array(Set((job.peers ?? []) + (job.elevated ?? []))).sorted()
+        let sources = Array(Set((job.peers ?? []) + (job.elevated ?? []))).sorted()
+        origin.peerSources = sources
         origin.elevatedPeerSources = elevated.isEmpty ? nil : elevated
         let request = TurnRequest(message: message, sessionID: session, fileAccess: job.fileAccess?.mode ?? "auto", surface: Self.surface,
             envelope: TurnEnvelope(surface: Self.surface, agent: "self", declaredRemote: false),
@@ -78,8 +79,11 @@ public struct OwnLineDoor: Sendable {
         let answer: String? = try job.result.map { schema in
             try "End your answer with one JSON value of this schema, nothing after it: " + String(decoding: schema.serializedData(pretty: false), as: UTF8.self)
         }
-        let ingress = try request.turn(dataRoot: dataRoot).with(\.fileAccessCeiling, job.fileAccess ?? .init())
-            .with(\.lineInstructions, helper.map { try BotChatContract.standingInstructions(for: $0) } ?? job.instructions)
+        let instructions = try helper.map {
+            try BotChatContract.standingInstructions(for: $0, canLearn: sources.isEmpty && elevated.isEmpty)
+        } ?? job.instructions
+        let ingress = request.turn(dataRoot: dataRoot).with(\.fileAccessCeiling, job.fileAccess ?? .init())
+            .with(\.lineInstructions, instructions)
             .with(\.lineHelper, helper).with(\.lineAnswer, answer)
             .with(\.providerChoice, job.choice).with(\.lineBirth, job.from.map { (line: job.id, from: $0) })
         return try await TurnAdmission.admittedAlone(turn: ingress, dataRoot: dataRoot, sessionID: session) { (admitted) -> (ChatResponse, [String])? in

@@ -27,31 +27,23 @@ enum SettingsInnerLifeStatus {
         reflectionRoute: NativeReflectionRouteStatus?
     ) -> State {
         guard let runtime else {
-            return State(
-                text: "Inner-life runtime unavailable.",
-                detail: nil,
-                tone: .unavailable
-            )
+            return State(text: "Unavailable", detail: "I can't read my inner life right now.", tone: .unavailable)
         }
 
         guard runtime.enabled else {
             let held = runtime.suspended.isEmpty ? nil
-                : "Suspended and kept as set: " + runtime.suspended.joined(separator: ", ") + ". On resumes them."
+                : "Each part stays as you set it: " + runtime.suspended.joined(separator: ", ") + ". Turning this on resumes them."
             return State(text: "Off", detail: held, tone: .neutral, recovery: .reapply)
         }
 
         let inactiveLanes = inactiveLaneNames(runtime)
-        let offAsSet = inactiveLanes.isEmpty ? nil : "Off as set: " + inactiveLanes.joined(separator: ", ") + "."
+        let offAsSet = inactiveLanes.isEmpty ? nil : "Off as you set them: " + inactiveLanes.joined(separator: ", ") + "."
         guard runtime.reflectionEnabled, runtime.reflectionBudget > 0 else {
-            return State(text: "Running without reflection, as set", detail: offAsSet, tone: .healthy)
+            return State(text: "On", detail: lines("I'm running without reflection, as you set it.", offAsSet), tone: .healthy)
         }
 
         guard let reflectionRoute else {
-            return State(
-                text: "The reflection route is unavailable.",
-                detail: nil,
-                tone: .unavailable
-            )
+            return State(text: "Unavailable", detail: "I can't tell which model I reflect with right now.", tone: .unavailable)
         }
 
         guard reflectionRoute.isReady else {
@@ -59,16 +51,20 @@ enum SettingsInnerLifeStatus {
             let isUnavailable = detail.localizedCaseInsensitiveContains("unavailable")
                 || detail.localizedCaseInsensitiveContains("failed")
             return State(
-                text: reflectionRoute.providerReady
-                    ? "The selected model is no longer available for reflection."
-                    : (isUnavailable ? "The reflection connection is unavailable." : "Reflection needs a ready provider connection."),
-                detail: detail,
+                text: reflectionRoute.providerReady ? "Needs attention" : isUnavailable ? "Unavailable" : "Needs setup",
+                detail: lines(reflectionRoute.providerReady
+                    ? "The model I reflect with is no longer available. Choose another on Personality."
+                    : isUnavailable ? "I can't reach the account I reflect with." : "I need a working provider account to reflect.", detail),
                 tone: isUnavailable ? .unavailable : .warning,
                 recovery: reflectionRoute.providerReady ? .selectModel : .configureProvider
             )
         }
 
-        return State(text: "Running with " + bounded(reflectionRoute.model), detail: offAsSet, tone: .healthy)
+        return State(text: "On", detail: lines("I reflect with " + bounded(reflectionRoute.model) + ".", offAsSet), tone: .healthy)
+    }
+
+    private static func lines(_ first: String, _ second: String?) -> String {
+        [first, second].compactMap { $0 }.joined(separator: "\n")
     }
 
     private static func inactiveLaneNames(_ runtime: NativeSubconsciousRuntimeState) -> [String] {

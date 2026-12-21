@@ -6,7 +6,7 @@ import PersistenceCore
 public protocol OwnedProgramToolHost: OwnedProgramHostProfile {
     func admitModel(turn: Turn?) async throws -> Turn
     func callAdvice(_ id: String, given: [OwnedProgram.Calls.Argument]?) async throws -> JSONValue
-    func dependencyRevision(_ dependencies: [String]) throws -> [String]
+    func dependencyRevision() throws -> [String]
     func performReach(_ operation: String, arguments: JSONValue, execution: OwnedProgramExecution) async throws -> JSONValue
     func dependencyShape(_ id: String) throws -> JSONValue?
     func callProblem(_ id: String, given: [OwnedProgram.Calls.Argument], schema: JSONValue?) throws -> String?

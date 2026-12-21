@@ -158,16 +158,11 @@ extension NativeAgentEngine {
             footer: diary.totalEntries.map { "Showing \(next) of \($0) entries" }, rows: rows,
             more: next < diary.entries.count ? .init(next: String(next), total: diary.totalEntries, revision: revision,
                 read: .init("dream.diary")) : nil, filter: "Filter dreams…", revision: revision)]
-        if let unreadable = diary.unreadableEntries, unreadable > 0 {
-            sections.insert(.init(id: "gaps", style: .note, rows: [.init(id: "unreadable", title: "\(unreadable) diary entries could not be read.",
-                tone: .attention)]), at: 0)
-        }
         if diary.entries.isEmpty {
             sections = sections.map { section in
                 guard section.id == "entries" else { return section }
                 var section = section
-                section.rows = [.init(id: "empty", title: diary.totalEntries == 0 && diary.unreadableEntries == 0
-                    ? "No diary entries recorded." : "No readable entries supplied.", tone: .quiet)]
+                section.rows = [.init(id: "empty", title: "No diary entries recorded.", tone: .quiet)]
                 return section
             }
         }

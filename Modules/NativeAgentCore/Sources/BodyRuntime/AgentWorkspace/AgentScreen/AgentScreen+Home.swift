@@ -21,6 +21,11 @@ extension AgentScreen {
 
     static func home(workspace: WorkspaceOperation, dataRoot: URL, scope: String, browserPages: [AgentWorkspaceLocation],
                      now: Date = Date(), markSeen: Bool = true) async -> String {
+        let audience = WorkAudience(workspace, scope: scope, root: dataRoot)
+        if audience.limited {
+            let scoped = await ongoing(workspace: workspace, dataRoot: dataRoot, scope: scope)
+            return ([scoped] + homeFooter).joined(separator: "\n")
+        }
         var sharedFace: PartFace?
         var tableReadings: [String: PartFace.TableReading] = [:]
         do {
@@ -98,7 +103,26 @@ extension AgentScreen {
             if showsChanged {
                 lines += section("CHANGED", ["Tracked home records since last look; not all activity."] + told.lines.map { "● " + $0 })
             }
-            lines.append(drawn.text(door: true, tableReadings: tableReadings, includeTableBoundaries: false))
+            let body = drawn.text(door: true, tableReadings: tableReadings, includeTableBoundaries: false)
+            lines.append(body)
+            if visible.contains(where: { $0.id == "working" }) {
+                let count = world.work.count(where: \.working)
+                if count > 10 { lines.append("Working · \(count - 10) unexamined beyond ten · app {page:\"home\", item:\"desk\"}") }
+            }
+            if markSeen, !workspace.previewing, workspace.turn?.doorPreview == nil, seen?.problem == nil,
+               !world.pending.contains("work"), !world.unread.contains("work"),
+               let working = visible.first(where: { $0.id == "working" }) {
+                let rows = working.rows.compactMap { row -> WorkRow? in
+                    guard let job = world.work.first(where: { "job:" + $0.id == row.id && $0.working }),
+                          row.title == job.title, row.value == job.status,
+                          let line = body.split(separator: "\n").first(where: {
+                              ($0.contains("(row " + row.id + ")") || $0.contains("(row " + row.id + ","))
+                                  && $0.contains(job.title) && $0.contains(job.status)
+                          }) else { return nil }
+                    return WorkRow(key: audience.prefix + row.id, mark: job.mark, text: String(line))
+                }
+                workspace.turn?[WorkDelivery.self]?.offer(rows)
+            }
             if let same { lines.append(same) }
             lines.append(freshness(world))
             if let failure = layout.failure { lines.append(failure.localizedDescription) }
@@ -182,8 +206,9 @@ extension AgentScreen {
         let plan = plan ?? DeskSequencing.compute(state, now: now)
         let open = (boardItems ?? state.board.items).filter { $0.parent == nil && !$0.status.isTerminal }.sorted { $0.updatedAt > $1.updatedAt }
         var split = DeskSplit()
-        for item in open {
-            if OwnerAttentionPolicy.waitsOnOwner(item) { split.waiting.append(item); continue }
+        split.waiting = state.items.filter(OwnerAttentionPolicy.waitsOnOwner).sorted { $0.updatedAt > $1.updatedAt }
+        let waiting = Set(split.waiting.map(\.handle))
+        for item in open where !waiting.contains(item.handle) {
             let running = !DeskParking.subtreeHandles(item.handle, in: plan.children).isDisjoint(with: live)
             if DeskParking.parking(item, plan: plan, live: running, now: now).parked { split.parked.append(item) }
             else { split.active.append(item) }
@@ -193,15 +218,7 @@ extension AgentScreen {
         return split
     }
 
-    static func owedRows(_ dataRoot: URL, person: String, now: Date) async -> (agent: [String], person: [String]) {
-        let open: [Experience]
-        do { open = try await ExperienceStore.at(dataRoot).projection() }
-        catch {
-            let file = dataRoot.appendingPathComponent("experiences/experiences.sqlite")
-            return ([readFailure(error, reason: "repairs_unavailable", remedy: Repair.remedy(owner: file.path,
-                nextCall: nil, tap: nil, instruction: ToolFailureError.fileRepairInstruction(file,
-                    shape: "The repair ledger could not be read: \(error.localizedDescription). Preserve its records and SQLite journals.")))], [])
-        }
+    static func owedRows(_ open: [Experience], person: String, now: Date) -> (agent: [String], person: [String]) {
         var agentRows: [String] = [], personRows: [String] = []
         for act in open.sorted(by: { $0.at > $1.at }) {
             guard RepairOwed.isOwed(act), let owed = act.owes["repair"] else { continue }
@@ -222,7 +239,7 @@ extension AgentScreen {
             }
         }
         let cap = 4
-        return (Array(agentRows.prefix(cap)) + (agentRows.count > cap ? ["+\(agentRows.count - cap) more repairs owed"] : []),
-                Array(personRows.prefix(cap)) + (personRows.count > cap ? ["+\(personRows.count - cap) more for \(person)"] : []))
+        return (Array(agentRows.prefix(cap)) + (agentRows.count > cap ? ["+\(agentRows.count - cap) more repairs unexamined"] : []),
+                Array(personRows.prefix(cap)) + (personRows.count > cap ? ["+\(personRows.count - cap) unexamined for \(person)"] : []))
     }
 }

@@ -6,7 +6,7 @@ import PersistenceCore
 // Blueprint: | `SubconsciousVitalsCheck.swift` | `SubconsciousVitalsCheck`: measured capsule, felt vocabulary and chemistry |
 
 
-public struct SubconsciousVitalsCheck: DoctorCheck {
+public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
     public let id: String = "subconscious_vitals"
     public let title: String = "Subconscious Vitals"
 
@@ -14,7 +14,7 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
     private let cache: DoctorScanCache
 
     private let capsuleSurfaces: Set<String> = ["chat", "telegram", "ios"]
-    private let rutMarker = "let the moment pick the word"
+    private let savedRutMarker = "let the moment pick the word"
     private let pinnedHigh = 0.98
     private let pinnedLow = 0.02
 
@@ -26,8 +26,8 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
         self.cache = DoctorScanCache(ttl: cacheTTL)
     }
 
-    public func run() async -> CheckResult {
-        await cache.read { await measure(now: $0) }
+    public func run(fresh: Bool) async -> CheckResult {
+        await cache.read(fresh: fresh) { await measure(now: $0) }
     }
 
 
@@ -97,7 +97,10 @@ public struct SubconsciousVitalsCheck: DoctorCheck {
                     wordingMeasured = true
                     if kind == "sound" {
                         soundTurns += 1
-                        if line.localizedCaseInsensitiveContains(rutMarker) { rutTurns += 1 }
+                        if line.hasSuffix(CognitiveSubstrate.verbalRutLineEnding)
+                            || line.localizedCaseInsensitiveContains(savedRutMarker) {
+                            rutTurns += 1
+                        }
                     }
                     if kind == "inner" {
                         innerTurns += 1

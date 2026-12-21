@@ -2,6 +2,7 @@ import Foundation
 import Dispatch
 import HashTreeCollections
 import NativeAgentCore
+import NativeAgentShared
 // Blueprint: | `ContextSelector.swift` | Deterministic direct context packet selection and receipt assembly |
 
 public struct ContextSelector: Sendable {
@@ -10,6 +11,24 @@ public struct ContextSelector: Sendable {
     public let memoryStandout: Double
 
     private let excludedMemoryIDs: Set<ContextAtomID>
+    var ambientRest: AmbientRest?
+
+    struct AmbientRest: Sendable {
+        var exposures: [ContextAtomID: Double] = [:]
+        var standing: Set<String> = []
+
+        func weight(for atom: ContextAtomDraft) -> Double {
+            let count = exposures[atom.id] ?? 0
+            guard !standing.isEmpty else { return count }
+            var body = atom.body
+            if atom.freshness.startsAt != nil || atom.freshness.expiresAt != nil,
+               body.first == "[", let end = body.firstIndex(of: "\n"), body[..<end].last == "]" {
+                body = String(body[body.index(after: end)...])
+            }
+            let text = MemoryDisplayText.attributed(body, sources: ContextMemoryLead.untrustedSources(for: atom))
+            return standing.contains(TextNormalization.lowercasedWithCollapsedWhitespace(text)) ? count + 1 : count
+        }
+    }
 
     public init(memoryStandout: Double = ContextSelectionConfiguration.memoryStandoutDeviations, excludedMemoryIDs: Set<ContextAtomID> = []) {
         self.memoryStandout = memoryStandout
@@ -60,7 +79,7 @@ private final class SelectionRun {
     var scores: [ContextAtomID: ContextCandidateScoreFeatures] = [:]
     var baseScores: [ContextAtomID: ContextCandidateScoreFeatures] = [:]
     var rankedCandidates: [ContextStoredAtom] = []
-    var memoryTouch: (relevance: [ContextAtomID: Double], cosines: [ContextAtomID: Double], looks: Int) = ([:], [:], 0)
+    var memoryTouch: ContextSelector.MemoryTouch = ([:], [:], [:], 0)
     var flooredMemoryIDs: Set<ContextAtomID> = []
     var belowCosineFloorIDs: Set<ContextAtomID> = []
     var retoldMemory: [ContextAtomID: ContextAtomID] = [:]
@@ -114,11 +133,7 @@ private extension ContextSelector {
         var eligible: [ContextStoredAtom] = []
         var mandatoryIDs = need.mandatoryAtomIDs
         let now = Date()
-        let turnScope = ContextCorrectionScope.TurnScope(
-            message: need.message,
-            recentTurns: need.recentTurns,
-            subjectEntities: need.extractedEntities
-        )
+        let turnScope = ContextCorrectionScope.TurnScope(need)
         for atom in sortedAtoms {
             let reason = eligibilityReason(
                 for: atom,
@@ -206,7 +221,7 @@ private extension ContextSelector {
             }
         }
         let semantics = semanticScores(scorable, need: need, index: snapshot?.vectorIndex ?? ContextVectorIndex(scorable),
-                                       memoryKinds: Self.memoryKinds)
+                                       memoryKinds: Self.memoryKinds, lexical: lexicalIndex)
         run.memoryTouch = semantics.touch
         var frequencies: TreeDictionary<String, Int>
         if let snapshot, allIndexed, run.excludedIDs.count < lexicalIndex.count,
@@ -289,8 +304,9 @@ private extension ContextSelector {
             guard !excludedMemoryIDs.contains(id) else { continue }
             let relevance = relevanceByAtom[id]
             let reachability = need.memoryReachability[id] ?? 1
-            let rested = (need.servedTurnsAgo[id].map { $0 < configuration.memoryRestTurns } ?? false)
-                && (relevance ?? -.infinity) < restFloor
+            let recent = (need.servedTurnsAgo[id] ?? .max) < configuration.memoryRestTurns
+            let rest = ambientRest?.weight(for: atom.draft) ?? (recent ? 1 : 0)
+            let rested = rest > 0 && (relevance ?? -.infinity) < memoryStandout + rest
             var rank: Double?
             if !rested {
                 let strength: Double
@@ -307,7 +323,8 @@ private extension ContextSelector {
                 memoryRank[id] = rank
             }
             memoryRecall.append(ContextMemoryRecallScore(
-                atomID: id, relevance: relevance, reachability: reachability, rested: rested, rank: rank
+                atomID: id, relevance: relevance, reachability: reachability, rested: rested, rank: rank,
+                reading: memoryTouch.readings[id]
             ))
         }
         run.memoryRecall = memoryRecall

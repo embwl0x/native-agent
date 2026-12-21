@@ -14,11 +14,8 @@ extension MacSyncActionRouter {
         }
         let owner = try sync.owner
         let limit = min(max(Int(payload["limit"] ?? "") ?? 80, 1), 80)
-        let (page, revision) = try await owner.mobileChatMessages(sessionId: session, limit: limit,
+        let (page, _) = try await owner.mobileChatMessages(sessionId: session, limit: limit, receiptTitle: owner.mobileReceiptTitle(),
             beforeID: payload["beforeId"], throughID: payload["throughId"])
-        guard let current = try await owner.transcripts.phoneTranscriptRevisions(for: [session])[session], current == revision else {
-            throw DeviceSyncError.underlying(message: "This chat changed while its history was being read. Refresh it.")
-        }
         if let error = page.readError { return ["status": "error", "ok": "false", "message": error] }
         func response(_ rows: [ChatMessageRecord], start: Int) throws -> [String: String] {
             let data = try TurnSummaryComputer.makeEncoder().encode(rows)

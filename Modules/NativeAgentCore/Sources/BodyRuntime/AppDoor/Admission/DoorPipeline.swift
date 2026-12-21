@@ -135,6 +135,7 @@ public struct DoorPipeline: ToolDispatchClient {
     }
 
     func dispatchNormalized(tool: String, input: [String: JSONValue], surface: String, turn: Turn, work: ChatTurnWork) async throws -> JSONValue {
+        let approvedBody = work.authoredCall?.tool == tool && turn.personAct?.admitsBody(tool: tool, input: input) == true
         let turn = PermissionLaw.admitting(tool: tool, input: input, turn: turn)
         if let refusal = await endpoint.unrecognizedAppActionRefusal(tool: tool, input: input, surface: surface,
             turn: turn, invocation: work.invocation) { return refusal }
@@ -180,7 +181,7 @@ public struct DoorPipeline: ToolDispatchClient {
         switch try await verifyReplay(tool: tool, input: replayInput, surface: surface, turn: turn, envelope: envelope) {
         case .refused(let refusal): return refusal
         case .checked(let authorizes, let approvalID):
-            approvedReplayAuthorizes = authorizes
+            approvedReplayAuthorizes = authorizes || approvedBody
             injectionReplayApprovalID = approvalID
         }
         var judged = try decideCall(tool: tool, input: input, surface: surface, turn: turn, work: work, namedConnect: namedConnect,

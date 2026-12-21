@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TurnTraceRecentReader.swift` | Recent trace queries and bounded session summaries |
+// Blueprint: | `TurnTraceRecentReader.swift` | Recent trace queries, turn and timestamp bounds before selection, and bounded session summaries |
 
 public struct TurnTraceRecentReader: Sendable {
     public static let maxRows = 2_000
@@ -33,30 +33,38 @@ public struct TurnTraceRecentReader: Sendable {
         self.rowLimit = max(1, rowLimit)
     }
 
-    public func read(now: Date = Date(), history: Bool = false, since: Date? = nil, holding marks: [String] = [],
-                     trace: String? = nil, kinds: [String]? = nil, kindContains: String? = nil, receipt: String? = nil, message: String? = nil,
-                     sessionID: String? = nil, includeFirstRetainedAt: Bool = true) async throws -> Snapshot {
+    package func sameDispatchWindow(since: Date, through: Date, sessionID: String?,
+                                    count: Int, lastSeq: Int64) async throws -> Bool {
+        var query = ExperienceStore.DetailQuery(sources: [TurnTracePersistLane.source], kinds: ["tool.dispatch"],
+            from: since, through: through)
+        query.conversation = sessionID
+        return try await lane.store.sameDetailWindow(query, count: count, lastSeq: lastSeq)
+    }
+
+    public func read(now: Date = Date(), throughNow: Bool = false, history: Bool = false, since: Date? = nil, holding marks: [String] = [],
+                     trace: String? = nil, kinds: [String]? = nil, kindContains: String? = nil, receipt: String? = nil, messages: Set<String>? = nil,
+                     sessionID: String? = nil, includeFirstRetainedAt: Bool = true, includeUnreadableScope: Bool = false) async throws -> Snapshot {
         if let trace, NativeAgentChatSessionID.normalizedPathComponent(trace) != trace {
             throw PersistenceCoreError.ioFailure("trace must name a turn id in the record.")
         }
-        let limit: Int? = since == nil && trace == nil ? rowLimit : nil
+        let limit: Int? = since == nil || messages != nil ? rowLimit : nil
         let calendar = TurnTracePersistLane.dayCalendar
         let from = since ?? (history || trace != nil ? nil : calendar.startOfDay(for: now))
         var through = now
-        if limit != nil {
+        if limit != nil && !throughNow {
             guard let dayEnd = calendar.dateInterval(of: .day, for: now)?.end else {
                 throw PersistenceCoreError.ioFailure("Could not resolve the record day containing \(now).")
             }
             through = dayEnd.addingTimeInterval(-0.001)
         }
-        var query = ExperienceStore.DetailQuery(subjects: trace.map { [$0] }, kinds: kinds, from: from, through: through, limit: limit,
+        let subjects = trace.map { [$0 == "unknown" ? "" : $0] }
+        var query = ExperienceStore.DetailQuery(subjects: subjects, kinds: kinds, from: from, through: through, limit: limit,
                                                 newestFirst: limit != nil)
         query.kindContains = kindContains
-        if let receipt { query.holding["$.payload.receipt.id"] = try JSONValue.string(receipt).serialize(pretty: false) }
-        if let message {
-            query.holding["$.payload.receipt.resultReceipt.message_facts.id"] = try JSONValue.string(message).serialize(pretty: false)
-        }
+        if let receipt { query.closingDispatchIDs = [receipt] }
+        query.dispatchMessageIDs = messages
         query.conversation = sessionID
+        query.includeUnreadableScope = includeUnreadableScope
         let read = try await lane.events(query)
         var firstRetainedAt: Date?
         if includeFirstRetainedAt {
@@ -65,15 +73,15 @@ public struct TurnTraceRecentReader: Sendable {
             firstRetainedAt = try await lane.events(firstQuery).events.first?.ts
         }
         let ordered = limit == nil ? read.events : Array(read.events.reversed())
-        let events = ordered.filter { marks.isEmpty || marks.contains($0.kind) || marks.contains($0.turnId) }
+        let events = marks.isEmpty ? ordered : ordered.filter { marks.contains($0.kind) || marks.contains($0.turnId) }
         return Snapshot(events: events, unreadable: read.unreadable,
                         limitReached: limit.map { read.events.count + read.unreadable >= $0 } ?? false,
                         firstRetainedAt: firstRetainedAt, lastSeq: read.lastSeq)
     }
 
-    @concurrent public func traceEvidence(now: Date = Date(), since: Date? = nil, kinds: [String]? = nil,
+    @concurrent public func traceEvidence(now: Date = Date(), kinds: [String]? = nil,
                                           includeFirstRetainedAt: Bool = true) async throws -> (rows: [JSONValue], turns: Snapshot) {
-        let turns = try await read(now: now, history: true, since: since, kinds: kinds, includeFirstRetainedAt: includeFirstRetainedAt)
+        let turns = try await read(now: now, history: true, kinds: kinds, includeFirstRetainedAt: includeFirstRetainedAt)
         var rows: [JSONValue] = []
         for event in turns.events {
             guard !event.diagnostic.isEmpty || ["llm.call", "provider.noReply", "tool.dispatch"].contains(event.kind) else { continue }
@@ -81,6 +89,7 @@ public struct TurnTraceRecentReader: Sendable {
                 throw PersistenceCoreError.ioFailure("The \(event.kind) detail has no object payload.")
             }
             if event.kind == "tool.dispatch", payload["phase"] != .string("end"), event.diagnostic.isEmpty { continue }
+            payload.removeValue(forKey: TurnTraceEvent.calledKey)
             payload["turnId"] = .string(event.turnId)
             let title: String
             if let value = event.diagnostic["title"]?.stringValue { title = value }

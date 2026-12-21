@@ -146,6 +146,18 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
             }
         }
 
+        public var words: String {
+            switch self {
+            case .pending: return "Still waiting for your answer."
+            case .running: return "Started. Still waiting for it to finish."
+            case .settled(let outcome): return outcome.summary
+            case .declined: return "Declined."
+            case .failed(let reason), .stopped(let reason): return reason
+            case .superseded: return "A newer card replaced this one."
+            case .unknown(let raw): return "This card is in a state this version does not know: \(raw)."
+            }
+        }
+
         public var isOpen: Bool {
             switch self {
             case .pending, .running: return true

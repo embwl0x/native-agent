@@ -43,6 +43,7 @@ public actor AgentACPClient {
         package let text: String
         package let ending: Ending
         package let continued: Bool
+        package var truncated = false
         package var prompt: String? = nil
         package var model: String? = nil
         package var completed: Bool { ending == .endTurn }
@@ -142,7 +143,7 @@ public actor AgentACPClient {
     private var textDropped = 0
 
     private func keep(_ chunk: String) {
-        guard textDropped == 0, text.utf8.count + chunk.utf8.count <= 1_048_576 else { textDropped += chunk.utf8.count; return }
+        guard textDropped == 0, text.utf8.count + chunk.utf8.count <= AgentLineProcess.lineLimit else { textDropped += chunk.utf8.count; return }
         text += chunk
     }
     private var keptText: String {
@@ -305,7 +306,7 @@ public actor AgentACPClient {
                 }
             }
             guard let message else {
-                return Reply(sessionID: id, text: keptText, ending: .readback, continued: continued, prompt: replayedPrompt)
+                return Reply(sessionID: id, text: keptText, ending: .readback, continued: continued, truncated: textDropped > 0, prompt: replayedPrompt)
             }
             text = ""; textDropped = 0
             prompting = true; delivered = true
@@ -315,7 +316,7 @@ public actor AgentACPClient {
                   let ending = Ending(peerReason: reason) else { throw Failure.invalidResponse }
             try Task.checkCancellation()
             return Reply(sessionID: id, text: keptText, ending: deniedPermission ? .permissionDenied : ending,
-                continued: continued, model: model)
+                continued: continued, truncated: textDropped > 0, model: model)
         } onCancel: { Task { await self.stopConnection(CancellationError()) } }
         deadlineGeneration += 1
         deadline?.cancel(); deadline = nil
@@ -377,7 +378,7 @@ public actor AgentACPClient {
                                 line.removeAll(keepingCapacity: true)
                                 await self?.receive(value)
                             } else {
-                                guard line.count < 1_048_576 else { throw Failure.tooLarge }
+                                guard line.count < AgentLineProcess.lineLimit else { throw Failure.tooLarge }
                                 line.append(byte)
                             }
                         }

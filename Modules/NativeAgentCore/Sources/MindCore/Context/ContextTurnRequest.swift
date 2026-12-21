@@ -2,16 +2,18 @@ import Foundation
 import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `ContextTurnRequest.swift` | Admitted context request inputs and query identity |
+// Blueprint: | `ContextTurnRequest.swift` | Admitted context with its original message, optional recall subject, semantic query and delivery keys |
 
 public struct ContextTurnRequest: Sendable, Equatable {
     public let surface: ContextSurface
     public let origin: ContextOriginClass
     public let userMessage: String
+    public let recallSubject: String?
     public let personaIDHint: String?
     public let sessionID: String?
     public let recentTurns: [String]
-    public let recentExchanges: [[String]]
+    public let deliveryKey: String?
+    public let recentDeliveryKeys: [[String]]
     public let activeTask: String?
     public let unresolvedQuestion: String?
     public let goal: String?
@@ -25,6 +27,7 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let postMandatoryCharacterReserve: Int
     public let userMemoryCore: [String]
     public let memoryRecallEnabled: Bool
+    public let livedRecallEnabled: Bool
     public let packetAtomExpandThresholdChars: Int
     public let memoryAtomRowLimit: Int?
     public let turnTime: Date
@@ -33,10 +36,12 @@ public struct ContextTurnRequest: Sendable, Equatable {
         surface: ContextSurface,
         origin: ContextOriginClass,
         userMessage: String,
+        recallSubject: String? = nil,
         personaIDHint: String? = nil,
         sessionID: String? = nil,
         recentTurns: [String] = [],
-        recentExchanges: [[String]] = [],
+        deliveryKey: String? = nil,
+        recentDeliveryKeys: [[String]] = [],
         activeTask: String? = nil,
         unresolvedQuestion: String? = nil,
         goal: String? = nil,
@@ -50,6 +55,7 @@ public struct ContextTurnRequest: Sendable, Equatable {
         postMandatoryCharacterReserve: Int = 0,
         userMemoryCore: [String],
         memoryRecallEnabled: Bool = true,
+        livedRecallEnabled: Bool = false,
         packetAtomExpandThresholdChars: Int = 0,
         memoryAtomRowLimit: Int? = nil,
         turnTime: Date
@@ -57,10 +63,12 @@ public struct ContextTurnRequest: Sendable, Equatable {
         self.surface = surface
         self.origin = origin
         self.userMessage = userMessage
+        self.recallSubject = recallSubject
         self.personaIDHint = personaIDHint
         self.sessionID = sessionID
         self.recentTurns = recentTurns
-        self.recentExchanges = recentExchanges
+        self.deliveryKey = deliveryKey
+        self.recentDeliveryKeys = recentDeliveryKeys
         self.activeTask = activeTask
         self.unresolvedQuestion = unresolvedQuestion
         self.goal = goal
@@ -77,6 +85,7 @@ public struct ContextTurnRequest: Sendable, Equatable {
         self.postMandatoryCharacterReserve = max(0, postMandatoryCharacterReserve)
         self.userMemoryCore = userMemoryCore
         self.memoryRecallEnabled = memoryRecallEnabled
+        self.livedRecallEnabled = livedRecallEnabled
         self.packetAtomExpandThresholdChars = max(0, packetAtomExpandThresholdChars)
         self.memoryAtomRowLimit = memoryAtomRowLimit.map { max(0, $0) }
         self.turnTime = turnTime

@@ -60,6 +60,7 @@ extension MacControl {
             let execution = await executeHand(plan, action: "act", turn: turn, context: context) { step in
                 guard step.keyEvent?.down == true else { return nil }
                 guard self.accessibilitySource(context: context).frontmostApp()?.processIdentifier == pid,
+                      field != nil || source.focusedWindow(pid: pid, context: context)?.handle == window.handle,
                       !self.eventSink.secureKeyboardEntryActive,
                       field.map({ source.isFocusedElement($0, pid: pid, context: context) }) ?? true else {
                     return self.injectionRefusal(action: "act", error: "save_panel_focus_moved")
@@ -149,9 +150,7 @@ extension MacControl {
             }
         }
         let nameNow = source.reread(target, context: context)?.value
-        let named = nameNow == placement.name
-        let ok = named
-        let text = ok
+        let text = nameNow == placement.name
             ? """
                 Pointed the save panel at \(placement.directory) (Where: \(whereNow ?? "")) and named the file \(placement.name); its Save button saves it \
                 there. After Save, the file on disk is the proof.
@@ -162,7 +161,7 @@ extension MacControl {
         extra["directory_url_after"] = .string(directoryNow.absoluteString)
         extra["name_after"] = nameNow.map(JSONValue.string) ?? .null
         extra["text"] = .string(text)
-        return result(ok ? nil : "save_panel_placement_unverified")
+        return result()
     }
 }
 

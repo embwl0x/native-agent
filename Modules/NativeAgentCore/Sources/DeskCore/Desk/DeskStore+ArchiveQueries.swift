@@ -148,6 +148,11 @@ extension DeskStore {
     private func inCurrentLife(_ saved: DeskState, life: String) -> DeskState {
         var state = saved
         for index in state.items.indices where !state.items[index].status.isTerminal {
+            if let ending = state.items[index].pursuit?.ending,
+               let step = saved.items.first(where: { $0.handle == ending.handle })?.step,
+               DataRootLife.life(of: step.lifeID) != life {
+                state.items[index].pursuit?.ending = nil
+            }
             var stopped = false
             if var record = state.items[index].continuation,
                ![.complete, .canceled].contains(record.state), DataRootLife.life(of: record.lifeID) != life {
@@ -216,7 +221,15 @@ extension DeskStore {
             && descendants(of: $0.handle, in: children).contains(where: { !$0.status.isTerminal }) }
     }
     public static func openAgentPursuitCount(in state: DeskState) -> Int {
-        state.items.filter { $0.origin == .agent && $0.kind == .project && !$0.status.isTerminal }.count
+        openAgentPursuits(in: state).count
+    }
+    static func openAgentPursuits(in state: DeskState) -> [DeskItem] {
+        state.items.filter { $0.origin == .agent && $0.kind == .project && !$0.status.isTerminal }
+    }
+    private static func pursuitCapRefusal(in state: DeskState) -> DeskError? {
+        let open = openAgentPursuits(in: state)
+        guard open.count >= maxOpenAgentPursuits else { return nil }
+        return .pursuitCapReached(open: open.map { "desk.\($0.alias) “\($0.title.count > 80 ? String($0.title.prefix(79)) + "…" : $0.title)”" })
     }
     static func validatePursuitInvariants(
         _ op: DeskOp,
@@ -241,10 +254,7 @@ extension DeskStore {
                 }
                 throw DeskError.pursuitFieldMissing(reason: reason)
             }
-            let open = openAgentPursuitCount(in: state)
-            if open >= maxOpenAgentPursuits {
-                throw DeskError.pursuitCapReached(openCount: open)
-            }
+            if let refusal = pursuitCapRefusal(in: state) { throw refusal }
         case let .reserveWorkAttempt(attemptId, lane, day, _):
             guard let item = state.items.first(where: { $0.handle == op.handle }),
                   !item.status.isTerminal, item.isPursuit == (lane == .pursuit) else {
@@ -288,10 +298,7 @@ extension DeskStore {
                   let item = state.items.first(where: { $0.handle == op.handle }),
                   item.origin == .agent, item.kind == .project,
                   item.status.isTerminal else { return }
-            let open = openAgentPursuitCount(in: state)
-            if open >= maxOpenAgentPursuits {
-                throw DeskError.pursuitCapReached(openCount: open)
-            }
+            if let refusal = pursuitCapRefusal(in: state) { throw refusal }
         default:
             break
         }

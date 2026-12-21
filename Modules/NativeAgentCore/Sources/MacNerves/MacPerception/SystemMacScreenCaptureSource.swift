@@ -5,7 +5,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import ScreenCaptureKit
-// Blueprint: | `SystemMacScreenCaptureSource.swift` | Bounded ScreenCaptureKit capture and callback settlement |
+// Blueprint: | `SystemMacScreenCaptureSource.swift` | Bounded ScreenCaptureKit capture and callback settlement; a window's picture includes the app's own pop-ups over it (lists, menus), as a person sees it |
 
 struct MacScreenCaptureValue<Value>: @unchecked Sendable {
     let value: Value
@@ -32,13 +32,55 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
         SystemPermissionPreflight.heldByThisProcess(.screenRecording)
     }
 
-    private static func windowImage(_ window: SCWindow, maxPixelWidth: Int? = nil, context: MacOperationContext) async throws -> MacScreenShot {
+    private static func popups(over window: SCWindow, among windows: [SCWindow]) -> [SCWindow] {
+        guard let pid = window.owningApplication?.processID, !windows.isEmpty else { return [] }
+        let near = window.frame.insetBy(dx: -8, dy: -8)
+        let order = SystemMacVisualObstructionProbe.windows().map(\.number)
+        guard let own = order.firstIndex(of: Int(window.windowID)) else { return [] }
+        return windows.filter { other in
+            guard other.windowID != window.windowID, other.isOnScreen, other.owningApplication?.processID == pid,
+                  other.frame.intersects(near), !PersonOnlyWindows.contains(number: Int(other.windowID)),
+                  let index = order.firstIndex(of: Int(other.windowID)), index < own else { return false }
+            return other.windowLayer > window.windowLayer || (other.title ?? "").isEmpty
+        }
+    }
+
+    private static func windowImage(_ window: SCWindow, among windows: [SCWindow], displays: [SCDisplay], maxPixelWidth: Int? = nil,
+                                    context: MacOperationContext) async throws -> MacScreenShot {
         try Task.checkCancellation()
         guard let owner = window.owningApplication else {
             throw MacScreenCaptureFailure.operationFailed("window capture", "The window's process identity is unavailable; read the app again.")
         }
         guard !PersonOnlyWindows.isOwnProcess(owner.processID) else {
             throw MacScreenCaptureFailure.operationFailed("window capture", "NativeAgent's own window is for the user only; use page.screenshot.")
+        }
+        let over = popups(over: window, among: windows)
+        if !over.isEmpty, let display = displays.first(where: { $0.frame.contains(CGPoint(x: window.frame.midX, y: window.frame.midY)) }) {
+            let union = over.reduce(window.frame) { $0.union($1.frame) }.intersection(display.frame)
+            let numbers = Set(([window] + over).map { Int($0.windowID) })
+            let capture = MacImageCapture(windows: SystemMacVisualObstructionProbe.windows().filter { numbers.contains($0.number) })
+            guard !union.isNull, capture.windows.contains(where: { $0.number == Int(window.windowID) && $0.pid == owner.processID
+                && MacAXWindowIdentity.rectsMatch($0.frame, MacAXFrame(x: window.frame.minX, y: window.frame.minY,
+                    w: window.frame.width, h: window.frame.height)) }) else {
+                throw MacScreenCaptureFailure.operationFailed("window capture", "The selected window changed before capture; read it again.")
+            }
+            let filter = SCContentFilter(display: display, including: [window] + over)
+            let configuration = SCStreamConfiguration()
+            configuration.sourceRect = CGRect(x: union.minX - display.frame.minX, y: union.minY - display.frame.minY,
+                                              width: union.width, height: union.height)
+            var scale = max(1, min(Double(filter.pointPixelScale), 4))
+            if let maxPixelWidth { scale = min(scale, Double(max(1, maxPixelWidth)) / max(1, union.width)) }
+            configuration.width = max(1, Int((union.width * scale).rounded()))
+            configuration.height = max(1, Int((union.height * scale).rounded()))
+            configuration.showsCursor = false
+            configuration.captureResolution = .best
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            let image: CGImage = try await macScreenCaptureWait(context: context) { receive in
+                SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration, completionHandler: receive)
+            }
+            try Task.checkCancellation()
+            return MacScreenShot(bounds: MacAXFrame(x: union.minX, y: union.minY, w: union.width, h: union.height),
+                pixelWidth: image.width, pixelHeight: image.height, cgImage: image, capture: capture)
         }
         let capture = MacImageCapture(windows: SystemMacVisualObstructionProbe.windows(including: window.windowID).filter {
             $0.number == Int(window.windowID)
@@ -112,7 +154,7 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
                     : "The requested window is not among the app's windows any more (closed or replaced); read the app again for its current window."))
             }
             operation = "SCScreenshotManager.captureImage"
-            return .success(try await Self.windowImage(window, context: context))
+            return .success(try await Self.windowImage(window, among: windows, displays: content.displays, context: context))
         } catch {
             return .failure(.operationFailed(operation, error.localizedDescription))
         }
@@ -137,7 +179,8 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
                     return .failure(.operationFailed("window selection",
                         "The requested window is absent or reserved for the user; read the app again for its current window."))
                 }
-                return .success(try await Self.windowImage(window, maxPixelWidth: maxPixelWidth, context: context))
+                return .success(try await Self.windowImage(window, among: [], displays: content.value.displays,
+                                                           maxPixelWidth: maxPixelWidth, context: context))
             } catch {
                 return .failure(.operationFailed("SCScreenshotManager.captureImage", error.localizedDescription))
             }
@@ -201,7 +244,7 @@ public struct SystemMacScreenCaptureSource: MacScreenCaptureSource {
         configuration.showsCursor = false
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
 
-        let capture = MacImageCapture(windows: SystemMacVisualObstructionProbe.windows())
+        let capture = MacImageCapture(windows: SystemMacVisualObstructionProbe.windows()).docking(MacDockItems.read(context: context))
         let image: CGImage
         do {
             image = try await macScreenCaptureWait(context: context) { receive in

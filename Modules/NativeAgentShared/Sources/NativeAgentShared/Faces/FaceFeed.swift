@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import Synchronization
-// Blueprint: | `FaceFeed.swift` | Finished values for faces (each slot a batch removes, or a full replacement leaves out, told to `removed`), replayable connection sinks and remote applied-frame barriers |
+// Blueprint: | `FaceFeed.swift` | Publish finished slots together, report slots removed or omitted by a full replacement to `removed`, replay to connection sinks and honor remote applied-frame barriers |
 
 public enum FaceKey: Hashable, Sendable, Codable {
     case transcript(session: String)
@@ -85,6 +85,15 @@ public actor FaceFeedSource {
         publish(value, at: key)
     }
 
+    public func post(_ values: [FaceKey: AnyFaceValue]) {
+        publish { change in
+            for (key, value) in values {
+                reads[key]?.write {}
+                stage(value, at: key, into: &change)
+            }
+        }
+    }
+
     public func read<Value: Sendable, Projection: FaceValue>(
         at key: FaceKey, _ load: @Sendable () async throws -> (Value, Projection)
     ) async rethrows -> Value {
@@ -95,14 +104,22 @@ public actor FaceFeedSource {
     }
 
     private func publish<Value: FaceValue>(_ value: Value, at key: FaceKey) {
-        let erased = AnyFaceValue(value)
-        if let previous = retained.values[key], previous.same(as: erased) { return }
-        let wasEmpty = pending.isEmpty
-        pending.values[key] = erased
+        publish { stage(AnyFaceValue(value), at: key, into: &$0) }
+    }
+
+    private func stage(_ value: AnyFaceValue, at key: FaceKey, into change: inout FaceBatch) {
+        if let previous = retained.values[key], previous.same(as: value) { return }
+        pending.values[key] = value
         pending.removals.remove(key)
-        retained.values[key] = erased
+        retained.values[key] = value
+        change.values[key] = value
+    }
+
+    private func publish(_ prepare: (inout FaceBatch) -> Void) {
+        let wasEmpty = pending.isEmpty
         var change = FaceBatch()
-        change.values[key] = erased
+        prepare(&change)
+        guard !change.isEmpty else { return }
         forward(change)
         if wasEmpty { signal.yield() }
     }
@@ -325,14 +342,40 @@ public final class FaceFeed {
         if let removed { gone.forEach(removed) }
     }
 
-    public func applyRemote(_ batch: FaceBatch) throws {
+    public func applyRemoteFrame(_ frame: [FaceBatch]) throws {
+        var pending: CountsFace?
+        func flushCounts() {
+            if let pending { slot(.counts).apply(AnyFaceValue(pending)) }
+            pending = nil
+        }
+        for batch in frame {
+            try advance(batch)
+            if batch.replacesAll || !batch.removals.isEmpty || !batch.barriers.isEmpty {
+                flushCounts()
+                apply(batch)
+            } else if let value = batch.values[.counts] {
+                guard let counts = value.base as? CountsFace else { throw FaceWireError.invalidFeedOrder }
+                if let previous = pending, previous.approvals != counts.approvals
+                    || previous.statuses.toastQueues != counts.statuses.toastQueues
+                    || previous.inbox.asking != counts.inbox.asking || previous.inbox.rows != counts.inbox.rows {
+                    flushCounts()
+                }
+                pending = counts
+                for (key, other) in batch.values where key != .counts { slot(key).apply(other) }
+            } else {
+                apply(batch)
+            }
+        }
+        flushCounts()
+    }
+
+    private func advance(_ batch: FaceBatch) throws {
         guard let epoch = batch.epoch else { throw FaceWireError.invalidFeedOrder }
         let (expected, overflow) = remoteSequence.addingReportingOverflow(1)
         guard !overflow, batch.sequence == expected,
               remoteEpoch == epoch || (remoteEpoch == nil && batch.replacesAll) else { throw FaceWireError.invalidFeedOrder }
         remoteEpoch = epoch
         remoteSequence = batch.sequence
-        apply(batch)
     }
 
     public func disconnect() {

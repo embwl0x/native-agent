@@ -15,7 +15,7 @@ extension SettingsActions {
         rows.append(defaultsBool(
             id: "personality.self_improvement", page: "settings",
             label: "Overnight revision", key: "selfImprovementEnabled", defaultOn: true,
-            note: "Overnight, I may revise a part of me that keeps failing, as a trial my record keeps or sets aside."
+            note: "Overnight, I may try revising a part that keeps failing or takes several rounds to do the same work."
         ).ownedByMind())
         rows.append(QuietSetting(
             id: "personality.dreams", page: "settings", label: "Dreams at night",

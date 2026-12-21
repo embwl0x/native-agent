@@ -10,6 +10,14 @@ actor ContactReturns {
 
     static func operation(once: String) -> String { "agent.return:" + once }
 
+    static func oweDelivery(_ happening: Happening, dataRoot: URL, error: any Error) async {
+        await RepairOwed.owe(dataRoot, id: happening.id, kind: .message,
+            evidence: [.init(source: "agents/conversations", id: String(happening.subject.dropFirst("conversation:".count)))],
+            operation: operation(once: happening.once), owner: "agents/conversations.json",
+            words: "Delivery news is still owed: " + error.localizedDescription,
+            lever: "Repair this send's named evidence, then publish its committed acceptance; do not resend the note.").value
+    }
+
     func confirm(_ happening: Happening, dataRoot: URL, deliveryReceipt: Bool = false) async throws -> Bool {
         guard let saved = try await ExperienceStore.at(dataRoot).experience(happening.id) else { return false }
         let expected = try routed(happening, dataRoot: dataRoot, deliveryReceipt: deliveryReceipt)
@@ -70,6 +78,7 @@ actor ContactReturns {
             try await settleReturn(expected, saved: saved, dataRoot: dataRoot, deliveryReceipt: deliveryReceipt)
             return true
         } catch {
+            if deliveryReceipt { await Self.oweDelivery(expected, dataRoot: dataRoot, error: error) }
             nativeLog("Contact return %@ is still owed: %@", expected.once, error.localizedDescription)
             return false
         }

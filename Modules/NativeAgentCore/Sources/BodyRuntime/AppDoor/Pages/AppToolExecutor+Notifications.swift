@@ -68,22 +68,28 @@ extension AppToolExecutor {
     }
 
     @MainActor
+    func namedChatPostDestination(_ input: [String: JSONValue]) throws -> String? {
+        guard let named = input["session_id"]?.stringValue, !named.isEmpty else { return nil }
+        let root = securityCenter.dataRoot
+        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: root.appendingPathComponent("chat/sessions.json"))
+        let kinds = SessionConversation(rows: rows)
+        guard rows.contains(where: { $0["id"]?.stringValue == named && $0["archived"] != .bool(true) }),
+              kinds.kind(named)?.isPersonConversation == true, !kinds.isHelper(named) else {
+            throw ToolFailureError("session_id names no open conversation with the user; chat.list lists them. Nothing was posted.",
+                argumentPath: "args.session_id", effects: .none)
+        }
+        return named
+    }
+
+    @MainActor
     func runChatPost(input: [String: JSONValue], turn: Turn) async throws -> JSONValue {
         let root = securityCenter.dataRoot
         guard !turn.id.isEmpty else {
             throw ChatOrchestrationError.underlying("chat.post requires a current turn. Nothing was posted.")
         }
         let destination: String
-        if let named = input["session_id"]?.stringValue, !named.isEmpty {
-            let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: root.appendingPathComponent("chat/sessions.json"))
-            let kinds = SessionConversation(rows: rows)
-            guard rows.contains(where: { $0["id"]?.stringValue == named && $0["archived"] != .bool(true) }),
-                  kinds.kind(named)?.isPersonConversation == true, !kinds.isHelper(named) else {
-                throw ToolFailureError("session_id names no open conversation with the user; chat.list lists them. Nothing was posted.",
-                    argumentPath: "args.session_id", effects: .none)
-            }
-            destination = named
-        } else { destination = try await Self.personConversation(dataRoot: root) }
+        if let named = try namedChatPostDestination(input) { destination = named }
+        else { destination = try await Self.personConversation(dataRoot: root) }
         let message = input["message"]?.scalarText ?? ""
         var carried: [MultimodalAttachment] = []
         if input["image"]?.trimmedString != nil || input["path"]?.trimmedString != nil {

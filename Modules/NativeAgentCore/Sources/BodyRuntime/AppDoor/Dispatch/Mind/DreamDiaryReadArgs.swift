@@ -6,7 +6,7 @@ import SenseCore
 
 struct DreamDiaryReadArgs: DoorArgs {
     static let dateField = DoorFieldDescriptor.string("date", """
-        One night, as a local date word or YYYY-MM-DD, including archives. Entry text is capped at 20,000 characters; reports truncation. Omit for the \
+        One night, as a local date word or YYYY-MM-DD, including rested dreams. Entry text is capped at 20,000 characters; reports truncation. Omit for the \
         index.
         """, format: "date")
     static let queryField = DoorFieldDescriptor.string("query", """

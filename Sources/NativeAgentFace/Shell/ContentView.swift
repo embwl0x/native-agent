@@ -23,12 +23,11 @@ struct ContentView: View {
     @State private var firstRunReadError: String?
     @State private var showCommandPalette = false
     @State private var navigationMountID: UUID?
-    @State private var shownBodyToasts: Set<UUID> = []
     @State private var chatShortcut: ChatSlashPage?
     @State private var simplePane: SimpleShellView.Pane = .agent
     @State private var agentRoom = "home"
     @State private var tourID = UUID()
-    @State private var surfacePages: [ShellSurface: ShellRailRow] = [:]
+    @State private var reach = ShellReach()
 
     private var ownPageID: String? {
         selectionRaw.hasPrefix(SurfaceLayout.pagePrefix) ? String(selectionRaw.dropFirst(SurfaceLayout.pagePrefix.count)) : nil
@@ -62,6 +61,7 @@ struct ContentView: View {
     var body: some View {
         let windowAction = appModel.windowActions.first
         FacePreferences(keys: ["nativeagent.showTour", SimpleViewMode.key, WorkPaneSnapshot.Preferences.sidebarsHiddenKey], showsLoading: true) { preferenceContent }
+            .background(ShellFocusKeeper())
             .onChange(of: viewModeRaw) { old, new in
                 if new == SimpleViewMode.simple, !old.isEmpty, old != new { selectSidebarItem(.chat) }
             }
@@ -91,12 +91,12 @@ struct ContentView: View {
     private var preferenceContent: some View {
         let tourPresented = showTour && appModel.shellLayout?.value != nil
         let connectorPresented = showsSimpleView && isShowingChat && CardControls.shared.connectorSheet != nil
-        return ZStack {
+        return ShellRoom {
             Group {
             if let failure = appModel.settingsViewModeIssue {
                 VStack(spacing: NativeAgentSpacing.lg) {
                     Text("View unavailable").font(ShellType.title)
-                    Text(failure).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
+                    Text(failure).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
                     HStack {
                         Button("Choose Simple") { viewModeRaw = SimpleViewMode.simple }
                         Button("Choose Advanced") { viewModeRaw = SimpleViewMode.advanced }
@@ -107,7 +107,7 @@ struct ContentView: View {
                 }.padding(NativeAgentSpacing.xl)
             } else if showsSimpleView {
                 SimpleShellView(pane: $simplePane, shown: shownRow, choose: { chooseSurface($0, pages: $1) }, select: { selectRow($0) })
-                    .environment(\.chatPageIsVisible, !showFirstRunOnboarding)
+                    .faceStage(\.chatStage, shown: !showFirstRunOnboarding)
                     .task(id: selectionRaw) { await refreshShownPage() }
             } else if showsAgentView {
                 AgentScreenView(room: $agentRoom)
@@ -118,14 +118,13 @@ struct ContentView: View {
                 .navigationTitle("NativeAgent")
                 }
             } detail: {
-                ZStack {
+                ShellRoom {
                 ChatView()
-                    .environment(\.chatPageIsVisible, isShowingChat && !showFirstRunOnboarding)
+                    .faceStage(\.chatStage, shown: isShowingChat && !showFirstRunOnboarding)
                     .animation(isShowingChat ? NativeAgentMotion.crossfade : nil) {
                         $0.opacity(isShowingChat ? 1 : 0)
                     }
                     .allowsHitTesting(isShowingChat)
-                    .disabled(!isShowingChat)
                     .accessibilityHidden(!isShowingChat)
                     .accessibilityElement(children: isShowingChat ? .contain : .ignore)
 
@@ -135,11 +134,13 @@ struct ContentView: View {
             }
             }
             }
+            .environment(\.shellReach, reach)
             .viewModeSwitch(visible: !connectorPresented)
             .disabled(tourPresented)
             .accessibilityHidden(tourPresented || showFirstRunOnboarding)
             .onChange(of: shownRow, initial: true) {
-                surfacePages[shownSurface] = shownRow
+                reach.last[shownSurface] = shownRow
+                reach.landed(shownRow)
                 ApplicationLifetime.shared.sceneShown()
             }
 
@@ -188,18 +189,8 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .top) {
-            NoticeLane(centers: [appModel.systemToasts])
+            BodyNoticeLane()
                 .padding(.top, NativeAgentSpacing.md)
-        }
-        .onChange(of: appModel.face.slot(.counts).select("toastQueues", as: CountsFace.self) {
-            $0?.statuses.toastQueues.values.flatMap { $0 }
-        }, initial: true) { _, toasts in
-            guard let toasts else { return }
-            for id in shownBodyToasts.subtracting(toasts.map(\.id)) { appModel.systemToasts.dismiss(id) }
-            for toast in toasts where !shownBodyToasts.contains(toast.id) {
-                appModel.systemToasts.push(SystemToast(kind: toast.kind, text: toast.text, autoDismissAfter: nil, id: toast.id, createdAt: toast.createdAt))
-            }
-            shownBodyToasts = Set(toasts.map(\.id))
         }
         .onAppear {
             guard navigationMountID == nil else { return }
@@ -273,7 +264,7 @@ struct ContentView: View {
                     await appModel.reloadPersonality()
                     _ = await appModel.refreshForSidebarItem(.chat)
                     if let message = await appModel.maybeSendFirstRunGreeting() {
-                        appModel.statusText = "Onboarding finished, but \(message)."
+                        appModel.systemToasts.push(error: "Setup finished, but \(message).")
                     }
                     onboardingFinished = true
                 }
@@ -297,7 +288,7 @@ struct ContentView: View {
             CommandPaletteView(isPresented: $showCommandPalette)
         }
         .onMessage(OpenCommandPaletteRequest.self) { _ in
-            guard !DeskWindowPresentation.shared.hasMountedEditor else { return }
+            guard !HUDController.shared.isOn, !DeskWindowPresentation.shared.hasMountedEditor else { return }
             showCommandPalette = true
         }
         .onMessage(SkillBuildRequest.self) { message in
@@ -317,6 +308,7 @@ struct ContentView: View {
             if appModel.chatDraft(for: appModel.activeChatSessionId).isEmpty {
                 appModel.injectChatDraft(draft, sessionId: appModel.activeChatSessionId)
             }
+            HUDController.shared.showChat(focus: true)
         }
     }
 
@@ -327,7 +319,8 @@ struct ContentView: View {
 
     private func refreshShownPage() async {
         appModel.faceRefreshIssue = nil
-        await appModel.refreshPlace(activeContentItem)
+        let model = appModel, item = activeContentItem
+        await model.refreshPlace(item)
     }
 
     private func windowIssue(_ text: String, dismiss: @escaping () -> Void) -> some View {
@@ -426,12 +419,17 @@ struct ContentView: View {
     }
 
     private func chooseSurface(_ surface: ShellSurface, pages: [ShellRailRow]) {
-        ApplicationLifetime.shared.personChose()
-        if let page = surface.opening(pages, last: surfacePages[surface]) { selectRow(page) }
+        if let page = reach.opening(surface, pages: pages) { selectRow(page) }
+        else { ApplicationLifetime.shared.personChose() }
     }
 
     private func selectRow(_ row: ShellRailRow) {
-        ApplicationLifetime.shared.personChose()
+        let page: String? = switch row {
+        case .item(let item): SidebarItem.doorPage(item)
+        case .page(let id): id
+        case .divider: nil
+        }
+        ApplicationLifetime.shared.personChose(page: page, byPerson: NativePersonInput.currentActivation)
         switch row {
         case .item(let item): selectSidebarItem(item)
         case .page(let page): selectionRaw = SurfaceLayout.pagePrefix + page

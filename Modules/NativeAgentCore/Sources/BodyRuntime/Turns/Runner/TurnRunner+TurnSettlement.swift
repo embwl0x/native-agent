@@ -7,7 +7,7 @@ import MindCore
 import ProviderRouting
 import MacNerves
 import NativeAgentShared
-// Blueprint: | `TurnRunner+TurnSettlement.swift` | One joined settlement stamps answer births, including silence, and preserves terminal evidence |
+// Blueprint: | `TurnRunner+TurnSettlement.swift` | Record saved answers and inline helper returns, stamp answer births including silence and preserve terminal evidence |
 
 extension TurnRunner {
     static func transcriptRef(_ session: String, _ messageID: String) -> Experience.Ref {
@@ -21,12 +21,14 @@ extension TurnRunner {
 
     static func recordAnswer(runID: String, heardID: String, evidence: Experience.Ref?, state: TurnEngineResult.TerminalState,
                              dataRoot: URL, words: String, attachments: [MultimodalAttachment], steeredBy: [String]?,
-                             conversation: (session: String, turn: String)? = nil, silence: String? = nil) async {
+                             conversation: (session: String, turn: String)? = nil, silence: String? = nil,
+                             lifeReading: Experience.LifeReading? = nil) async {
         let id = Experience.answer(run: runID)
         let answerEvidence = silence.map { Experience.Ref(source: "silence", id: $0) } ?? evidence
         var answer = Experience(id: id, kind: .answer, cause: [heardID], evidence: answerEvidence.map { [$0] } ?? [],
             face: silence == nil ? face(words, attachments) : nil,
             addressedTo: silence == nil ? conversation.map { ["conversation:" + $0.session] } ?? [] : [], steeredBy: steeredBy)
+        answer.lifeReading = lifeReading
         if silence != nil {
             if let conversation { answer.evidence.append(.init(source: "conversation", id: conversation.session)) }
             answer.outcome = .init(domain: "turn", status: state.rawValue)
@@ -71,9 +73,12 @@ extension TurnRunner {
 
     private static func expansions(_ receipt: JSONValue, tool: String, input: [String: JSONValue]) -> Int {
         let fields = receipt.objectValue ?? [:]
+        let scripted = (fields["calls"]?.arrayValue ?? []).count {
+            $0.objectValue?["call"]?.stringValue == "context.expand" && $0.objectValue?["status"]?.stringValue == "ok"
+        }
         if tool == "app", let receipts = fields["receipts"]?.arrayValue {
             let steps = input["actions"]?.arrayValue ?? []
-            return receipts.reduce(0) { count, child in
+            return receipts.reduce(scripted) { count, child in
                 guard case .int(let n)? = child.objectValue?["step"], n > 0, n <= steps.count else {
                     return count + expansions(child, tool: tool, input: [:])
                 }
@@ -81,7 +86,7 @@ extension TurnRunner {
             }
         }
         let action = tool == "app" ? (fields["action"] ?? input["action"])?.stringValue : ToolNameAliases.appAction(tool, input: input)
-        return action == "context.expand" && ChatToolOutcome.outputLooksSuccessful(receipt, verdict: ToolResult(receipt).outcome) ? 1 : 0
+        return scripted + (action == "context.expand" && ChatToolOutcome.outputLooksSuccessful(receipt, verdict: ToolResult(receipt).outcome) ? 1 : 0)
     }
 
     func metacognitiveTerminalEvent(
@@ -92,18 +97,18 @@ extension TurnRunner {
         result: TurnEngineResult,
         turn: Turn
     ) -> TurnTraceEvent {
-        let failed = result.toolDispatches.filter {
-            let reply = ToolResult($0.result)
-            return !ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome)
-                && !ChatToolOutcome.isToolHandBack($0.result)
-                && reply.outcome != .cancelled
-                && !ChatToolOutcome.isWaitingOnPerson(reply.payload, verdict: reply.outcome)
-        }.count
-        let expansions = result.toolDispatches.reduce(0) { $0 + Self.expansions($1.result, tool: $1.name, input: $1.input) }
-        let discovery = result.toolDispatches.filter {
-            let reply = ToolResult($0.result)
-            return $0.name == "app" && $0.input["find"] != nil && $0.input["action"] == nil
-                && reply.outcome != .cancelled
+        var failed = 0, expansions = 0, discovery = 0
+        for dispatch in result.toolDispatches {
+            let reply = ToolResult(dispatch.result)
+            if !ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome),
+               !ChatToolOutcome.isToolHandBack(dispatch.result), reply.outcome != .cancelled,
+               !ChatToolOutcome.isWaitingOnPerson(reply.payload, verdict: reply.outcome) {
+                failed += 1
+            }
+            expansions += Self.expansions(dispatch.result, tool: dispatch.name, input: dispatch.input)
+            if dispatch.name == "app", dispatch.input["find"] != nil, dispatch.input["action"] == nil, reply.outcome != .cancelled {
+                discovery += 1
+            }
         }
         let terminalReason = result.resolvedTerminalReason(dataRoot: dataRoot)
         var payload: [String: JSONValue] = [
@@ -115,7 +120,7 @@ extension TurnRunner {
             "turnElapsedMs": .int(Int64(max(0, result.elapsedMs))),
             "recalledMemoryCount": .int(Int64(result.recalledIds.count)),
             "toolDispatchCount": .int(Int64(result.toolDispatches.count)),
-            "discoveryToolDispatchCount": .int(Int64(discovery.count)),
+            "discoveryToolDispatchCount": .int(Int64(discovery)),
             "failedToolSlotCount": .int(Int64(failed)),
             "contextExpansionCount": .int(Int64(expansions)),
         ]
@@ -255,7 +260,7 @@ extension TurnRunner {
             }
             try await settleStructuredTerminal(state.terminal, replySettlement: settled.map { _ in state.savedReply },
                 stopReadFailure: stopReadFailure, heardID: heardID, sessionId: resolvedSession, runId: runId,
-                turn: turn, response: response)
+                turn: turn.with(\.observation, observation), response: response)
         } catch {
             nativeLog("Turn terminal could not be saved; checkpoint retained: %@", String(describing: error))
             await noticeSink("turn_settlement_failed", "Couldn't save this turn's final record.")
@@ -371,12 +376,15 @@ extension TurnRunner {
                 messageId: answerID,
                 turn: turn)
             state.savedReply = transcriptRow.text
+            if response.terminalState == .completed, !reply.isEmpty, transcriptRow.mechanicalRow == nil, turn.origin?.authored != .agent {
+                BotRunConversation.answered(result.toolDispatches, in: resolvedSession, dataRoot: dataRoot)
+            }
         }
         let answerRef = Self.transcriptRef(resolvedSession, answerID)
         let answerState = result.resolvedTerminalReason(dataRoot: dataRoot).state
         await Self.recordAnswer(runID: runId, heardID: heardID, evidence: answerRef, state: answerState,
             dataRoot: dataRoot, words: transcriptRow.text, attachments: generatedAttachments, steeredBy: turn.steeringStamp(),
-            conversation: (resolvedSession, boundTurnId), silence: silence)
+            conversation: (resolvedSession, boundTurnId), silence: silence, lifeReading: result.lifeReading)
         if let silence {
             guard try Self.silentTurn(dataRoot: dataRoot, sessionId: resolvedSession, runId: runId,
                                      turnId: boundTurnId) == silence else {
@@ -462,7 +470,8 @@ extension TurnRunner {
         response.statusDetail = turn.execution?.statusDetail(response.statusDetail)
         if let stopReadFailure { response.statusDetail = stopReadFailure }
         self.liveTurns?.emit(sessionId: resolvedSession, surface: surface, runId: runId,
-            cancelled ? .cancelled : .failed(ProviderFailure.report(error)?.userDescription ?? "The reply could not be completed."),
+            cancelled ? .cancelled : .failed(ProviderFailure.report(error)?.userDescription
+                ?? (error as? TurnEngineError)?.beforeWork ?? "The reply could not be completed."),
             savedPartial: saved)
         return StructuredChatExecution(response: response, turn: .failure(error))
     }

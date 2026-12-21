@@ -90,7 +90,7 @@ import SwiftUI
         let hud = HUDController.shared
         if hud.isOn {
             let own = HUDPane.own(request.page.map { HUDController.keptPrefix + $0 } ?? PageFaceKey.pane(request.session ?? "", request.pane ?? ""))
-            let paged = request.page != nil && hud.page == .place(.page(request.page ?? ""))
+            let paged = request.page != nil && (hud.peek ?? hud.page) == .place(.page(request.page ?? ""))
             guard let panel = hud.visiblePanels.first(where: { $0.pane == own || paged && $0.pane == .page }) else { return nil }
             let glass = (HUDMotion.destination(panel) ?? panel.paneFrame).insetBy(dx: HUDPanel.margin, dy: HUDPanel.margin)
             return ("hud", Double(glass.width), Double(glass.height))
@@ -136,6 +136,7 @@ import SwiftUI
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.quietOffscreenRead, true)
                 .environment(\.faceHoldsDocuments, false)
+                .environment(\.faceDrawnOnce, true)
                 .macFaceStyle()
                 .transaction { $0.animation = nil }
                 .environment(\.appearsActive, true)

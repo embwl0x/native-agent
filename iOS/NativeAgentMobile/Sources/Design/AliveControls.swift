@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 import NativeAgentShared
 import UIKit
-// Blueprint: | `AliveControls.swift` | Status lights, search, glass controls and haze swatches |
+// Blueprint: | `AliveControls.swift` | The presence dot, the prominent button (text fill, room ink, the Mac's law), search, status notes and their worded action, the glass plate and the page's control tint (the text ink, never the haze), and the haze setting |
 
 struct AliveStatusDot: View {
     enum State { case here, working, waiting, away }
@@ -12,11 +12,11 @@ struct AliveStatusDot: View {
 
     var body: some View {
         let color: Color = state == .away
-            ? AlivePalette.secondary.opacity(0.6)
+            ? AlivePalette.tertiary
             : HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: false)
         Circle()
             .fill(color)
-            .frame(width: 12, height: 12)
+            .frame(width: AliveMetrics.dot, height: AliveMetrics.dot)
             .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
             .shadow(color: color.opacity(state == .away ? 0 : 0.7), radius: state == .here ? 4 : 7)
             .accessibilityHidden(true)
@@ -25,7 +25,35 @@ struct AliveStatusDot: View {
 
 extension View {
     func alivePrimaryButton() -> some View {
-        buttonStyle(.borderedProminent).buttonBorderShape(.capsule).hazeTinted(labelled: true)
+        buttonStyle(AliveProminentButtonStyle())
+    }
+}
+
+struct AliveProminentButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        AliveProminentButtonBody(configuration: configuration)
+    }
+}
+
+private struct AliveProminentButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let pressed = isEnabled && configuration.isPressed
+        configuration.label
+            .font(.body.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(isEnabled ? AlivePalette.room : AlivePalette.secondary)
+            .padding(.horizontal, NativeAgentSpacing.lg)
+            .padding(.vertical, NativeAgentSpacing.sm)
+            .frame(minHeight: NativeAgentMobileTheme.Layout.controlHeight + NativeAgentSpacing.xs)
+            .background(isEnabled ? AlivePalette.text : AlivePalette.softFill, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(pressed ? 0.8 : 1)
+            .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
+            .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: pressed)
     }
 }
 
@@ -34,7 +62,7 @@ struct AliveSearchField: View {
     @Binding var text: String
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: NativeAgentSpacing.sm) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(AlivePalette.secondary)
                 .accessibilityHidden(true)
@@ -53,8 +81,8 @@ struct AliveSearchField: View {
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 18)
-        .frame(minHeight: 50)
+        .padding(.horizontal, AliveMetrics.rowInsetH)
+        .frame(minHeight: NativeAgentMobileTheme.Layout.controlHeight + NativeAgentSpacing.xs)
         .aliveGlass(in: Capsule(), interactive: true)
     }
 }
@@ -67,7 +95,7 @@ struct AliveStatusNote: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
             Image(systemName: systemImage).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(text).fixedSize(horizontal: false, vertical: true)
@@ -78,7 +106,7 @@ struct AliveStatusNote: View {
         }
         .font(.footnote)
         .foregroundStyle(AlivePalette.secondary)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, NativeAgentSpacing.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -92,9 +120,8 @@ struct AliveNoteAction: View {
         Button(title, action: action)
             .font(.footnote.weight(.semibold))
             .buttonStyle(.plain)
-            .foregroundStyle(.tint)
-            .hazeTinted()
-            .frame(minHeight: 44)
+            .foregroundStyle(AlivePalette.text)
+            .frame(minHeight: NativeAgentMobileTheme.Layout.controlHeight)
             .contentShape(Rectangle())
             .accessibilityHint(hint ?? "")
     }
@@ -110,7 +137,7 @@ extension View {
         toolbar(removing: .title)
     }
 
-    func hazeTinted(labelled: Bool = false) -> some View { modifier(HazeControlTint(labelled: labelled)) }
+    func aliveTint() -> some View { tint(AlivePalette.text) }
 }
 
 private struct AliveGlass<S: Shape>: ViewModifier {
@@ -122,8 +149,8 @@ private struct AliveGlass<S: Shape>: ViewModifier {
     func body(content: Content) -> some View {
         if reduceTransparency {
             content
-                .background(tint ?? NativeAgentMobileTheme.Colors.navigationGlass, in: shape)
-                .overlay(shape.stroke(NativeAgentMobileTheme.Colors.hairline, lineWidth: 1))
+                .background(tint ?? AlivePalette.solidSurface, in: shape)
+                .overlay(shape.stroke(AlivePalette.hairline, lineWidth: NativeAgentMobileTheme.Layout.hairline))
         } else {
             content.glassEffect(glass, in: shape)
         }
@@ -133,16 +160,6 @@ private struct AliveGlass<S: Shape>: ViewModifier {
         var glass = NativeAgentMobileTheme.plateGlass
         if let tint { glass = glass.tint(tint) }
         return interactive ? glass.interactive() : glass
-    }
-}
-
-private struct HazeControlTint: ViewModifier {
-    let labelled: Bool
-    @AppStorage(HazeColor.key) private var colorRaw = HazeColor.defaultValue.rawValue
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        content.tint(HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: labelled))
     }
 }
 

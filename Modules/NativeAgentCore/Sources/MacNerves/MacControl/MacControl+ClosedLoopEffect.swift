@@ -100,7 +100,7 @@ extension MacControl {
             scrollAmount: loop.scrollAmount,
             background: loop.background,
             keystrokes: loop.body["keystrokes"] == .bool(true)
-        , turn: turn, context: context) }
+        , turn: turn, context: context.with(\.sightedHandWindow, loop.frame.windowIdentity)) }
         if context.driver != nil {
             let end = handInputCounts(context: context)
             performed?.extra["posted_events"] = .int(Int64(end.posted - start.posted))
@@ -236,13 +236,17 @@ extension MacControl {
             }
             loop.settledTarget = self.accessibilityActSource(context: context).reread(performed.target, context: context)
             if let after = loop.after {
-                let value = self.observedDeedText(loop)
-                loop.settledText = value
-                let intrinsic = MacActClosedLoop.verify(declaration, value: value,
+                let deed = self.observedDeedText(loop, context: context)
+                let intrinsic = MacActClosedLoop.verify(declaration, value: deed?.shown == true ? deed?.value : nil,
                     valueBefore: performed.textBeforeWrite ?? textBeforeInput, redactingText: true)
-                let condition = MacActClosedLoop.verify(.textDigest(after), value: value)
+                let focused = loop.body["after"]?.objectValue?["target"] == nil && context.textRestore == nil
+                let reading = focused ? self.focusedActText(loop, acted: deed, context: context) : deed
+                let location = focused ? "keyboard focus" : "handle \(loop.handle)"
+                let condition = MacActClosedLoop.verify(.textDigest(after, location: location), value: reading?.value,
+                    redactingText: reading?.shown == false)
+                loop.settledText = reading.flatMap { $0.shown || condition.status == "acted" ? $0.value : nil }
                 loop.afterVerdict = condition
-                loop.settledVerdict = condition.status == "acted" ? intrinsic : condition
+                loop.settledVerdict = intrinsic.status == "acted_mismatch" ? intrinsic : condition
                 return loop.settledVerdict.status == "acted"
                     || (condition.status == "acted_mismatch" && intrinsic.status == "acted")
             }
@@ -258,27 +262,111 @@ extension MacControl {
         node.attributes.role == "AXTextField" && textIsReadable(value, at: node, in: nodes)
     }
 
-    static func textIsReadable(_ value: String, at node: MacAXNode, in nodes: [MacAXNode]) -> Bool {
+    static func textIsReadable(_ value: String, at node: MacAXNode, in nodes: [MacAXNode], valueChars: Int = MacAXLimits.hardValueChars) -> Bool {
+        !node.attributes.labelUnreadable && valueIsVisible(value, at: node, in: nodes, valueChars: valueChars)
+    }
+
+    static func descriptionOnlyGap(_ attributes: MacAXAttributes) -> Bool {
+        !attributes.attributeGaps.isEmpty && attributes.attributeGaps.allSatisfy { $0.hasPrefix("AXDescription:") }
+    }
+
+    static func declaredText(_ value: String, at node: MacAXNode, in nodes: [MacAXNode], native: MacAXNativeElementIdentity?,
+                             valueChars: Int = .max, context: MacOperationContext) -> (value: String, shown: Bool)? {
+        if valueIsVisible(value, at: node, in: nodes, valueChars: valueChars) { return (value, true) }
         let attributes = node.attributes
-        guard !attributes.labelUnreadable,
-              !attributes.attributeGaps.contains(where: { $0.hasPrefix("AXValue:") }),
-              !MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole, label: attributes.title, value: value) else { return false }
-        let candidate = MacAXNode(attributes: MacAXAttributes(role: attributes.role, subrole: attributes.subrole,
-            title: attributes.title, value: value, frame: attributes.frame, attributeGaps: attributes.attributeGaps), path: node.path)
         let captions = MacScreenViewTextRedaction.nodeSecretContext(nodes)
-        let redacted = MacScreenViewTextRedaction.redactedNodeFields(candidate, context: captions)
-        guard case .string(let visible)? = redacted["value"] else { return false }
+        guard let native, context.textRestore == nil, descriptionOnlyGap(attributes),
+              valueIsVisible(value, at: node, in: nodes, valueChars: valueChars, despiteDescription: true),
+              !MacScreenViewTextRedaction.enclosingKinds(forNodeAt: attributes.frame, path: node.path, among: captions.enclosingCaptions).any,
+              !captions.secretLabelFrames.contains(where: { label in
+                  attributes.frame.map { label != $0 && MacScreenViewTextRedaction.labelDistance(label, forValueAt: $0,
+                      proximity: MacScreenViewTextRedaction.proximityPoints) != nil } ?? true
+              }),
+              MacAXExecutionLane.sync({ MacAXAttributeRead.labelNamesNoSecret(native.element, role: attributes.role,
+                  frame: attributes.frame, context: context) }) else { return nil }
+        return (value, false)
+    }
+
+    private static func valueIsVisible(_ value: String, at node: MacAXNode, in nodes: [MacAXNode], valueChars: Int,
+                                       despiteDescription: Bool = false) -> Bool {
+        let attributes = node.attributes
+        guard !attributes.attributeGaps.contains(where: { $0.hasPrefix("AXValue:") }),
+              !MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole, label: attributes.title, value: value) else { return false }
+        let gaps = despiteDescription ? attributes.attributeGaps.filter { !$0.hasPrefix("AXDescription:") } : attributes.attributeGaps
+        let candidate = MacAXNode(attributes: MacAXAttributes(role: attributes.role, subrole: attributes.subrole,
+            title: attributes.title, value: value, frame: attributes.frame, attributeGaps: gaps), path: node.path)
+        let captions = MacScreenViewTextRedaction.nodeSecretContext(nodes)
+        let redacted = MacScreenViewTextRedaction.redactedNodeFields(candidate, valueChars: valueChars, context: captions)
+        guard case .string(let visible)? = redacted["value"] else { return value.isEmpty && redacted["value"] == nil }
         return visible.utf8.elementsEqual(value.utf8)
     }
 
-    private func observedDeedText(_ loop: MacClosedLoopAct) -> String? {
+    static func readableEditor(_ native: MacAXNativeElementIdentity, role: String, context: MacOperationContext) -> Bool {
+        MacAXExecutionLane.sync {
+            guard MacActClosedLoop.canType(role: role),
+                  (try? MacAXAttributeRead.checkedText(native.element, kAXRoleAttribute, context: context)) == role,
+                  let subrole = try? MacAXAttributeRead.checkedText(native.element, kAXSubroleAttribute, context: context) else { return false }
+            return !MacActClosedLoop.isSecureField(role: role, subrole: subrole)
+        }
+    }
+
+    static func editorText(_ node: MacAXNode, in nodes: [MacAXNode], native: MacAXNativeElementIdentity,
+                           field: MacLookAffordance?, confirming insertion: String? = nil,
+                           context: MacOperationContext) -> (value: String, shown: Bool)? {
+        let attributes = node.attributes
+        guard MacActClosedLoop.canType(role: attributes.role),
+              field?.secret != true, !MacLookFrame.withheld(field?.valueJSON), !MacLookFrame.withheld(field?.labelJSON),
+              !attributes.attributeGaps.contains(where: { $0.hasPrefix("AXSubrole:") || $0.hasPrefix("AXValue:") }),
+              !MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole, label: attributes.title) else { return nil }
+        let value = attributes.value ?? MacAXExecutionLane.sync { () -> String? in
+            guard readableEditor(native, role: attributes.role, context: context) else { return nil }
+            return MacAXAttributeRead.copyRaw(native.element, kAXValueAttribute, context: context) as? String
+        }
+        guard let value else { return nil }
+        if let insertion, !value.utf8.elementsEqual(insertion.utf8) { return nil }
+        if attributes.labelUnreadable {
+            guard let field, field.labelSource == "unreadable" else { return nil }
+            let shown: String
+            switch field.valueJSON {
+            case .string(let text)?: shown = text
+            case nil where value.isEmpty: shown = ""
+            default: return nil
+            }
+            guard shown.utf8.elementsEqual(value.utf8),
+                  !attributes.attributeGaps.contains(where: { $0.hasPrefix("AXTitle:") || $0.hasPrefix("caption read:") }),
+                  !MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole, label: attributes.title, value: shown) else { return nil }
+            if insertion != nil { return (shown, true) }
+        }
+        return declaredText(value, at: node, in: nodes, native: native, context: context)
+    }
+
+    private func focusedActText(_ loop: MacClosedLoopAct, acted: (value: String, shown: Bool)?,
+                                context: MacOperationContext) -> (value: String, shown: Bool)? {
+        guard accessibilitySource(context: context).frontmostApp()?.processIdentifier == loop.framePid,
+              let read = loop.read, let focus = loop.postEffect?.percept.focus,
+              let node = read.snapshot.nodes.first(where: { $0.path == focus.path }),
+              MacActClosedLoop.canType(role: focus.role), !MacLookFrame.withheld(focus.labelJSON),
+              let source = accessibilitySource(context: context) as? SystemMacAXElementSource,
+              let element = node.element.flatMap(source.element),
+              let current = MacAXWindowIdentity.Focus.read(pid: loop.framePid, context: context),
+              let native = current.element, current.window == loop.actWindow.identity.nativeWindow,
+              native == MacAXNativeElementIdentity(element: element) else { return nil }
+        if focus.path == loop.live.path { return acted }
+        let field = loop.postEffect?.percept.affordances.first { $0.path == focus.path }
+        return Self.editorText(node, in: read.snapshot.nodes, native: native, field: field, context: context)
+    }
+
+    private func observedDeedText(_ loop: MacClosedLoopAct, context: MacOperationContext) -> (value: String, shown: Bool)? {
         guard let nodes = loop.read?.snapshot.nodes, let percept = loop.postEffect?.percept,
               let entry = MacLookFrame.entries(from: percept).values.first(where: { $0.path == loop.live.path }),
               !entry.secret, !entry.ambiguous, let node = nodes.first(where: { $0.path == entry.path }),
               let target = loop.settledTarget, target.role == "AXTextField", let value = target.value,
               value.utf8.elementsEqual((node.attributes.value ?? "").utf8),
-              Self.deedTextIsReadable(value, at: node, in: nodes) else { return nil }
-        return value
+              node.attributes.role == "AXTextField", !node.attributes.labelUnreadable || Self.descriptionOnlyGap(node.attributes) else { return nil }
+        let native = (accessibilitySource(context: context) as? SystemMacAXElementSource).flatMap { source in
+            node.element.flatMap(source.element).map(MacAXNativeElementIdentity.init(element:))
+        }
+        return Self.declaredText(value, at: node, in: nodes, native: native, valueChars: MacAXLimits.hardValueChars, context: context)
     }
 
     func cleanupActText(_ loop: MacClosedLoopAct, performed: MacActPerformed, stop: URL?, turn: Turn,
@@ -301,7 +389,8 @@ extension MacControl {
               let written = performed.expectedText, !previous.utf8.elementsEqual(written.utf8) else { return skipped("no_reversible_write") }
         guard loop.afterVerdict?.status != "acted" else { return skipped("after_satisfied") }
         guard loop.afterVerdict?.status == "acted_mismatch" else { return skipped("after_unobserved") }
-        guard loop.settledText?.utf8.elementsEqual(written.utf8) == true,
+        guard loop.body["after"]?.objectValue?["target"] != nil || loop.postEffect?.percept.focus?.path == loop.live.path,
+              loop.settledText?.utf8.elementsEqual(written.utf8) == true,
               let read = loop.read, let postEffect = loop.postEffect else {
             return skipped("write_not_held")
         }
@@ -376,6 +465,15 @@ extension MacControl {
     func composeActReceipt(_ loop: MacClosedLoopAct, performed: MacActPerformed, performedAt: Date, effectWaitMs: Int, context: MacOperationContext) {
         loop.observation?.stop()
         let wait = MacActClosedLoop.effectWait(collector: loop.collector, startedAt: performedAt)
+        if performed.ok, performed.method != "already_held", context.textRestore == nil, let sent = context.sentInput {
+            let target = "handle \(performed.actedHandle)"
+            if performed.extra["key_window_changed_after_actuation"] == .bool(true) {
+                sent.record("interrupted", at: target)
+            } else {
+                sent.record(loop.verb.rawValue, at: target, text: loop.text, label: loop.entry.label,
+                    secret: loop.entrySecret || MacLookFrame.withheld(loop.entry.valueJSON) || MacLookFrame.withheld(loop.entry.labelJSON))
+            }
+        }
         let redactValue = loop.verb == .type
         loop.effect = [
             "observed": .bool(wait.observed),
@@ -436,7 +534,10 @@ extension MacControl {
             loop.output["menu_opened"] = .bool(true)
             loop.output["menu_left_open"] = .bool(menuLeftOpen)
         }
-        loop.output["answer"] = loop.answer?.receipt
+        if let answer = loop.answer { loop.output["answer"] = answer.receipt }
+        if loop.after != nil, context.textRestore == nil {
+            loop.output["answer"] = .object(["value": loop.settledText.flatMap { MacActClosedLoop.receiptText($0) }.map(JSONValue.string) ?? .null])
+        }
     }
 
     func reportActWithoutFrame(_ loop: MacClosedLoopAct, performed: MacActPerformed, framePredatesCleanup: Bool,
@@ -572,10 +673,16 @@ extension MacControl {
     private func actResult(_ loop: MacClosedLoopAct, performed: MacActPerformed) -> MacControlResult {
         let judgedDeed = loop.after != nil && (performed.method == "ax_set_value" || performed.method == "already_held")
         let verdict = loop.settledVerdict
-        let ok = judgedDeed ? verdict.status == "acted" : performed.ok
+        let unread = judgedDeed && !loop.restoreText && performed.ok && verdict.status == "acted_unobserved"
+            && verdict.reason.map(MacFourVerbs.unreadChecks.contains) == true
+        let ok = judgedDeed ? verdict.status == "acted" || unread : performed.ok
         let error = judgedDeed ? (ok ? nil : verdict.reason ?? performed.error ?? verdict.status) : performed.error
         loop.output["ok"] = .bool(ok)
         loop.output["error"] = error.map(JSONValue.string)
+        if judgedDeed || loop.answer != nil {
+            loop.output["expectation"] = unread ? .string("unread") : verdict.status == "acted" ? .string("met")
+                : verdict.status == "acted_mismatch" ? .string("unmet") : nil
+        }
         return MacControlResult(
             ok: ok,
             action: "act",

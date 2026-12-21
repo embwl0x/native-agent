@@ -58,12 +58,12 @@ private struct BubbleAction: View {
 struct MessageJSONSheet: View {
     let message: TranscriptMessageReference
     @Environment(AppModel.self) private var appModel
-    @Environment(\.dismiss) private var dismiss
+    @SheetDismiss private var dismiss
     var body: some View {
         PageSheetHost(title: "Message data", onDone: { dismiss() }) {
             FaceDocumentReader(identity: [message.session, message.id], presentation: { _ in
                 try await appModel.documentPresentation(.message(session: message.session, message: message.id))
-            }).padding(NativeAgentSpacing.lg)
+            }).padding(NativeAgentSpacing.lg).scrollsInPlace()
         }
     }
 }

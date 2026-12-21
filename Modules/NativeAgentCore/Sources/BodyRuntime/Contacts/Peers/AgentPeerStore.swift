@@ -8,7 +8,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import Synchronization
-// Blueprint: | `AgentPeerStore.swift` | Checked contact persistence, saved route edits and Table or Trust switches. |
+// Blueprint: | `AgentPeerStore.swift` | Checked contact persistence, route edits, Table and Trust switches, and turn summaries using the recipes that validated the contacts |
 
 public struct AgentPeerStore: Sendable {
     struct TrustDidChange: NotificationCenter.AsyncMessage {
@@ -31,6 +31,10 @@ public struct AgentPeerStore: Sendable {
     }
 
     func listIfPresent() throws -> [AgentPeerContact]? {
+        try rosterIfPresent()?.peers
+    }
+
+    func rosterIfPresent() throws -> (peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot)? {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) { try readIfPresent() }
     }
@@ -43,33 +47,78 @@ public struct AgentPeerStore: Sendable {
         }.map { peer in peer.handles?.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? "peer:" + peer.id })
     }
 
-    package func contactSummaries(turn: Turn?) throws -> [String] {
+    struct ContactSummary: Sendable {
+        let full: String
+        let compact: String?
+        let references: [String]
+
+        func row(mentionedIn text: String) -> String {
+            guard let compact else { return full }
+            for reference in references where !reference.isEmpty {
+                var start = text.startIndex
+                while let match = text.range(of: reference, options: .caseInsensitive, range: start..<text.endIndex) {
+                    let before = match.lowerBound == text.startIndex ? nil : text[text.index(before: match.lowerBound)]
+                    let after = match.upperBound == text.endIndex ? nil : text[match.upperBound]
+                    if before?.isLetter != true && before?.isNumber != true && after?.isLetter != true && after?.isNumber != true {
+                        return full
+                    }
+                    start = match.upperBound
+                }
+            }
+            return compact
+        }
+    }
+
+    func contactSummaries(turn: Turn) throws -> [ContactSummary] {
         let start = DispatchTime.now().uptimeNanoseconds
-        let peers = try read()
-        let health = try AgentContactHealth.read(dataRoot: dataRoot, peers: peers)
+        let roster = try readIfPresent()
+        let peers = roster?.peers ?? []
+        var checkIns = Set<String>()
+        let health = try AgentContactHealth.read(dataRoot: dataRoot, peers: peers, recipes: roster?.recipes) { _ = checkIns.insert($0) }
         let credentials = AgentPeerCredentials.credentialReads(peers)
-        let summaries = peers.map { peer in
-            let notes = (AgentContactHealth.checkIn(peer) == nil ? ""
-                : "; messages wait for their next check-in, so sending does not interrupt them")
-                + (peer.readsDesk == true || peer.atTable ? "; at the table: reads the Desk and its pieces"
+        let senders = Set([turn.origin?.agent, turn.envelope?.agent, PeerDataTaint.attestedPeerID(turn: turn).map { "peer:" + $0 }]
+            .compactMap { $0 }.map { PeerTrust.principal($0, dataRoot: dataRoot, peers: peers).lowercased() })
+        let sameNames = Dictionary(grouping: peers) { $0.name.lowercased() }
+        let summaries = peers.map { peer -> ContactSummary in
+            let id = "peer:" + peer.id
+            let name = sameNames[peer.name.lowercased(), default: []].count > 1 ? "\(peer.name) [\(id)]" : peer.name
+            let references = [id, peer.id, peer.name] + (peer.handles ?? [])
+            let atTable = peer.readsDesk == true || peer.atTable
+            let canAnswerBack = peer.canAnswerBack
+            let grants = "trusted: " + (peer.elevationAllowed ? "on" : "off")
+                + (atTable ? "; at the table: reads the Desk and its pieces"
                     + (peer.elevationAllowed ? ", puts signed notes and marks on the table and crosses things off" : ", asks the agent for changes") : "")
+            let checkIn = checkIns.contains(id)
+            let deliveryIssue: String? = if peer.transport == .grokBot, peer.grokSetup != "set up", peer.grokSetup != "disconnected" {
+                "Grok Bot setup: " + (peer.grokSetup ?? "unfinished")
+            } else {
+                nil
+            }
+            let notes = (checkIn ? "; messages wait for their next check-in, so sending does not interrupt them" : "")
+                + (canAnswerBack ? "" : "; send only")
+                + (deliveryIssue.map { "; " + $0 } ?? "")
                 + (peer.lastRead.map { "; last " + $0.words(desk: "your Desk") } ?? "")
-            let observed = health["peer:" + peer.id]
+            let observed = health[id]
             let available: Bool
             switch AgentPeerCredentials.availability(peer, reads: credentials) {
             case .success(let value): available = value
             case .failure(let failure):
-                return """
-                    \(peer.name) (reachability: unavailable; credential error: \(failure.localizedDescription); trusted: \
-                    \(peer.elevationAllowed ? "on" : "off")\(notes))
-                    """
+                return ContactSummary(full: "\(name) (reachability: unavailable; credential error: \(failure.localizedDescription); \(grants)\(notes))",
+                    compact: nil, references: references)
             }
             let unavailable = peer.grokSetup == "disconnected" || peer.unavailableAt != nil
-                || !available
+                || !available || deliveryIssue != nil
             let reachability = unavailable ? "unavailable"
                 : observed?.word?.lowercased() ?? "not checked"
-            return "\(peer.name) (reachability: \(reachability); trusted: \(peer.elevationAllowed ? "on" : "off")\(notes))"
-        }.sorted()
+            let problem = observed?.problemWord?.lowercased()
+            let replyProblem = problem.flatMap { $0 == reachability ? nil : "; reply health: " + $0 } ?? ""
+            let needsAttention = unavailable || problem != nil || checkIn || !canAnswerBack
+                || observed?.presenceStatus == "inbound_only" || observed?.presenceStatus == "waiting"
+            let full = "\(name) (reachability: \(reachability)\(replyProblem); \(grants)\(notes))"
+            let compact = needsAttention || senders.contains(id) ? nil
+                : "\(name) (trusted: \(peer.elevationAllowed ? "on" : "off")\(atTable ? "; at the table" : ""))"
+            return ContactSummary(full: full, compact: compact, references: references)
+        }.sorted { $0.full < $1.full }
         TurnTraceBus.fireFromContext(kind: "context.contacts.summary", payload: .object([
             "elapsedMs": .int(Int64((DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)),
             "contactCount": .int(Int64(peers.count)), "credentialReads": .int(Int64(credentials.count))
@@ -373,10 +422,10 @@ public struct AgentPeerStore: Sendable {
     }
 
     func read() throws -> [AgentPeerContact] {
-        try readIfPresent() ?? []
+        try readIfPresent()?.peers ?? []
     }
 
-    private func readIfPresent() throws -> [AgentPeerContact]? {
+    func readIfPresent() throws -> (peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot)? {
         let fd = unsafe Darwin.open(fileURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -399,9 +448,9 @@ public struct AgentPeerStore: Sendable {
             guard peers.count <= Self.maximumContacts, Set(peers.map(\.id)).count == peers.count else {
                 throw AgentPeerStoreError.invalidConfiguration.failure(file: fileURL)
             }
-            let hosts = AgentRecipeStore.snapshot().hosts
-            for peer in peers { try Self.validate(peer, hosts: hosts) }
-            return peers
+            let recipes = AgentRecipeStore.snapshot()
+            for peer in peers { try Self.validate(peer, hosts: recipes.hosts) }
+            return (peers, recipes)
         } catch { throw AgentPeerStoreError.invalidConfiguration.failure(file: fileURL) }
     }
 

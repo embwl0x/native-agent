@@ -400,8 +400,6 @@ extension TelegramPollLoop {
                 if let unsupportedAttachmentKind {
                     await notifyUnsupportedAttachment(kind: unsupportedAttachmentKind, update: update, message: msg)
                 }
-                await turnCoordinator.recordLastUserMessage(destination: msg.destination, text: prepared.text, message: msg,
-                    sessionId: turnSessionId, updatingCurrent: true)
                 signalArrival(turnId.uuidString, prepared.text)
                 return (prepared.text, prepared.attachments, prepared.receiptKind,
                     TelegramChatAttemptContext(turn: turn, replyTo: msg.replyTo, fromUserId: msg.fromUserId,
@@ -413,7 +411,6 @@ extension TelegramPollLoop {
                 await turnBody(turnId)
             }
         }
-        await turnCoordinator.recordLastUserMessage(destination: msg.destination, text: text, message: msg, sessionId: turnSessionId)
         guard await turnCoordinator.startTrackedTurn(id: queuedTurnId, destination: msg.destination, text: text,
             priority: .userInitiated, turn: turn, operation: turnOperation) else {
             TurnAdmission.releaseStop(turn)

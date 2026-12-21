@@ -293,6 +293,8 @@ extension OwnedProgram {
                 if let id = call.first {
                     if id.contains(".") { add(id, line: line, given: []) }
                 } else { dynamic(spelling, line) }
+            } else if members == ["past"] {
+                add(OwnedProgramRunner.pastCallsAction, inferred: true, line: line)
             } else if members.count == 1, OwnedProgram.verbs.contains(members[0]) {
                 if ["step", "decide", "expect", "expect_fail"].contains(members[0]) { result.usesStrictVerbs = true }
                 return
@@ -320,9 +322,11 @@ extension OwnedProgram {
             } else if OwnedProgramRunner.hostDoorActions.contains(members.joined(separator: ".")) {
                 add(members.joined(separator: "."), line: line, given: call.given); return
             } else {
+                let plain = members.count > 1 && members.allSatisfy { $0.range(of: "^[A-Za-z_$][A-Za-z0-9_$]*$", options: .regularExpression) != nil }
+                let app = plain ? "If you meant the app action \(members.joined(separator: ".")), call app.\(members.joined(separator: "."))(args); use"
+                    : "Use app.<page>.<action>(args) for app actions or"
                 result.refusals.append("""
-                    \(spelling)(…) at line \(line) is not exposed by the program prelude. Use app.<page>.<action>(args) for app actions or \
-                    host.call(operation,args) for host primitives.
+                    \(spelling)(…) at line \(line) is not exposed by the program prelude. \(app) host.call(operation,args) for host primitives.
                     """)
                 return
             }

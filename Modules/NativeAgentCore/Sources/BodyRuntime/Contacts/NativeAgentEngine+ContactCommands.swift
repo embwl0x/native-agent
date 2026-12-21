@@ -3,11 +3,16 @@ import Foundation
 import NativeAgentCore
 import DeskCore
 import PersistenceCore
-// Blueprint: | `NativeAgentEngine+ContactCommands.swift` | User-initiated sends, original-scope Stop and held-message withdrawal |
+// Blueprint: | `NativeAgentEngine+ContactCommands.swift` | User-initiated sends, atomic held-message replacement and original-scope Stop |
 
 extension NativeAgentEngine {
     public func sendContactMessage(agent: String, text: String, session: String, root: URL, conversation: String? = nil,
                                    turn: Turn) async -> (receipt: JSONValue?, failure: String?) {
+        await sendContactMessage(agent: agent, text: text, session: session, root: root, conversation: conversation, turn: turn, resend: nil)
+    }
+
+    private func sendContactMessage(agent: String, text: String, session: String, root: URL, conversation: String?,
+                                    turn: Turn, resend: UserInitiatedSend.Resend?) async -> (receipt: JSONValue?, failure: String?) {
         let tools = toolDispatchClient(enforceAppAutonomy: false)
         let chain = makeGatedToolDispatchClient(tools: tools, jobStore: agentJobs.store, fileAccess: "auto", dataRoot: root, verifiedSessionId: session)
         var input: [String: JSONValue] = ["agent": .string(agent), "text": .string(text)]
@@ -15,7 +20,7 @@ extension NativeAgentEngine {
         let sendInput = input
         var turn = turn
         turn.verifiedSessionID = session
-        turn.userInitiatedSend = UserInitiatedSend(agent: agent, text: text)
+        turn.userInitiatedSend = UserInitiatedSend(agent: agent, text: text, resend: resend)
         do {
             let result = try await chain.dispatch(tool: "agent_message", input: sendInput, surface: "chat", turn: turn, invocation: .init())
             guard case .object(let fields) = result else { return (nil, "Nothing came back from the send.") }
@@ -26,6 +31,31 @@ extension NativeAgentEngine {
         } catch {
             return (nil, error.localizedDescription)
         }
+    }
+
+    @concurrent public func resendContactMessage(agent: String, record: String, item: String, displayedScope: String) async throws
+        -> (receipt: JSONValue?, failure: String?) {
+        let root = dataRoot
+        let store = AgentConversationStore(dataRoot: root)
+        guard let row = try store.records(reconcilingApprovals: false).first(where: { $0.id == record && $0.agent == agent }) else {
+            throw AgentConversationStore.Failure.movedOn
+        }
+        if let id = row.replacement(of: item) {
+            return (AgentConversationView.readMessage(row, id: id, agent: agent, dataRoot: root),
+                "This held message already has a replacement. Read its receipt before taking another action.")
+        }
+        let held = try row.heldForResend(item)
+        guard held.scopeSessionID != nil || row.scopeSessionID == displayedScope else { throw AgentConversationStore.Failure.movedOn }
+        let scope = held.scopeSessionID ?? displayedScope
+        guard !scope.isEmpty else { throw AgentConversationStore.Failure.movedOn }
+        let turn = TurnRequest(message: held.text, sessionID: scope, surface: "native_actions",
+            envelope: .personOnMac("mac_ui:contact.send")).turn(dataRoot: root)
+        let send = await sendContactMessage(agent: agent, text: held.text, session: scope, root: root,
+            conversation: agent.hasPrefix("bot:") ? nil : record, turn: turn, resend: .init(record: record, item: item))
+        guard send.failure != nil, send.receipt?.objectValue?["message_facts"] == nil,
+              let current = try? store.records(reconcilingApprovals: false).first(where: { $0.id == record && $0.agent == agent }),
+              let id = current.replacement(of: item) else { return send }
+        return (AgentConversationView.readMessage(current, id: id, agent: agent, dataRoot: root), send.failure)
     }
 
     public func stopContactMessage(agent: String, record: String, session: String, root: URL) async -> String? {
@@ -44,25 +74,6 @@ extension NativeAgentEngine {
         } catch {
             return error.localizedDescription
         }
-    }
-
-    @discardableResult
-    public func withdrawContactMessage(_ item: String, record: String, root: URL) async throws -> AgentConversationRecord {
-        try await Task.detached(priority: .userInitiated) {
-            let store = AgentConversationStore(dataRoot: root)
-            guard let row = try store.records().first(where: { $0.id == record }) else {
-                throw ToolFailureError("The held message's conversation is unavailable. Preserve its saved record and repair the conversation store.",
-                    effects: .none)
-            }
-            return try store.update(id: record, operationID: row.operationID, touch: false) {
-                if let queued = $0.queued?.first(where: { $0.id == item }), queued.held == nil {
-                    throw ToolFailureError("The old message is no longer held; its current state was preserved. Read the conversation before changing it.",
-                        effects: .none)
-                }
-                $0.queued?.removeAll { $0.id == item && $0.held != nil }
-                if $0.queued?.isEmpty == true { $0.queued = nil }
-            }
-        }.value
     }
 }
 

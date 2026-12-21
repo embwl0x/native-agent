@@ -32,6 +32,7 @@ extension NativeAgentEngine {
             }
             ModuleLog.app("[quit] drained admitted turns")
             await quitDrained("tool dispatch settlement") { await TurnEngine.joinDispatchSettlements() }
+            await quitDrained("live send jobs") { await AgentJobs.endSendWatches(service: NativeAgentEngine.live.agentJobs) }
             await quitDrained("Mac rooms") { await NativeAgentEngine.live.bodyField?.closeRooms() }
             await quitDrained("memory promoter") { await AdaptiveMemoryPromoter.shared.sleep() }
             await quitDrained("contact reply writes") { await AgentConversationStore.joinPendingReplyWrites() }

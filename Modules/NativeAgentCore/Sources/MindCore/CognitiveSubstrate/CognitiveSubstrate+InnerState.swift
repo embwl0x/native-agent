@@ -422,8 +422,8 @@ extension CognitiveSubstrate {
         var unshown = read.capsulePresentationState
         let line = signals.flatMap { feltFingerprintLine(signals: $0, workspaceItems: capsuleItems,
             reachable: Self.capsuleReachableCares(for: request, from: read), request: request, from: read, turn: nil) }
-        let frameWords = feelingFrame(request: request, read: read, dreamFeeling: "", leadWord: line?.leadWord,
-            counterWord: line?.counterWord, object: line?.object, presentationState: &unshown, turn: nil).words
+        let frameWords = feelingFrame(request: request, read: read, leadWord: line?.leadWord,
+            counterWord: line?.counterWord, object: line?.object, presentationState: &unshown, turn: nil).frame.words
         let fingerprint = frameWords.isEmpty ? nil : frameWords.joined(separator: ", ")
 
         let dominant = Self.feltDominantNode(

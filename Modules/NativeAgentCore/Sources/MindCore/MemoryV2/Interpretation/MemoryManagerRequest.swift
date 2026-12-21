@@ -38,6 +38,7 @@ public struct MemoryManagerRequest: Sendable, Equatable {
     public let userMessage: String
     public let assistantMessage: String
     public let origin: Origin?
+    public let attribution: MessageAttribution?
     public let turnId: String?
     public let careWake: Bool
     public let existing: [MemoryManagerExistingMemory]
@@ -53,6 +54,7 @@ public struct MemoryManagerRequest: Sendable, Equatable {
     public let completedActs: [MemoryManagerAct]
     public let completedActsUnavailable: String?
     public let replyDelivered: Bool
+    package let callerReply: String?
     public let personReplyAt: Date?
     public let settlesOnly: Bool
     public let judgmentRejections: [AfterTurnPart: String]
@@ -78,9 +80,11 @@ public struct MemoryManagerRequest: Sendable, Equatable {
         completedActs: [MemoryManagerAct] = [],
         completedActsUnavailable: String? = nil,
         replyDelivered: Bool = false,
+        callerReply: String? = nil,
         settlesOnly: Bool = false,
         personReplyAt: Date? = nil,
         origin: Origin? = nil,
+        attribution: MessageAttribution? = nil,
         turnId: String? = nil,
         careWake: Bool = false,
         judgmentRejections: [AfterTurnPart: String] = [:],
@@ -89,6 +93,7 @@ public struct MemoryManagerRequest: Sendable, Equatable {
         self.userMessage = userMessage
         self.assistantMessage = assistantMessage
         self.origin = origin
+        self.attribution = attribution
         self.turnId = turnId
         self.careWake = careWake
         self.judgmentRejections = judgmentRejections
@@ -106,6 +111,7 @@ public struct MemoryManagerRequest: Sendable, Equatable {
         self.completedActs = completedActs
         self.completedActsUnavailable = completedActsUnavailable
         self.replyDelivered = replyDelivered
+        self.callerReply = callerReply
         self.settlesOnly = settlesOnly
         self.personReplyAt = personReplyAt
     }

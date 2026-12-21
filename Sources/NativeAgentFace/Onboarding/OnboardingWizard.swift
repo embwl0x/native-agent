@@ -9,60 +9,30 @@ struct OnboardingWizard: View {
     let onComplete: () -> Void
 
     @Environment(AppModel.self) private var appModel: AppModel?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private(set) var state = OnboardingWizardState()
+    @State private var scroll = ScrollPosition(edge: .top)
     init(onComplete: @escaping () -> Void) {
         self.onComplete = onComplete
     }
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                if state.step.rawValue < OnboardingWizardState.Step.building.rawValue {
-                    HStack(spacing: NativeAgentSpacing.sm) {
-                        ForEach(0..<OnboardingWizardState.interactiveStepCount, id: \.self) { i in
-                            Circle()
-                                .fill(i <= state.step.rawValue ? NativeAgentShell.text : NativeAgentShell.tertiary)
-                                .frame(width: 8, height: 8)
-                                .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: state.step)
-                        }
-                    }
-                    .padding(.top, NativeAgentSpacing.xl)
-                }
-
-                if state.step != .identity { Spacer() }
-
-                ZStack {
-                    switch state.step {
-                    case .identity:   IdentityAndAbilitiesStep(state: state) { await handleContinue() }
-                    case .provider:   ProviderConnectStep(state: state) { await handleContinue() }
-                    case .building:   BuildingStep(state: state)
-                    case .done:       DoneStep(state: state, onComplete: onComplete)
-                    case .profileRepair:
-                        ProfileRepairStep(
-                            state: state,
-                            onSave: { await submitProfileRepair($0) },
-                            onRecheck: { await loadOnboardingState() }
-                        )
-                    case .error:      ErrorStep(state: state, onRetry: {
-                        await loadOnboardingState()
-                    }, onReset: state.pendingRecoveryNeedsReset ? {
-                        await resetPendingOnboarding()
-                    } : nil)
-                    }
-                }
-                .motionArrival()
-                .id(state.step)
-                .frame(maxWidth: 520)
-                .clipped()
-                .padding(.horizontal, NativeAgentSpacing.xl)
-
-                if state.step != .identity { Spacer() }
-
-
+        ScrollView {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.lg) {
+                header
+                step
+                    .motionArrival()
+                    .id(state.step)
             }
+            .frame(maxWidth: 520, alignment: .leading)
+            .padding(.horizontal, NativeAgentSpacing.xl)
+            .padding(.top, NativeAgentSpacing.pageTop)
+            .padding(.bottom, NativeAgentSpacing.xl)
+            .frame(maxWidth: .infinity)
         }
-        .frame(minWidth: 600, idealWidth: 680, minHeight: 500, idealHeight: 640)
+        .scrollPosition($scroll)
+        .scrollBounceBehavior(.basedOnSize)
+        .onChange(of: state.step) { _, _ in scroll.scrollTo(edge: .top) }
+        .shellSheetFrame(.setup)
         .houseSheet()
         .macFaceStyle()
         .task {
@@ -71,6 +41,49 @@ struct OnboardingWizard: View {
             state.startupTask = startup
             defer { state.startupTask = nil }
             await withTaskCancellationHandler { await startup.value } onCancel: { startup.cancel() }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: NativeAgentSpacing.md) {
+            Group {
+                if appModel != nil { AgentMarkAlive(state: markState) }
+            }
+            .frame(width: NativeAgentShellLayout.avatarSize, height: NativeAgentShellLayout.avatarSize)
+            Spacer(minLength: NativeAgentSpacing.md)
+            if state.step.rawValue < OnboardingWizardState.Step.building.rawValue {
+                Text(ShellWords.step(state.step.rawValue + 1, of: OnboardingWizardState.interactiveStepCount))
+                    .font(ShellType.label)
+                    .foregroundStyle(ShellInk.quiet)
+            }
+        }
+    }
+
+    private var markState: AgentActivity.Kind {
+        switch state.step {
+        case .building: .acting
+        case .error: .trouble
+        case .identity, .provider, .done, .profileRepair: .rest
+        }
+    }
+
+    @ViewBuilder private var step: some View {
+        switch state.step {
+        case .identity:   IdentityAndAbilitiesStep(state: state) { await handleContinue() }
+        case .provider:   ProviderConnectStep(state: state) { await handleContinue() }
+        case .building:   BuildingStep(state: state)
+        case .done:       DoneStep(state: state, onComplete: onComplete)
+        case .profileRepair:
+            ProfileRepairStep(
+                state: state,
+                onSave: { await submitProfileRepair($0) },
+                onRecheck: { await loadOnboardingState() }
+            )
+        case .error:      ErrorStep(state: state, onRetry: {
+            await loadOnboardingState()
+        }, onReset: state.pendingRecoveryNeedsReset ? {
+            await resetPendingOnboarding()
+        } : nil)
         }
     }
 
@@ -126,37 +139,31 @@ private struct IdentityAndAbilitiesStep: View {
     @Bindable var state: OnboardingWizardState
     let onContinue: () async -> Void
     private var face: PartFace {
-        let preserved = state.preservedFiles.map { path -> PartFace.Row in
-            let file = URL(fileURLWithPath: path)
-            return .init(id: path, title: file.lastPathComponent, detail: file.deletingLastPathComponent().path)
-        }
         var sections: [PartFace.Section] = [
             .init(id: "onboarding.names", rows: [], block: .init(kind: "form", key: "onboarding.names", fields: [
                 .init(id: "user", label: "Your name", value: .string(state.userName), required: true),
                 .init(id: "agent", label: "Agent name", value: .string(state.agentName), required: true)
             ], submit: [.init(id: "continue", label: "Continue", role: .primary, call: .init("onboarding.names.continue"))]))
         ]
-        if !preserved.isEmpty {
-            sections.append(.init(id: "onboarding.preserved", title: "Backed up when setup started over", rows: preserved))
-        }
         sections.append(.init(id: "onboarding.abilities", title: "What I can help with", rows: state.abilities, folded: true))
-        return PartFace(title: "Let's start with names.", line: "My name is only a suggestion. Give me any name you like; both can change anytime.",
+        return PartFace(title: "Let's start with names.", line: "The name I came with is only a suggestion. Call me anything you like; either name can change later.",
                         sections: sections)
     }
     var body: some View {
-        ScrollView {
-            FaceView(face: face, door: ClosureFaceDoor(open: { _ in }, waitingOn: "setup") { input in
-                guard case .string(let agent)? = input.values?["agent"], case .string(let user)? = input.values?["user"] else {
-                    return .interrupted(WireFailure(code: "names_required", message: "Enter both names.", cause: nil, effects: .none))
-                }
-                if let issue = NativeAgentIdentity.nameValidationMessage(agent.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    return .interrupted(WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["agent": issue]))
-                }
-                state.agentName = agent; state.userName = user
-                await onContinue()
-                return .init(effects: .none, accepted: true)
-            }, session: state.forms)
-        }
+        FaceView(face: face, door: ClosureFaceDoor(open: { _ in }, waitingOn: "setup") { input in
+            guard case .string(let agent)? = input.values?["agent"], case .string(let user)? = input.values?["user"] else {
+                return .interrupted(WireFailure(code: "names_required", message: "Enter both names.", cause: nil, effects: .none))
+            }
+            if let issue = NativeAgentIdentity.userNameValidationMessage(user) {
+                return .interrupted(WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["user": issue]))
+            }
+            if let issue = NativeAgentIdentity.nameValidationMessage(agent.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return .interrupted(WireFailure(code: "name_invalid", message: issue, cause: nil, effects: .none, fields: ["agent": issue]))
+            }
+            state.agentName = agent; state.userName = user
+            await onContinue()
+            return .init(effects: .none, accepted: true)
+        }, session: state.forms)
     }
 }
 
@@ -195,37 +202,43 @@ private struct ProviderConnectStep: View {
                     kind: "form", key: "onboarding.model", fields: [
                         .init(id: "model", label: "Chat model", kind: "choice",
                             value: .string(appModel.displayedChatProvider + "::" + appModel.displayedChatModel), required: true, options: options)
-                    ], submit: [.init(id: "model", label: "Use this model", call: modelRow?.control?.call)])))
+                    ], submit: [.init(id: "model", label: "Use this model", role: state.modelRequired ? .primary : nil, call: modelRow?.control?.call)])))
             }
         }
         sections.append(.init(id: "onboarding.navigation", rows: [
             .init(id: "onboarding.navigation", title: state.retainedModel.map { "Ready to finish: Chat keeps \($0), saved before; the account does not list it now" }
                     ?? (state.chatCanBegin ? "Ready to finish"
+                    : state.modelRequired ? "Choose a Chat model to finish"
                     : state.providerConnected ? "Chat begins once a model is chosen, here or later in Providers"
                     : "You can connect later in Providers"),
                 detail: state.providerLoadError, actions: [
                     .init(id: "back", label: "Back", call: .init("onboarding.back")),
                     .init(id: "read", label: "Read accounts again", call: .init("onboarding.providers.read")),
-                    .init(id: "continue", label: state.chatCanBegin ? "Continue" : "Skip for now", role: .primary,
-                        call: .init("onboarding.finish"), unavailable: state.canContinue ? nil : "Wait for the accounts, then choose a connected model.")
+                    .init(id: "continue", label: state.chatCanBegin || state.modelRequired ? "Continue" : "Skip for now",
+                        role: state.modelRequired ? nil : .primary, call: .init("onboarding.finish"), unavailable: state.providerWait)
                 ])]))
         return PartFace(title: "Connect an AI account.", line: "Use your subscription or an API key. I need a connected account to chat.", sections: sections)
     }
     var body: some View {
         let modelRow = self.modelRow
         let face = self.face(modelRow: modelRow)
-        ScrollView {
+        let shownProvider = configureSheet
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.section) {
+            FaceView(face: PartFace(title: face.title, line: face.line, sections: []), door: ReadOnlyFaceDoor(), session: state.forms)
             VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-                FaceView(face: PartFace(title: face.title, line: face.line, sections: []), door: ReadOnlyFaceDoor(), session: state.forms)
                 OAuthSignInButton.accountButtons()
-                DisclosureGroup("More sign-in options") { AnthropicSetupTokenInput() }
-                    .font(ShellType.label)
-                FaceView(face: PartFace(sections: face.sections).stampingPageRevision(modelRow?.pageRevision),
-                         door: door, session: state.forms)
+                Button { configureSheet = OAuthProvider.anthropic.id } label: {
+                    Text("Use a Claude subscription").frame(minHeight: NativeAgentShellLayout.glyphButtonSize)
+                }
+                .font(ShellType.labelMedium)
+                .buttonStyle(.shellPlain)
+                .shellControlSurface()
             }
+            FaceView(face: PartFace(sections: face.sections).stampingPageRevision(modelRow?.pageRevision),
+                     door: door, session: state.forms)
         }
         .sheet(isPresented: Binding(get: { configureSheet != nil }, set: { if !$0 { configureSheet = nil } })) {
-            if let provider = configureSheet {
+            if let provider = shownProvider {
                 ProviderConfigSheet(providerID: provider) { configureSheet = nil }.environment(appModel)
             }
         }
@@ -256,8 +269,8 @@ private struct ProviderConnectStep: View {
                 case "back": state.goBack()
                 case "read": await state.reloadProviders(refresh: { await appModel.loadProvidersForChat() })
                 case "continue":
-                    guard state.canContinue else {
-                        throw WireFailure(code: "setup_not_ready", message: "Wait for the accounts, then choose a connected model.", cause: nil, effects: .none)
+                    if let wait = state.providerWait {
+                        throw WireFailure(code: "setup_not_ready", message: wait, cause: nil, effects: .none)
                     }
                     await onContinue()
                 default:

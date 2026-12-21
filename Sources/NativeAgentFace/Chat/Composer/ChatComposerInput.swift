@@ -11,8 +11,6 @@ struct ChatComposerInput: View {
     var isActive = true
     var recipient: String? = nil
     let voiceInput: FaceVoiceInput
-    let voiceSessionId: String
-    let activeSessionId: String
     let screenCaptureAllowed: Bool
     let screenCaptureDisabled: Bool
     let pendingAttachmentCount: Int
@@ -29,7 +27,6 @@ struct ChatComposerInput: View {
     let onSend: () -> Void
     let onSlashCommand: (String) -> Void
     let onDrop: ([NSItemProvider]) -> Void
-    let composeVoiceDraft: (String) -> Void
 
     @State private var focusWordToken = 0
 
@@ -143,16 +140,10 @@ private struct ChatComposerField: View {
                 suggestionKey: handleSlashKey,
                 onPaste: input.onDrop
             )
-            .foregroundStyle(input.voiceInput.isListening ? NativeAgentShell.secondary : NativeAgentShell.text)
+            .foregroundStyle(input.voiceInput.isListening ? ShellInk.quiet : ShellInk.text)
             .italic(input.voiceInput.isListening)
             .onSubmit { if input.canSend { input.onSend() } }
             .onPasteCommand(of: [.fileURL, .image], perform: input.onDrop)
-            .onChange(of: input.voiceInput.transcript) { _, newVal in
-                guard input.voiceSessionId == input.activeSessionId else { return }
-                if ChatTranscriptPresentation.hasVisibleText(newVal) {
-                    input.composeVoiceDraft(newVal)
-                }
-            }
             .onChange(of: input.draft.text) { _, newVal in
                 if newVal.hasPrefix("/") {
                     let afterSlash = String(newVal.dropFirst())
@@ -185,7 +176,7 @@ private struct ChatComposerField: View {
                     .fixedSize()
                     .houseSurface(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous))
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { slashMenuHeight = $0 }
-                    .offset(y: -(slashMenuHeight + 22))
+                    .offset(y: -(slashMenuHeight + NativeAgentShellLayout.menuRowHeight))
                     .zIndex(10)
                 }
             }
@@ -198,7 +189,7 @@ struct ComposerRecipientChip: View {
     var body: some View {
         Text("To: \(name)")
             .font(ShellType.captionMedium)
-            .foregroundStyle(NativeAgentShell.secondary)
+            .foregroundStyle(ShellInk.quiet)
             .lineLimit(1)
             .padding(.horizontal, NativeAgentSpacing.sm)
             .padding(.vertical, NativeAgentSpacing.xs)

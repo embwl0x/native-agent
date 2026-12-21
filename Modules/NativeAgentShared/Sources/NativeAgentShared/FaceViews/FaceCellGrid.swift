@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceCellGrid.swift` | `FaceCellGrid`: a chart's `cell` mark drawn by the face itself: square cells on one pitch fitted in the same layout pass to the width it is offered (10 to 44 points, scrolling sideways when even 10 runs past it), on even 1.5-point gutters, shaded along the first series hue from quiet to full, each row's name on the leading edge beside its row in the caption type and quiet ink (read with its row's values), the column names beneath every column or every few as their widths allow, and beneath them the ramp from the lowest value to the highest with the y's name, the x's name at the trailing end |
+// Blueprint: | `FaceCellGrid.swift` | `FaceCellGrid`: a chart's `cell` mark drawn by the face itself: square cells on one pitch fitted in the same layout pass to the width it is offered (10 to 44 points, scrolling sideways when even 10 runs past it), on even 1.5-point gutters with the family's corner (smaller on small cells), each an opaque step of `FaceTone`'s lightness ramp from near the door's label plate to the inks' first series hue at full (each value's place found after scaling by the largest magnitude, so huge values never overflow, and every cell full when all values are equal), a missing value an empty cell outlined in a faint rule rather than filled, each row's name on the leading edge beside its row in the caption type and quiet ink (read with its row's values), the column names beneath every column or every few as their widths allow, and beneath them, held to the grid's own width, the ramp from the lowest value to the highest with the y's name and the x's name at the trailing end, on two lines when one would not fit |
 
 struct FaceCellGrid: View {
     private static let gutter: CGFloat = 1.5
@@ -11,8 +11,11 @@ struct FaceCellGrid: View {
     let legend: Bool
     @Environment(\.faceStyle) private var style
     @Environment(\.faceSecondaryInk) private var quietInk
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var drawn: CGFloat = 0
 
-    private var quiet: AnyShapeStyle { quietInk.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary) }
+    private var ink: FaceInk { FaceInk(style, quiet: quietInk, contrast: contrast) }
+    private var quiet: AnyShapeStyle { ink.quiet }
     private var rows: [String] { Self.distinct(chart.series.map(\.name)) }
     private var columns: [String] { Self.distinct(chart.series.flatMap { $0.points.map(\.x.words) }) }
 
@@ -39,7 +42,9 @@ struct FaceCellGrid: View {
                 ScrollView(.horizontal) { grid(named, across, held, extent) }
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if legend || chart.x != nil || chart.y != nil { key(extent) }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { drawn = $0 }
+            if legend || chart.x != nil || chart.y != nil { ViewThatFits(in: .horizontal) { key(extent, split: false); key(extent, split: true) }
+                    .frame(width: drawn > 0 ? drawn : nil, alignment: .leading) }
         }
         .accessibilityElement(children: .contain)
     }
@@ -61,17 +66,20 @@ struct FaceCellGrid: View {
     private func paint(_ rows: [String], _ columns: [String], _ values: [String: [String: Double]], _ span: (low: Double, high: Double),
                        in context: GraphicsContext, size: CGSize) {
         let count = CGFloat(max(columns.count, 1)), pitch = size.width / count
-        let hue = FaceTone.hues[0], reach = span.high - span.low
+        let ink = self.ink, scale = max(abs(span.low), abs(span.high))
+        let low = span.low / scale, reach = span.high / scale - low
+        let corner = min(FaceInk.corner, pitch * 0.2)
         for (r, row) in rows.enumerated() {
             for (c, column) in columns.enumerated() {
                 let cell = CGRect(x: CGFloat(c) * pitch, y: CGFloat(r) * pitch, width: pitch, height: pitch)
                     .insetBy(dx: Self.gutter / 2, dy: Self.gutter / 2)
-                let shape = Path(roundedRect: cell, cornerRadius: 2, style: .continuous)
+                let shape = Path(roundedRect: cell, cornerRadius: corner, style: .continuous)
                 if let value = values[row]?[column], value.isFinite {
-                    let share = reach > 0 ? (value - span.low) / reach : 1
-                    context.fill(shape, with: .color(hue.opacity(0.14 + 0.86 * share)))
+                    let share = (value / scale - low) / reach
+                    let shade = reach > 0 && share.isFinite ? min(max(share, 0), 1) : 1
+                    context.fill(shape, with: .color(FaceTone.shade(shade, inks: ink.inks)))
                 } else {
-                    context.fill(shape, with: .color(Color.primary.opacity(0.04)))
+                    context.stroke(shape, with: .color(ink.rule.opacity(0.5)), lineWidth: FaceInk.rule)
                 }
             }
         }
@@ -86,19 +94,32 @@ struct FaceCellGrid: View {
         }
     }
 
-    private func key(_ span: (low: Double, high: Double)) -> some View {
-        HStack(spacing: NativeAgentSpacing.xs) {
+    @ViewBuilder private func key(_ span: (low: Double, high: Double), split: Bool) -> some View {
+        let scale = HStack(spacing: NativeAgentSpacing.xs) {
             if let y = chart.y { Text(y).font(style.caption.weight(.medium)) }
             if legend {
                 Text(PartFace.amount(span.low)).font(style.caption.monospacedDigit())
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(LinearGradient(gradient: FaceTone.ramp, startPoint: .leading, endPoint: .trailing))
+                    .fill(LinearGradient(gradient: FaceTone.ramp(ink.inks), startPoint: .leading, endPoint: .trailing))
                     .frame(width: Self.ramp, height: 6)
                     .accessibilityHidden(true)
                 Text(PartFace.amount(span.high)).font(style.caption.monospacedDigit())
             }
-            Spacer(minLength: NativeAgentSpacing.sm)
-            if let x = chart.x { Text(x).font(style.caption.weight(.medium)) }
+        }
+        let axis = chart.x.map { Text($0).font(style.caption.weight(.medium)) }
+        Group {
+            if split {
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
+                    if let axis { axis.frame(maxWidth: .infinity, alignment: .trailing) }
+                    scale
+                }
+            } else {
+                HStack(spacing: NativeAgentSpacing.xs) {
+                    scale
+                    Spacer(minLength: NativeAgentSpacing.sm)
+                    axis
+                }
+            }
         }
         .foregroundStyle(quiet)
         .lineLimit(1)

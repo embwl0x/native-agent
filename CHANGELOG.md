@@ -4,6 +4,233 @@ Reverse-chronological. Each phase: 1–2 lines.
 
 ---
 
+## Unreleased
+
+## 0.6.30 — one mind, surer hands, a quicker window (2026-12-21)
+
+- Models: Claude Opus 5.6 and Claude Sonnet 5.6 on the Claude sign-in and the Anthropic API key; GPT-6.3-Astra,
+  GPT-6.2-Astra and GPT-6.2-Sol on the OpenAI API key (the ChatGPT sign-in already lists its account's own models).
+  A Claude reply that ends because a tool call did not match its schema is discarded whole and none of its calls run
+- Chat: a call that is waiting on a permission card is no longer counted as failed in the line above the reply
+- Turns: a tool call may be as large as the door accepts; one over 16 KiB was cut off mid-draft and a second ended the turn
+- Backups: an off-disk copy is finished outside iCloud Drive and renamed in, so Finder shows it (building it under a
+  dotted name left every new copy hidden). Retention no longer re-hashes older copies or stops at a Finder `.DS_Store`,
+  and hashing has its own lane, so phone sync and Doctor never wait behind it
+- Helpers: a run continued after an approval still briefs the agent and keeps its report format; a check due before its
+  schedule ended but delivered after is recorded as missed. A Codex queue that cannot be read at `pickup_by` says so
+- Record: a work review moves past an oversized or unreadable row; the Chat page keeps its composer when a saved row is damaged
+- Window: a page the user has been on stays mounted and hidden, so coming back to one of the last four is a change of
+  opacity instead of a rebuild (desk and trust took over 100 ms on the main thread each visit); a hidden page holds no
+  body reader, runs no motion, takes no input and presents nothing, and keeps its scroll and open detail
+- Window: showing or hiding a kept page or the chat changes no environment value and no enabled state over its tree
+  (each return to a page cost 36 to 66 ms re-resolving it); whether it is shown is one object each surface holds, read only by the views that
+  act on it. Keyboard focus never rests on a hidden page or chat: the window puts it down the moment what holds it is
+  not shown, with no enabled state changed over a tree (disabling the hidden tree cost 36 to 77 ms a switch)
+- Window: a drawn page no longer redraws whole when its panel's reading state flips; only a page with nothing drawn
+  yet reads that state. Notices from the body are read by the notice lane itself, in a stable order, so a notice or a
+  count change no longer re-evaluates the whole shell.
+- Window: the chat answers a definite size itself, so showing or hiding it measures no transcript; a waiting spinner in
+  a hidden chat holds still; a page whose read failed keeps saying so while it is hidden
+- Memory: recalling a forgotten memory by its id says it was forgotten, where it said the id was not found, the same
+  words as an id that never existed. A forgotten presentation choice answers the same way, and the answer is given
+  only where any memory may be read
+- Mac hand: on a type that replaces, `after:{expect:"text"}` alone expects the text typed; it was refused as a bad
+  argument until the same text was written a second time
+- Mac hand: a point in a background window that another window covers is refused as needing the screen, with
+  `front:true` named, where it said only that the point was covered and to move the obstruction
+- Mind: the agent's thoughts are in the record a turn with the user replays. A thought the agent opened itself,
+  whose settled record names no one who steered it, that ended in words, sits in the history in the order it happened,
+  from what woke it through its words, and stays there; before, a thought reached the next turn once, as a clipped
+  line, and was gone. The retold "last thought" and thought lines are dropped for thoughts the history holds. A
+  thought's opening is never read as the user's: recall's latest prior user skips it and a searched one is labelled
+  `[thought]`
+- Mind: a thought keeps who steered what drove it earlier. An interrupted thought that resumes carries the sources of
+  its earlier happenings, and a thought driven by something from before the record is stamped as steered by an
+  unrecorded source
+- Mac hand: a drag into another app whose window lost the front after coming forward is refused saying so, where it
+  said nothing had come forward
+- Mind: the agent's own thought reads its recent life. A thought of its own (its hour, a care that moved, news of its
+  world) opened knowing nothing of what was said with the user that day; only a thought a trusted contact caused was
+  given that reading. The agent thinking alone now has the exchanges since it last looked, in clipped lines, and what it
+  did in every conversation
+- Attention: what the user changes by hand on a page reaches the agent as it happens, as a line it weighs like any other
+  news of its world. A Desk item the user edited, finished or removed was unknown to the agent until it next read the Desk
+- Attention: what a door's own thoughts came to fades by half each day. Every thought of the last week counted in full,
+  so one or two that came to nothing left a care worth a fifth to a third until the week ran out
+- Approvals: an ability approved on a card runs. The door checked the approved call, then checked the ability's own
+  body as a new call with no one left to ask, so the user's Approve ended as "It did not run"; one approval now admits
+  the call and, once, the body that call runs
+- Cards: a card whose control was pressed answers in plain words ("Started. Still waiting for it to finish.") instead of
+  naming its stored state ("The card is running.")
+- Window: moving between places swaps the tab row at once; the old place's tab words no longer fade over the new
+  place's for the length of the selection spring
+- Window: typing in the chat lays out the composer, not the window; the chat column, the transcript region the composer
+  is inset into and the conversations column each take the room they are given, so a keystroke no longer re-measures
+  the header, the transcript or the conversation list, and the Shotgun switch and the attachment menu are sized once per text size instead of on every pass
+- Mac: an act that brought an app forward while the agent's own window was in front no longer ends "outcome unknown"; handing
+  the front back to the agent's own app is confirmed by that app being in front, since its windows are never read
+- Mac: a single act takes `value` as its literal text when `text` is omitted, the same as a step, instead of refusing the call
+- Window: the agent's living mark renders off the main thread and a turn running elsewhere fades its glyph instead of
+  redrawing it, so motion that runs by itself no longer holds clicks and pages behind the display (minutes-long window
+  freezes while a turn waited with nothing compositing the window; about a second per six page shows otherwise)
+- Mind: the agent's own hour is offered through the whole absence, at the moment the user leaves and again each hour of
+  the user's day that closes while they stay away, and a new agent's turn weighs time alone into it, so the want of time
+  of its own gathers until it opens a thought (it was offered once, at the instant of leaving, and almost never opened)
+- Door: `find` no longer gives every result to one page because a word of the ask happens to name it ("wait until a
+  file changes" returned five `files` actions): a named page's actions lead only when they match a word beyond the page's
+  own name, and `queue.add` says it is how the agent waits for a time, the user, a message or a file change
+- Abilities: the card that asks the user to keep an ability the agent wrote lists what it declares, its rehearsals and
+  what it calls in plain lines (every field, strings quoted, empty ones named as nothing) where it showed raw JSON
+- Window: changing the page no longer re-resolves the whole window. The shell held the shown page's reader and named it
+  in the environment above the transcript and every page, so each switch cost about 40 ms there; a page now holds its own
+  reader wherever it is drawn, and the room pages share no longer measures them to answer an alignment question
+- Mac hand: the text an act declares for keyboard focus is checked against the field itself when only the field's description cannot be read and everything readable about it names no secret, as a named field already was; a single typed word in such a field (TextEdit) no longer ends as an unknown outcome, and the look still shows nothing it withholds
+- Mac: an act that names an app that is not open opens it behind and acts once it has landed, saying it opened the app
+  first, so "open TextEdit and type hello" is one call, not a go and then an act
+- Window: the window, the detail region, a page and a page's scroll each take the room they are given, so a size
+  offered from above (the window's least size, a stack weighing its children) is answered there and no longer
+  re-measures the whole page several times on every open
+- Window: each drawn layer owns its surface, so swapping a page's layers no longer holds the main thread until the
+  render server has shown the previous frame (the shared-surface path waited on it, for seconds on a busy Mac)
+- Window: the mood tint reads the chat column's rectangle from the column itself, not from a preference gathered over
+  the whole window's view tree on every update
+- Mac: an app the agent opens is its own act until macOS has brought it to the front, so the body no longer reports
+  the user as working in an app the agent just launched
+- Window: a card button in the chat that opens another page no longer freezes the window; the transcript's scroll view is
+  hidden after the view update that takes the chat off screen, not inside it, where keyboard focus held in the
+  transcript made AppKit read the view graph mid-update
+- Abilities: the card that asks the user to keep an ability's code shows the code as written, then what it declares,
+  its rehearsals, what it calls and the version it replaces, each under its own heading, not one line of JSON
+- Find: a word that names a page puts first only that page's actions the other words also match, so one page word
+  no longer fills every slot; an action's `warn` counts as its words
+- Provider: a request that never reached the provider (host not found, not connected) is not a failed turn; the
+  stem waits and sends when the provider can be reached, spending no reconnect and no budget attempt
+- Mac: a movement's wait, resume and settlement are exact: a handle step without a look is recorded
+  without one, so the identical call resumes after the step that went out instead of pressing it again, its remaining
+  handles read on the latest look of the same window; a wait's one
+  deadline, taken when it begins, bounds every read, its pacing and what it accepts; a sight verdict settles its
+  operation record before any declared result judges the reply, and a failed settlement stays in the step's and the
+  batch's result
+- Pages: a scrolling page builds only the rows on screen (each section's rows in a lazy stack); a page shown again
+  starts from the drawing its sessions hold (sections, width, control widths) instead of laying its rows out at width
+  zero and again; a row is drawn by small value-taking parts (`FaceRowPlan`, `FaceRowAct`) with stable identity; a
+  row's control width is measured in every look and read only where it lays out by it; a row's line and an inline
+  group place each part with the proposal it was measured with; drawn the same as before
+- Pages: a keyboard move or a moved selection to a row not built yet scrolls the page to it and focuses it when it is
+  built; a detail opened stays open when its row is built again; a control coming to a row is measured even at its
+  status's old width, and a house row's typed field is measured where it is drawn; a pending confirmation is let go
+  only when its row or control leaves, not when the section's look changes; a page's drawings are kept for the dozen
+  pages shown last, their control widths only for rows that still hold a control, and a page starts at the width its
+  sessions last measured; an inline group is placed by the plan it was measured with
+- History: the lineage also carries what the agent said to the user unasked in another conversation (a notice it
+  posted, what it said on waking), as a run with no question whose words no one untrusted steered; a unit ends at the
+  agent's last words; a mirrored answer (`answerFor`) and a card are not taken
+- Queue: a scheduled `say` is posted under the steering of the step that set it, so its row's stamp names who steered it
+- Returns: what comes back to the agent in a conversation says that its answer is said there, so a return is told once
+  instead of posted and then answered
+- The agent's own time: the hour is offered once per absence in the user's active hours, not once a local day, so its
+  drive gathers across the day's absences and what the agent makes of such hours sets how often it opens
+- History: the user's conversations are one lineage (`SessionStrand`). A turn with the user replays the user's whole
+  lineage with the agent across Mac chat, the phone and the owner's private Telegram chat, woven in the order it settled;
+  the held boundary, provider cache scope and whole-request replay follow the lineage; a user row names its door; the
+  recent-life reading no longer retells what the lineage holds; `history.strandConversations` counts what it drew on
+- History, the lineage's exchange: An exchange is one run: the user's question and every row carrying the same run id, through that run's answer. Another conversation's exchange is taken only on positive evidence: exactly one question of that run, spoken by the user at the user's own door and steered by no one untrusted, answered by the agent in the same run and steered by no one untrusted; nothing else of that conversation enters, and the same run is taken once, the turn's own conversation first. A member listed with messages and no transcript, or an answer
+  with no readable time, fails the turn; one instant bounds what the members give; a preview decides continuity on its
+  calling turn; the round's chat call is built once with the lineage's cache scope
+- Turn program: a nerve has no failure domain of its own. One that throws is the turn program throwing, named by nerve
+  and event, and the stem recovers it as any throwing step (kept version swapped in, turn replayed, trial set aside, the
+  agent told); the path where a throwing nerve went quiet for the rest of the turn is removed
+- Pages: a row is laid out in one pass (`FaceRowLine`), each part measured once per proposal instead of at nothing and at
+  infinity by every enclosing stack; a house row no longer rebuilds itself after measuring its control; a status whose actions
+  show on hover holds only its More menu at rest; an action strip builds each distinct fit once; a page mounted again starts at the width its session last measured, so its rows build once; drawn
+  the same as before
+- Window: the face records its own hitches; every main-thread pass busy past two frames while the window is seen is one
+  `hitch` line in `diagnostics/FaceLink.log` with its length, page, key state and the work it was doing, and the feed
+  line is built off the main thread without reflection
+- Face: the composer reads only the turn's id, so a streaming turn no longer redraws it while the user types; a Markdown document
+  shows its text at once and styles it when parsed off main, once per text; the pulsing dot rests while its window is hidden or
+  covered; portraits and attached images decode off main once per digest; one mouse monitor serves every session
+  row; transcript hover does no work while the pointer stays on the plain line it last resolved
+- Pages: a page the window has shown is drawn at once from what it holds on every later visit, with no "Reading…"; a reader
+  leaving no longer removes the page from the window, only a page its owner removes is gone; the shell observes the shown page
+  from the selection, and a page's sections are drawn once per posted value and its columns measured once per width
+- Hands: a pointer move or press travels from where the agent's hand last was along one deterministic minimum-jerk path
+  (70 to 260 ms by distance) before it lands, drags follow the same profile, and the on-screen agent pointer shows that path
+  with no easing of its own; the reach moves only the agent's pointer, and a press posts one move at its target, so the
+  user's cursor is not carried along the path
+
+- Mac acts flow as one movement that holds one window: a step can wait up to 15 s `until` text that window shows is there (or be
+  a wait step naming its text) with no model round trip, and a changed window or an unconfirmed step, a kept one included, stops
+  the flow; `after` gains one easy form, plain text on the window the act was admitted for, and every other form is admitted,
+  refused and judged as before
+- Mac acts: a result says what the agent saw after the input (`saw`: changed, unchanged, elsewhere) and is ok; a declared
+  expectation is judged apart (`expectation`: met, unmet, unread); only a blind act is unknown; act pictures are one short clause
+- Abilities: built-in guidance from persona files is gone: its reader, the door's `skills` page, `persona_list_skills`, and the
+  repo's persona templates and guidance bodies; `skill` and `skills` answer as the tools page, and `ability.list` no longer
+  returns `built_in_guidance` or `guidance_gaps`
+- Context: a context source is registered without a file and nothing watches one; the source file monitor, its event coalescer
+  and the file paths, allowed roots and directory reconciliation of source registrations are gone
+- Self: who the agent is, and its picture of the user (USER), live only in its memory; no document is printed when it changes or read
+  back, a change is one transaction in mind, and setup and reset write to mind. Persona documents an earlier version kept on disk
+  arrive once, on first open, and are never opened again; they stay where they are, yours to keep or remove
+- Dreams: a dream is held in mind, a row in the agent's memory store published with the night's boundary in one transaction;
+  an old dream is marked rested, never moved; the diary's Markdown files arrive once and are never read again; `mind.dream_diary`
+  drops `storage`, `unreadable_entries`, `unreadable_files` and `partial`, and a dream's citation name (`dream_diary/<name>.md`) finds it
+- An action approved after its turn ended runs under the turn it answers (or its own decision), so its record names a cause that exists; the elsewhere reading no longer stops on an act whose cause was never recorded
+- Arrival is total: every earlier persona document and diary file comes in, whatever its bytes or name; nothing is skipped,
+  left on disk unread or retried at the next start; both arrivals are part of opening the store, so a read the system refuses
+  stops the open with the cause
+- Door: a script call that ran with its effect unconfirmed throws with `answer`, what it returned (an act's text with its after-look),
+  caught or as `error.answer`; an act whose look was taken no longer sends the agent to `mac.look` for it
+- Door: a script's `form.value` is the declared answer field or else the one field holding the answer's rows, with
+  coverage and `r.more()` for either; a top-level script whose own code throws a TypeError after calls landed gets `answered`, each call's
+  answer by field name
+- Door: a call the agent made that landed is a value it keeps: `trace.calls {action}` gives its exact arguments back, and in a script
+  `app.past(action)` is the newest one and `.again({changes})` makes it again through the ordinary gates; a call whose arguments
+  were secret, redacted, rewritten or over 16 KiB is not kept, and a turn an untrusted voice steers gets none
+- Face: a text field that saved shows what was saved, not the value from before the save
+- Telegram: a turn from someone who is not the user is told so in its current facts, and an approval or card it raises goes
+  to the user's own doors, not into the group the sender is in
+- Door: `agent.read {await_jobs, wait_seconds}` waits at most that long and names the lines still working; a shell command
+  holding a NUL is refused naming it (`nul_in_command`); `turn.assembly` outside the agent's own unsteered conversation
+  answers `resident_turn_required`; an unreadable persona document's message is the cause alone
+- Door: every action line ends with what the action answers (`→ items[{name, size_bytes}], has_more`): what it declares, filled in by
+  the field names of the answers it has given; the door's own description carries it for the agent's most used actions
+- Door: a Stop during the body's automatic read after a script or batch step leaves that step its own result
+- Self: a way of being the agent undertakes when its owner asks ("I'll lead with the answer from now on") is held: the exact sentence
+  arrives in its self from the next turn, written by the agent with where it came from, once, and rests with the oldest lessons at night
+- Desk: a pursuit refused at the cap names the open pursuits holding it; a step held only by a parent names that parent; a queue row's
+  `waits_on` no longer repeats its `when`; a refused `desk.close` says nothing was closed
+- Mac hand: an act calls its after-read a change only when the window is not known to differ; `mac.wait` no longer matches the page's own
+  menu hint, says when the text was there at the first read, and reports a partial read; a `mac.go` landing sends the page once
+- Contacts: `claude.sessions` reads complete when an index row has no CLI session; `agent.accept` settles as recorded; an exact exchange
+  read takes a conversation label
+- Abilities: `ability.read` shows an executable part's code, declarations and verb arguments from one saved version;
+  `ability.read-version` reads the turn program's bodies by digest; a save that calls an app action through `host` is told the call to use
+- Dreams: a pass reads new memories from where the last pass's material ended and sees every one in its window
+- Memories: the Forget confirmation says what forgetting does
+- Setup: the names form checks your name by the profile's own rule; the account step offers Skip only when skipping works; a greeting
+  that fails right after setup shows as a notice
+- Window: the palette's first arrow press moves off the row Return opens; an attachment's remove button names its file
+- Phone: a notification whose receipt could not be handed to the Mac stays owed; Show the whole message appears only where it can work
+- Body: a clipped posture directive ends in an ellipsis; a partial disk-accounting day says so in Doctor; the turn's terminal record
+  counts model rounds once
+- Door: in a script, `form.value` is never empty: an action that names no answer field gives the whole answer
+- Door: a script that did the work and checked it can end the turn in its own words by returning `{say}`; when every call landed and
+  nothing waits on anyone the words are said with no further model round, otherwise the result comes back to the agent
+- Door: the script line of the door now says what every answer carries (`r.form` and `r.more()`), so a script reads to the end and decides
+- Self: who the agent is lives in its own memory as paragraphs, each with who wrote it and when, keeping its own history
+- Self: the agent can take what it remembers to heart, and those memories stop coming back as recall; it can rest a part of itself into
+  memory, where it is still recalled when the moment calls for it
+- Night: when approved lessons outgrow their room, the oldest is rested into memory with its exact words, no longer summarised away
+- Personality: the page shows what lately arrived in the agent's self or left it, by whom and why
+- First conversation: a new agent whose greeting raised a permission card still writes who it is from the person's answer; before, the
+  answer was kept only as a memory
+- Telegram: words from someone the user admitted who is not the user are still heard and answered, but the agent no longer remembers them
+  as the user's own or lets them settle what the user asked for
+- Hands: a declared text that the field holds verifies even where the look withholds it as a possible secret (a one-word "Ridge" in
+  TextEdit); a different text there is a mismatch whose reading is withheld, and a field secret by what it is is still never compared
+
 ## 0.6.29 — the end of a reply holds still (2026-12-13)
 
 - Chat: a finished reply is not hidden and typed out again for a frame at turn end; the turn line's space eases open and closed with its fade,

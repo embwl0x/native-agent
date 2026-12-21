@@ -65,7 +65,15 @@ public enum PeerDataTaintDispatcher {
             let id = String(source.dropFirst(5))
             return .init(id: id, name: trust.doorName(id))
         }
-        let named = ToolNameAliases.ranCall(tool, input: input).input
+        let ran = ToolNameAliases.ranCall(tool, input: input)
+        let named = ran.input
+        let untrustedBridge = bridge && !PeerDataTaint.trustedTurn(turn, trust: { trust })
+        if ran.tool == "rewrite_memory", named["context_topics"] != nil, named["context_topics"] != .null,
+           !steering.isEmpty || untrustedBridge {
+            throw ToolFailureError("A peer-steered turn cannot change when this agreement comes to mind.",
+                argumentPath: "args.context_topics", effects: .none, code: "memory_restatement_steered", status: .refused,
+                instruction: "Restate context_topics from a turn without peer steering.", recovery: .correctArguments)
+        }
         let toldBy = named["provenance"]?.stringValue?.lowercased() == "told" ? named["provenance_by"]?.stringValue?.lowercased() : nil
         if peers.isEmpty, (named["roots"] ?? .null) != .null || (toldBy != nil && toldBy != "user" && toldBy != "self") {
             peers = Set(through + PeerDataTaint.trustedTurnCandidates(turn)).filter { $0.hasPrefix("peer:") && $0.count > 5 }.sorted().map {
@@ -73,7 +81,7 @@ public enum PeerDataTaintDispatcher {
                 return .init(id: id, name: trust.doorName(id))
             }
         }
-        if peers.isEmpty, bridge, !PeerDataTaint.trustedTurn(turn, trust: { trust }) {
+        if peers.isEmpty, untrustedBridge {
             peers = [.init()]
         }
         return try PeerTurnEffectPolicy.memoryTellers(tool: tool, input: input, peers: peers,

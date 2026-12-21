@@ -340,20 +340,17 @@ extension MemoryStorage {
         }
     }
 
-    static func demoteSuperseded(
-        dataRoot: URL,
+    static func reviewedSupersessionTarget(
         _ superseding: SupersedingAcceptance,
-        by replacement: inout StoredMemory,
-        in db: Database,
-        namedScope: Bool,
-        restatesOwnPast: Bool = false
+        replacing replacementID: String,
+        in db: Database
     ) throws -> StoredMemory {
-        guard superseding.targetId != replacement.id else {
+        guard superseding.targetId != replacementID else {
             throw ToolFailureError("Update target is the accepted memory itself; nothing to supersede.", effects: .none,
                 code: "memory_supersession_self", status: .refused,
                 instruction: "Keep the existing record; a memory cannot supersede itself.", recovery: .terminal)
         }
-        guard var row = try Row.fetchOne(db, sql: """
+        guard let row = try Row.fetchOne(db, sql: """
             SELECT * FROM memories
             WHERE id = ? AND status = 'active'
               AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
@@ -367,6 +364,18 @@ extension MemoryStorage {
                 "memory this update replaces (\(superseding.targetId)) changed since the update was staged"
             )
         }
+        return row
+    }
+
+    static func demoteSuperseded(
+        dataRoot: URL,
+        _ superseding: SupersedingAcceptance,
+        by replacement: inout StoredMemory,
+        in db: Database,
+        namedScope: Bool,
+        restatesOwnPast: Bool = false
+    ) throws -> StoredMemory {
+        var row = try reviewedSupersessionTarget(superseding, replacing: replacement.id, in: db)
         if row.metadata?.objectValue?["pinned"] == .bool(true) {
             func rulingDate(_ memory: StoredMemory) throws -> Date {
                 let raw: String

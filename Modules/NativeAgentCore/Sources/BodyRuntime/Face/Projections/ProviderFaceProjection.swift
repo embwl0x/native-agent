@@ -1,12 +1,22 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `ProviderFaceProjection.swift` | Ordered off-main provider settings and conversation control projection |
+// Blueprint: | `ProviderFaceProjection.swift` | Publish prepared composer controls in order, rebuilding off main only for changed provider or catalog inputs |
+
+struct ComposerMenuInputs: Sendable, Equatable {
+    let providers: [ProviderInfo]
+    let catalog: ModelCatalogResponse?
+
+    init(_ settings: ProviderSettingsSnapshot?) {
+        providers = settings?.providers ?? []
+        catalog = settings?.catalog
+    }
+}
 
 enum ProviderFaceChange: Sendable {
     case snapshot(ProviderSettingsSnapshot)
     case failure(String)
-    case session(String, ProviderSessionPresentation)
+    case session(String, ProviderSessionPresentation, preparedWith: ComposerMenuInputs)
     case retireSessions
     case status(saving: Bool)
     case delivery(FaceDeliveryReceipt)
@@ -35,8 +45,9 @@ actor ProviderFaceProjection {
                 let disclosed = NativeAppSecretRedactor.redactText(detail)
                 value.error = disclosed
                 value.readiness = .unavailable(disclosed)
-            case .session(let id, let session):
-                value.sessions[id] = session.prepared(settings: value.snapshot)
+            case .session(let id, let session, let preparedWith):
+                let current = ComposerMenuInputs(value.snapshot)
+                value.sessions[id] = preparedWith == current ? session : session.prepared(with: current)
             case .retireSessions:
                 value.sessions = [:]
             case .status(let saving):
@@ -52,22 +63,25 @@ actor ProviderFaceProjection {
 
 extension ProviderSettingsFace {
     mutating func apply(snapshot: ProviderSettingsSnapshot) {
+        let menu = ComposerMenuInputs(snapshot)
+        if !sessions.isEmpty, menu != ComposerMenuInputs(self.snapshot) {
+            sessions = sessions.mapValues { $0.prepared(with: menu) }
+        }
         self.snapshot = snapshot
         self.error = nil
-        self.sessions = sessions.mapValues { $0.prepared(settings: snapshot) }
         self.readiness = snapshot.readiness
         self.chatChoice = snapshot.selection(for: "chat")
     }
 }
 
 extension ProviderSessionPresentation {
-    func prepared(settings: ProviderSettingsSnapshot?) -> Self {
-        let groups = ChatComposerModelGroup.groups(connections: settings?.providers ?? [], catalog: settings?.catalog,
+    func prepared(with menu: ComposerMenuInputs) -> Self {
+        let groups = ChatComposerModelGroup.groups(connections: menu.providers, catalog: menu.catalog,
                                                    providerID: choice?.provider ?? "", selectedModel: choice?.model)
         let models = Dictionary(groups.map { group in
             (group.id, Dictionary(group.models.map { model in
                 (model.id, ProviderModelPresentation(model: model,
-                    efforts: ProvidersFacade.reasoningOptions(from: settings?.catalog, selectedModel: model)))
+                    efforts: ProvidersFacade.reasoningOptions(from: menu.catalog, selectedModel: model)))
             }, uniquingKeysWith: { first, _ in first }))
         }, uniquingKeysWith: { first, _ in first })
         return Self(controls: .init(contract: contract, choice: choice, providerGroups: groups, models: models),

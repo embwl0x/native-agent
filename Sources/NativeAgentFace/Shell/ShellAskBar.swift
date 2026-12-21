@@ -5,7 +5,6 @@ import NativeAgentShared
 
 struct ShellAskBar: View {
     @Environment(AppModel.self) private var appModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let page: String
     @State private var openIssue: String?
     @FocusState private var focused: Bool
@@ -43,13 +42,7 @@ struct ShellAskBar: View {
             }
             .padding(NativeAgentShellLayout.plateInsets)
             .houseSurface(in: shape)
-            .overlay {
-                shape
-                    .strokeBorder(NativeAgentShell.text, lineWidth: focused ? 2 : 0)
-                    .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: focused)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+            .shellFocusRing(shape, focused: focused)
         }
     }
 
@@ -82,9 +75,14 @@ struct ShellAskBar: View {
 
     private func message(_ words: String) -> String? {
         if UserMessageIntentSignals.isControlHandoff(words) || UserMessageIntentSignals.isTakeOver(words) { return words }
-        guard case .string(let id)? = ApplicationLifetime.shared.visiblePageInput?["page"],
-              let name = QuietPages.page(named: id)?.title else { return nil }
-        let title = PartFace.oneLine(name, limit: 80)
+        let shown = if page.hasPrefix(SurfaceLayout.pagePrefix) {
+            QuietPages.page(named: String(page.dropFirst(SurfaceLayout.pagePrefix.count)))
+        } else {
+            SidebarItem(rawValue: page).flatMap(QuietPages.shown)
+        }
+        guard let shown else { return nil }
+        let id = shown.id
+        let title = PartFace.oneLine(shown.title, limit: 80)
         if let opened = appModel.face.slot(.page(id)).value(as: PartFaceSnapshot.self)?.drawnFace?.opened,
            case .page(let target, let item)? = FaceLink(opened.link), target == id,
            item.map({ !$0.contains(where: \.isWhitespace) && $0.count <= 120 }) != false {
@@ -96,7 +94,7 @@ struct ShellAskBar: View {
 
     private func open(_ session: String) {
         Task { @MainActor in
-            do { try await MacFaceLinks.follow(FaceDestination(page: "chat", item: nil, session: session, message: nil), appModel: appModel) }
+            do { try await MacFaceLinks.follow(FaceDestination(page: "chat", item: nil, session: session, message: nil)) }
             catch { openIssue = error.localizedDescription }
         }
     }
@@ -116,7 +114,7 @@ struct AskBarSent: Equatable {
 private struct ShellAskNote: View {
     let text: String
     var body: some View {
-        Text(text).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary).lineLimit(1)
+        Text(text).font(ShellType.caption).foregroundStyle(ShellInk.quiet).lineLimit(1)
     }
 }
 
@@ -152,13 +150,11 @@ private struct ShellAskedLine: View {
     var body: some View {
         let summary = appModel.turnPart("askBarTurn", for: sent.session, TurnSummary.init)
         let line = Self.line(summary, sent: sent)
-        HStack(spacing: NativeAgentSpacing.xs) {
-            if line.needsYou {
-                Circle().fill(NativeAgentShell.needsYou).frame(width: 6, height: 6).accessibilityHidden(true)
-            }
+        HStack(spacing: NativeAgentShellLayout.dotGap) {
+            if line.needsYou { NeedsYouDot() }
             Text(line.text)
                 .font(ShellType.caption)
-                .foregroundStyle(NativeAgentShell.secondary)
+                .foregroundStyle(ShellInk.quiet)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Open chat", action: open)

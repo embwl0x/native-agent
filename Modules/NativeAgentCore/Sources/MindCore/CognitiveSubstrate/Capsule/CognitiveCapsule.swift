@@ -3,29 +3,7 @@ import Foundation
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `CognitiveCapsule.swift` | Prompt capsule, pinned request, felt frame and sleep or dream evidence |
-
-public struct CognitiveSleepDreamReading: Sendable, Equatable {
-    public struct Completion: Sendable, Equatable {
-        public let id: UUID
-        public let occurredAt: Date
-
-        public init(id: UUID, occurredAt: Date) {
-            self.id = id
-            self.occurredAt = occurredAt
-        }
-    }
-
-    public let beganAt: Date?
-    public let completion: Completion?
-    public let failure: String?
-
-    public init(beganAt: Date?, completion: Completion? = nil, failure: String? = nil) {
-        self.beganAt = beganAt
-        self.completion = completion
-        self.failure = failure
-    }
-}
+// Blueprint: | `CognitiveCapsule.swift` | Prompt capsule, pinned request and felt frame |
 
 public struct CognitiveCapsuleRequest: Sendable, Equatable {
     public var surface: String
@@ -41,7 +19,6 @@ public struct CognitiveCapsuleRequest: Sendable, Equatable {
     public var previousUserTurnAt: Date?
     public var usualQuietSincePreviousUserTurn: TimeInterval = 0
     public var speaker: String?
-    public var sleepDream: CognitiveSleepDreamReading?
 
     public var resolvedTurnKind: CognitiveTurnKind {
         turnKind ?? .debug
@@ -58,8 +35,7 @@ public struct CognitiveCapsuleRequest: Sendable, Equatable {
         turnKind: CognitiveTurnKind? = nil,
         fromUser: Bool = false,
         previousUserTurnAt: Date? = nil,
-        speaker: String? = nil,
-        sleepDream: CognitiveSleepDreamReading? = nil
+        speaker: String? = nil
     ) {
         self.surface = surface
         self.userMessage = userMessage
@@ -74,7 +50,6 @@ public struct CognitiveCapsuleRequest: Sendable, Equatable {
         self.fromUser = fromUser
         self.previousUserTurnAt = previousUserTurnAt
         self.speaker = speaker
-        self.sleepDream = sleepDream
     }
 }
 public struct CognitiveFeelingFrame: Sendable, Equatable {

@@ -65,6 +65,8 @@ final class iCloudSyncEngine {
             personality = nil
         }
         voicePreference = nil
+        roomWindows = [:]
+        acceptedOtherRooms = []
         sessions = []
         helpersSnapshot = nil
         surfaceLayout = nil
@@ -90,7 +92,13 @@ final class iCloudSyncEngine {
         approvalsSnapshotLoaded = false
         NativeAgentMobileShortcuts.updateAppShortcutParameters()
     }
-    var sessions: [ChatSession] = []
+    var sessions: [ChatSession] = [] {
+        didSet { refreshRoomEligibility() }
+    }
+    var snapshotPairingIsCurrent: Bool {
+        guard let snapshotPairing else { return false }
+        return snapshotPairing == AgentNameCache.fingerprint(pairingStore?.iCloudPairingSecret)
+    }
     var helpersSnapshot: MobileHelpersSnapshot?
     var surfaceLayout: SurfaceLayoutAvailability?
     var sessionNavigation: ChatSessionNavigation?
@@ -102,6 +110,8 @@ final class iCloudSyncEngine {
         return id
     }
     var chatTranscripts: [String: PublishedTranscript] = [:]
+    @ObservationIgnored var roomWindows: [String: RoomWindow] = [:]
+    @ObservationIgnored var acceptedOtherRooms: [OtherRoomExchange] = []
     var health: RuntimeHealth?
     var organismLivingStatus: OrganismLivingStatusFile?
     var runs: [RunRecord] = []

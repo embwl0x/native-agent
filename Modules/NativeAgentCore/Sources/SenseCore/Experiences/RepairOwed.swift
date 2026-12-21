@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 
-// Blueprint: | `RepairOwed.swift` | Repair births preserve supplied steering and settle on owner evidence |
+// Blueprint: | `RepairOwed.swift` | Repair births preserve steering and failed operations, settle on matching evidence and allow deliberate release |
 
 public enum RepairOwed {
     public struct Owing: Codable, Sendable, Equatable {
@@ -25,7 +25,7 @@ public enum RepairOwed {
 
     public enum Move: Codable, Sendable, Equatable {
         case owe(Owing)
-        case settle(operation: String, evidence: Experience.Ref, owedBy: String? = nil)
+        case settle(operation: String, evidence: Experience.Ref, owedBy: String? = nil, run: RepairDebt.AbilityRun? = nil)
         case settleOwner(String, evidence: Experience.Ref)
         case letGo(operation: String, reason: ObligationPhase.LetGo, words: String)
     }
@@ -71,14 +71,15 @@ public enum RepairOwed {
     public static func owing(id: String, kind: Experience.Kind, steeredBy: [String] = ["unrecorded"], cause: [String] = [],
                              evidence: [Experience.Ref] = [], operation: String, owner: String, words: String?,
                              lever: String? = nil, nextCall: String? = nil, tap: String? = nil, status: String = "failed",
-                             receipt: Experience? = nil) -> Owing {
+                             receipt: Experience? = nil, run: RepairDebt.AbilityRun? = nil) -> Owing {
         let destination = tap == nil ? "self" : "person"
         var debt = receipt ?? Experience(id: id + ":" + UUID().uuidString.lowercased(), kind: kind, cause: cause, evidence: evidence,
                                          outcome: .init(domain: operation, status: status, effects: Experience.Effects.none),
                                          addressedTo: [destination], steeredBy: steeredBy)
         debt.face = words.map { Experience.Face(words: $0, artifacts: []) }
         debt.owes["repair"] = .init(to: destination)
-        debt.claims = (receipt?.claims ?? []) + RepairDebt(owner: owner, operation: operation, lever: lever, nextCall: nextCall, tap: tap).claims
+        let repair = RepairDebt(owner: owner, operation: operation, lever: lever, nextCall: nextCall, tap: tap, run: run)
+        debt.claims = (receipt?.claims ?? []) + repair.claims
         return Owing(debt: debt, receipt: receipt, operation: operation, owner: owner,
                      met: .init(source: receipt == nil ? "repeat" : "act", id: receipt?.id ?? id))
     }
@@ -86,9 +87,10 @@ public enum RepairOwed {
     @discardableResult
     public static func owe(_ dataRoot: URL, id: String, kind: Experience.Kind, steeredBy: [String] = ["unrecorded"], cause: [String] = [],
                            evidence: [Experience.Ref] = [], operation: String, owner: String, words: String,
-                           lever: String? = nil, nextCall: String? = nil, tap: String? = nil, status: String = "failed") -> Task<Void, Never> {
+                           lever: String? = nil, nextCall: String? = nil, tap: String? = nil, status: String = "failed",
+                           run: RepairDebt.AbilityRun? = nil) -> Task<Void, Never> {
         ExperienceStore.record(dataRoot, "repair:" + operation, [.repair(.owe(owing(id: id, kind: kind, steeredBy: steeredBy, cause: cause,
-            evidence: evidence, operation: operation, owner: owner, words: words, lever: lever, nextCall: nextCall, tap: tap, status: status)))])
+            evidence: evidence, operation: operation, owner: owner, words: words, lever: lever, nextCall: nextCall, tap: tap, status: status, run: run)))])
     }
 
     public static func owe(_ store: isolated ExperienceStore, id: String, kind: Experience.Kind, steeredBy: [String] = ["unrecorded"],
@@ -102,17 +104,18 @@ public enum RepairOwed {
     static func move(_ move: Move, in store: isolated ExperienceStore) throws {
         switch move {
         case .owe(let owing): try owe(owing, in: store)
-        case .settle(let operation, let evidence, let owedBy):
+        case .settle(let operation, let evidence, let owedBy, let run):
             if let owedBy, try openDebts(store, operation: operation, owner: owedBy).isEmpty { return }
-            try settle(store, operation: operation, evidence: evidence)
+            try settle(store, operation: operation, evidence: evidence, run: run)
         case .settleOwner(let owner, let evidence):
-            for owed in try store.open(claiming: ["owner: " + owner])
-                where owed.owes["repair"]?.phase.isSettled == false && RepairDebt(owed).owner == owner {
+            for owed in try store.open(claiming: ["owner: " + owner]) where owed.owes["repair"]?.phase.isSettled == false {
+                let repair = RepairDebt(owed)
+                guard repair.owner == owner, !repair.requiresRun else { continue }
                 try store.append([.obligation(key: "repair", phase: .accepted, evidence: evidence)], to: owed.id)
             }
         case .letGo(let operation, let reason, let words):
             for owed in try store.open(claiming: RepairDebt.settlingLines(operation)) where owed.owes["repair"]?.phase.isSettled == false
-                && RepairDebt(owed).isSettled(by: operation) {
+                && RepairDebt(owed).concerns(operation) {
                 try store.append([.claim(.init(claim: "let go: " + words, evidence: [])), .letGo(key: "repair", reason: reason)], to: owed.id)
             }
         }
@@ -121,8 +124,13 @@ public enum RepairOwed {
     private static func owe(_ owing: Owing, in store: isolated ExperienceStore, durable: Bool = false) throws {
         if try store.experience(owing.debt.id)?.owes["repair"] != nil { return }
         let found: Experience?
-        do { found = try openDebt(store, operation: owing.operation, owner: owing.owner) }
-        catch {
+        do {
+            let incoming = RepairDebt(owing.debt)
+            found = try openDebts(store, operation: owing.operation, owner: owing.owner).first {
+                let prior = RepairDebt($0)
+                return prior.requiresRun == incoming.requiresRun && prior.failed == incoming.failed
+            }
+        } catch {
             if let receipt = owing.receipt { try store.begin(receipt, durable: durable) }
             throw error
         }
@@ -176,10 +184,19 @@ public enum RepairOwed {
         }
     }
 
-    public static func settle(_ store: isolated ExperienceStore, operation: String, evidence: Experience.Ref) throws {
-        for owed in try store.open(claiming: RepairDebt.settlingLines(operation)) where owed.owes["repair"]?.phase.isSettled == false
-            && RepairDebt(owed).isSettled(by: operation) {
-            try store.append([.obligation(key: "repair", phase: .accepted, evidence: evidence)], to: owed.id)
+    public static func settle(_ store: isolated ExperienceStore, operation: String, evidence: Experience.Ref,
+                              run: RepairDebt.AbilityRun? = nil) throws {
+        for owed in try store.open(claiming: RepairDebt.settlingLines(operation)) where owed.owes["repair"]?.phase.isSettled == false {
+            let recovery = RepairDebt(owed).recovery(by: operation, run: run)
+            var changes: [ExperienceStore.Change] = []
+            if let words = recovery.words {
+                let claim = RepairDebt.comparison + words
+                if !owed.claims.contains(where: { $0.claim == claim }) {
+                    changes.append(.claim(.init(claim: claim, evidence: [evidence])))
+                }
+            }
+            if recovery.accepted { changes.append(.obligation(key: "repair", phase: .accepted, evidence: evidence)) }
+            if !changes.isEmpty { try store.append(changes, to: owed.id) }
         }
     }
 
@@ -188,7 +205,7 @@ public enum RepairOwed {
             ExperienceStore.record(dataRoot, "repair:" + operation) { store in
                 do {
                     try await store.requireLandedWrites(queue: "repair:" + operation)
-                    for owed in try await openDebts(store, operation: operation, owner: owner) {
+                    for owed in try await openDebts(store, operation: operation, owner: owner) where !RepairDebt(owed).requiresRun {
                         try await store.append([.obligation(key: "repair", phase: .accepted, evidence: evidence)], to: owed.id, durable: true)
                     }
                     completion.resume()
@@ -216,8 +233,9 @@ public enum RepairOwed {
     }
 
     @discardableResult
-    public static func settle(_ dataRoot: URL, operation: String, evidence: Experience.Ref) -> Task<Void, Never> {
-        ExperienceStore.record(dataRoot, "repair:" + operation, [.repair(.settle(operation: operation, evidence: evidence))])
+    public static func settle(_ dataRoot: URL, operation: String, evidence: Experience.Ref,
+                              run: RepairDebt.AbilityRun? = nil) -> Task<Void, Never> {
+        ExperienceStore.record(dataRoot, "repair:" + operation, [.repair(.settle(operation: operation, evidence: evidence, run: run))])
     }
 
     @discardableResult

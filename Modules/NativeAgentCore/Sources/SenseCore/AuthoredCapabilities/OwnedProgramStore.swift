@@ -121,6 +121,16 @@ public struct OwnedProgramStore: Sendable {
         return retained.candidate
     }
 
+    package func retainedPart(id: String, digest: String, in snapshot: AbilityStore.CatalogSnapshot) throws
+        -> (slot: AbilityStore.Slot, file: AbilityStore.File, candidate: Candidate)? {
+        let match = try retained(id: id, in: snapshot.source, including: { $0.kind == .part && $0.pathExtension == "js" },
+            matching: { $0.digest == digest })
+        if let match, !match.candidate.program.isPart {
+            throw SenseFailure(code: "integrity", message: "The retained part contains a different kind of program.")
+        }
+        return match
+    }
+
     package struct Selection: Sendable {
         package let candidate: Candidate
         package let path: URL
@@ -605,14 +615,16 @@ public struct OwnedProgramStore: Sendable {
         }
     }
 
-    private func retained(id: String, matching: (Candidate) -> Bool) throws
+    private func retained(id: String, in snapshot: AbilityStore.FileSnapshot? = nil,
+                          including: (AbilityStore.File) -> Bool = { $0.metadata["candidate"] != nil },
+                          matching: (Candidate) -> Bool) throws
         -> (slot: AbilityStore.Slot, file: AbilityStore.File, candidate: Candidate)? {
-        let files = try abilities.fileSnapshot().value
+        let files = try snapshot ?? abilities.fileSnapshot().value
         var failures: [String] = []
         for slot in [AbilityStore.Slot.current, .previous, .next] {
             do {
                 _ = try AbilityStore.fileName(id: id, slot: slot, pathExtension: "js")
-                if let file = try files.file(id: id, slot: slot, in: abilities), file.metadata["candidate"] != nil {
+                if let file = try files.file(id: id, slot: slot, in: abilities), including(file) {
                     let candidate = try decode(file, in: files)
                     if matching(candidate) { return (slot, file, candidate) }
                 }

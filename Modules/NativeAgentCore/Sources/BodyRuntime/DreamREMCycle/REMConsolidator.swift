@@ -216,7 +216,7 @@ public actor REMConsolidator {
     }
 
     private func readREMDreamEvidence() async throws -> REMDreamEvidence {
-        let pendingEntries = try FileBackedDreamDiary(dataRoot: dataRoot).entriesSince(nil)
+        let pendingEntries = try await DreamDiary(dataRoot: dataRoot).unrested()
         var entries: [ReadableDream] = []
         var unavailableSections: [String] = []
         var entrySources: [String: [String]] = [:]
@@ -259,16 +259,16 @@ public actor REMConsolidator {
 
     private func selectREMProposals(evidence: REMDreamEvidence, tombStore: REMTombstoneStore) async throws
         -> (kept: [REMProposalRow], tombSkips: Int) {
-        let growthBody = try readGrowthBody()
+        let growthBody = try await Self.growthText(dataRoot: dataRoot)
         let contextDocs = try await readDreamPersonaDocs(
             dataRoot: dataRoot, personaRoot: personaRoot, surface: "rem", preview: false
         )
-        let bypassSystem = try Self.remBypassSystemPrompt(contextDocs: contextDocs)
+        let bypassSystem = try Self.remBypassSystemPrompt(persona: contextDocs.prompt)
         let entries = evidence.entries
         guard !entries.isEmpty else { return ([], 0) }
         let distilled = try await consolidate(
             entries: entries, growthBody: growthBody, identities: evidence.identities, reflectionMaterial: evidence.reflectionMaterial, tombStore: tombStore,
-            system: bypassSystem, surface: "rem", systemGrowthBody: contextDocs["GROWTH.md"])
+            system: bypassSystem, surface: "rem", systemGrowthBody: contextDocs.texts["GROWTH"])
         let parseErrors = distilled.parseErrors
         let evidenceDrops = distilled.evidenceDateDrops
         let targetDrops = distilled.targetMismatchDrops
@@ -311,7 +311,7 @@ public actor REMConsolidator {
             try Task.checkCancellation()
             let evicted = try await runGrowthEviction(proposalRows: growthProposalRows)
 
-            try Self.emitREMPinsIndex(dataRoot: dataRoot)
+            try await Self.emitREMPinsIndex(dataRoot: dataRoot)
 
             try Task.checkCancellation()
             let moved = try await archiveDreams()
@@ -402,20 +402,19 @@ public actor REMConsolidator {
     }
 
 
-    private func readGrowthBody() throws -> String {
-        let url = personaRoot.appendingPathComponent("GROWTH.md")
-        do { return try PersonaEngine.readPersonaDocument(at: url) }
-        catch {
-            throw PersonaEngineError.rootUnreadable(
-                reason: "cannot read \(url.path): \(error.localizedDescription). Repair or restore this document before continuing."
-            )
+    static let growthMissing = PersonaEngineError.underlying("GROWTH is not held in mind.")
+
+    static func growthText(dataRoot: URL) async throws -> String {
+        guard let text = try await MemoryStore.selfStorage(dataRoot: dataRoot).selfText(document: "GROWTH") else {
+            throw growthMissing
         }
+        return text
     }
 
     fileprivate static func remBypassSystemPrompt(
-        contextDocs: [String: String]
+        persona: String
     ) throws -> String {
-        return try completionPolicy("rem-proposal", section: "system", arguments: [renderDreamPersonaDocs(contextDocs)])
+        return try completionPolicy("rem-proposal", section: "system", arguments: [persona])
     }
 
 
@@ -463,48 +462,30 @@ public actor REMConsolidator {
     }
 
 
-    public static func emitREMPinsIndex(dataRoot: URL) throws {
+    public static func emitREMPinsIndex(dataRoot: URL) async throws {
         let store = REMProposalStore(dataRoot: dataRoot)
-        try CredentialFileLock.withLock(store.proposalsURL) {
-            try emitREMPinsIndexLocked(store: store)
+        try await DurableFiles.withFileLock(store.proposalsURL) {
+            let out = try await Self.projectREMPins(store: store) { try await Self.growthText(dataRoot: dataRoot) }
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys, .prettyPrinted]
+            try DurableFiles.writeDataAtomicDurable(try enc.encode(out), to: Self.pinsIndexURL(dataRoot: dataRoot))
         }
-    }
-
-    private static func emitREMPinsIndexLocked(store: REMProposalStore) throws {
-        let pinsURL = pinsIndexURL(dataRoot: store.dataRoot)
-        let out = try projectREMPins(store: store, growthURL: pinsGrowthURL(dataRoot: store.dataRoot))
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.sortedKeys, .prettyPrinted]
-        let data = try enc.encode(out)
-        try DurableFiles.writeDataAtomicDurable(data, to: pinsURL)
     }
 
     static func pinsIndexURL(dataRoot: URL) -> URL { dataRoot.appendingPathComponent("rem_pins.json") }
 
-    static func pinsGrowthURL(dataRoot: URL) -> URL {
-        PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot).appendingPathComponent("GROWTH.md")
-    }
-
     static func projectREMPins(
-        store: REMProposalStore, growthURL: URL, beforeReadingGrowth: () throws -> Void = {}
-    ) throws -> [String: [REMPin]] {
+        store: REMProposalStore, growth: () async throws -> String
+    ) async throws -> [String: [REMPin]] {
         let rows = try store.loadAllStrictly()
         let approved = rows.filter {
             $0.status == "approved" && REMProposalStore.supportsProposalTarget($0.targetDoc)
         }
         guard !approved.isEmpty else { return [:] }
-        try beforeReadingGrowth()
-        let document: String
-        do {
-            document = try PersonaEngine.readPersonaDocument(at: growthURL)
-        } catch {
-            throw PersistenceCoreError.ioFailure(
-                "REM pins could not be derived from \(growthURL.path): \(error.localizedDescription). "
-                    + "Preserve the existing index and repair the document before rebuilding pins.")
-        }
+        let document = try await growth()
         let live = approved.filter { Self.pinIsLive($0.proposalText, inDocument: document) }
         let sorted = live.sorted { $0.createdAt > $1.createdAt }.prefix(3)
-        return [growthURL.lastPathComponent: sorted.map { REMPin(id: $0.id, text: $0.proposalText, createdAt: $0.createdAt) }]
+        return ["GROWTH.md": sorted.map { REMPin(id: $0.id, text: $0.proposalText, createdAt: $0.createdAt) }]
     }
 
     static func pinIsLive(_ text: String, inDocument document: String) -> Bool {

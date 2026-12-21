@@ -496,7 +496,7 @@ public struct AbilityStore: Sendable {
         } else {
             try Self.validateCounters(state)
         }
-        let bytes = try JSONValue.object(state).serializedData(pretty: true)
+        let bytes = try JSONValue.object(state).serializedData(pretty: false)
         let written = try DurableFiles.writeDataAtomicDurable(bytes, to: url, trackingRevision: true)
         if let walk = Self.walk, let written, let info = try Self.fileStatus(url), SnapshotTailOpLog.FileStamp(info) == written {
             var current = held

@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `KnowledgeGraphView.swift` | Shared graph collection and selected item demands; the native canvas is a page leaf |
+// Blueprint: | `KnowledgeGraphView.swift` | Shared graph collection and selected item demands; the native canvas is a page leaf; the graph's list draws in the house look (`facePageKit`, its view filters local plain calls, so they are the house segments, switches and field) while an entity's own detail and the upkeep sheet draw as before |
 
 struct KnowledgeGraphView: View {
     private static let clockNotifications = Publishers.MergeMany([
@@ -13,6 +13,7 @@ struct KnowledgeGraphView: View {
     ])
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var offscreen
+    @Environment(\.sheetInPlace) private var inPlace
     @State private var selectedId: String?
     @State private var review = false
     @State private var selectedKinds: Set<String> = []
@@ -57,11 +58,14 @@ struct KnowledgeGraphView: View {
                         session: appModel.pageSessions.page("knowledge/" + entity), observation: readID) { failure in
                             reportLanding(item: entity, readID: readID, failure: failure)
                         }
-                        .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: entity) } })
+                        .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: entity) } }
+                        .environment(\.facePageKit, false))
                 }
             } else if let snapshot { FaceView(snapshot: snapshot, title: "Knowledge graph", door: door, session: session) }
             else { FaceReadStatus(state: .waiting(on: "my knowledge graph")) }
         }
+        .environment(\.facePageKit, true)
+        .environment(\.facePageName, "knowledge")
         .faceObservation(.key(.page("knowledge")))
         .faceObservation(.key(.knowledgeGraph))
         .onChange(of: appModel.pendingPageItem, initial: true) { _, next in
@@ -77,7 +81,7 @@ struct KnowledgeGraphView: View {
                 .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: nil) } }
             }
         }
-        .sheet(isPresented: $review) {
+        .pageSheet(isPresented: $review) {
             PageSheetHost(title: "Graph upkeep", onDone: { review = false }) {
                 FaceItemView(item: "upkeep", door: appModel.pageDoor(page: "knowledge/upkeep", open: open),
                     reader: appModel.pageDoor(page: "knowledge", open: open), session: appModel.pageSessions.page("knowledge/upkeep"),
@@ -85,6 +89,7 @@ struct KnowledgeGraphView: View {
                         reportLanding(item: "upkeep", readID: readID, failure: failure)
                     }
                     .padding(NativeAgentSpacing.lg)
+                    .scrollsInPlace()
                     .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: "upkeep") } }
             }
         }
@@ -136,15 +141,21 @@ struct KnowledgeGraphView: View {
     private var filters: PartFace.Section {
         let kinds = KnowledgeGraphFilterCatalog.selectableKinds.map { kind in
             PartFace.Row(id: "kind:" + kind, title: kind.capitalized, control: .toggle(selectedKinds.contains(kind),
-                call: .init("graph.filter.kind", ["kind": .string(kind)])))
+                call: Self.local("graph.filter.kind", ["kind": .string(kind)])))
         }
         return .init(id: "filters", title: "View", style: .list, rows: [
             .init(id: "drawing", title: "Drawing", control: .choice(KGViewMode.allCases.map { .init(id: $0.rawValue, label: $0.rawValue) },
-                selected: mode, call: .init("graph.drawing"))),
+                selected: mode, call: Self.local("graph.drawing"))),
             .init(id: "time", title: "Time", control: .choice(KGTimeWindow.allCases.map { .init(id: $0.rawValue, label: $0.rawValue) },
-                selected: timeWindow.rawValue, call: .init("graph.filter.time"))),
+                selected: timeWindow.rawValue, call: Self.local("graph.filter.time"))),
             .init(id: "kinds", title: selectedKinds.isEmpty ? "All kinds" : "Selected kinds", rows: kinds)
         ])
+    }
+
+    private static func local(_ action: String, _ args: [String: PartFace.Value] = [:]) -> PartFace.Call {
+        var call = PartFace.Call(action, args)
+        call.plain = true
+        return call
     }
 
     private var door: ClosureFaceDoor {
@@ -175,7 +186,7 @@ struct KnowledgeGraphView: View {
 
     private func leaf(_ block: PartFace.Block, graph: KnowledgeGraphFace?, visibleEntities: [FaceGraphEntity]) -> AnyView {
         guard block.leaf == "graph", block.ref == "knowledge" else {
-            return AnyView(Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary))
+            return AnyView(Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(ShellInk.quiet))
         }
         guard let graph else { return AnyView(FaceReadStatus(state: .waiting(on: "my knowledge graph"))) }
         switch graph.state {
@@ -187,12 +198,14 @@ struct KnowledgeGraphView: View {
             if timeWindow != .all, timeWindow.cutoff(at: filterClock) == nil { return AnyView(EmptyView()) }
             if visibleEntities.isEmpty, graph.entities.isEmpty || graph.entities.contains(where: KGGraphCanvasLayout.hasUsableID) {
                 if graph.entities.isEmpty {
-                    return AnyView(NativeEmptyState(title: "Nothing in my graph yet", detail: ""))
+                    return AnyView(NativeEmptyState(title: "Nothing in my graph yet",
+                        detail: "As we talk, I add the people, projects and places I learn about here."))
                 }
-                return AnyView(NativeEmptyState(title: "No entities match the filters",
+                return AnyView(NativeEmptyState(title: "Nothing I know matches these filters",
                     detail: "Turn off a kind or choose All time to see more."))
             }
-            return AnyView(KGGraphCanvas(entities: visibleEntities, edges: graph.edges, selectedId: $selectedId).frame(minHeight: 360))
+            return AnyView(KGGraphCanvas(entities: visibleEntities, edges: graph.edges, selectedId: $selectedId)
+                .frame(minHeight: inPlace == nil ? 360 : nil, idealHeight: inPlace == nil ? nil : 360))
         }
     }
 

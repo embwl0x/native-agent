@@ -39,7 +39,7 @@ struct ComposerVoiceMicrophone: View {
     private var gestured: some View {
         Image(systemName: input.isLocked ? "lock.fill" : "mic.fill")
             .font(.system(size: 18))
-            .foregroundStyle(input.isListening ? Color.accentColor : Color.secondary)
+            .foregroundStyle(input.isListening ? AlivePalette.text : AlivePalette.secondary)
             .frame(width: 44, height: 44).contentShape(Circle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in

@@ -105,7 +105,7 @@ actor TurnFaceProjection {
                 workPill: what.map { "Working · " + TodayWords.bounded($0, limit: 36) },
                 steps: Array(steps.reversed()), preview: preview, approvalStatus: approvalSnapshot.status,
                 nowOn: state.map { !$0.presentation.isTerminal } == true ? input.nowOn[session] : nil,
-                answering: answering, plan: plan
+                answering: answering, plan: plan, isReplySettled: settled
             )
             if sent[session]?.nowOn != value.nowOn { placesChanged = true }
             if sent[session] != value {

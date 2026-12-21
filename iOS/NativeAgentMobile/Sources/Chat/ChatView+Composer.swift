@@ -43,19 +43,24 @@ extension ChatView {
             }
 
             let a11y = dynamicTypeSize.isAccessibilitySize
-            VStack(alignment: .leading, spacing: 4) {
-                if isRecordingVoice {
-                    recordingStrip
-                } else {
-                    MobileChatComposerField(draft: draft, placeholder: composerPlaceholder,
-                        focused: $composerIsFocused, accessibilitySize: a11y,
-                        isSwitchingSession: store.isSwitchingSession, onSubmit: submitMessage)
-                        .padding(.horizontal, 10)
+            let oneRow = draft.isEmpty && !a11y
+            ComposerRows(oneRow: oneRow) {
+                leadingButtons
+                    .accessibilitySortPriority(3)
+                Group {
+                    if isRecordingVoice {
+                        recordingStrip
+                    } else {
+                        MobileChatComposerField(draft: draft, placeholder: composerPlaceholder,
+                            focused: $composerIsFocused, accessibilitySize: a11y,
+                            isSwitchingSession: store.isSwitchingSession, onSubmit: submitMessage)
+                            .padding(.horizontal, oneRow ? NativeAgentSpacing.xs : 10)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilitySortPriority(2)
 
                 HStack(spacing: 2) {
-                    leadingButtons
-                    Spacer(minLength: 8)
                     micButton
                         .disabled(store.isSwitchingSession)
                     Button {
@@ -81,7 +86,7 @@ extension ChatView {
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(AlivePalette.text)
                                 .frame(width: 36, height: 36)
-                                .background(NativeAgentMobileTheme.Colors.softFill, in: Circle())
+                                .background(AlivePalette.softFill, in: Circle())
                                 .frame(width: 44, height: 44)
                         }
                         .accessibilityLabel("Stop generation")
@@ -98,12 +103,10 @@ extension ChatView {
                             let active = (canSend || voiceInput.isListening || voiceInput.isStarting) && !store.isSwitchingSession
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(active ? Color.white : AlivePalette.secondary)
+                                .foregroundStyle(active ? AlivePalette.room : AlivePalette.secondary)
                                 .frame(width: 36, height: 36)
                                 .background {
-                                    Circle().fill(active
-                                        ? HazeColor(stored: hazeColorRaw).control(dark: colorScheme == .dark, labelled: true)
-                                        : NativeAgentMobileTheme.Colors.softFill)
+                                    Circle().fill(active ? AlivePalette.text : AlivePalette.softFill)
                                     .animation(
                                         Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion),
                                         value: active)
@@ -114,10 +117,12 @@ extension ChatView {
                         .accessibilityLabel("Send message")
                     }
                 }
+                .accessibilitySortPriority(1)
             }
+            .accessibilityElement(children: .contain)
         }
         .foregroundStyle(AlivePalette.text)
-        .hazeTinted()
+        .aliveTint()
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .aliveGlass(in: RoundedRectangle(cornerRadius: 26, style: .continuous), interactive: true)
@@ -225,9 +230,7 @@ extension ChatView {
             }
             .padding(.leading, 12)
             .padding(.trailing, 0)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(AlivePalette.divider).frame(height: 1).padding(.horizontal, 8)
-            }
+            .padding(.bottom, NativeAgentSpacing.xs)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Send-next queue, \(turns.count) queued")
         }
@@ -255,7 +258,7 @@ extension ChatView {
                 if isLoadingPhotos {
                     Label("Loading photos", systemImage: "photo")
                         .font(AppFont.tag)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AlivePalette.secondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(AlivePalette.fill, in: Capsule())
@@ -269,7 +272,7 @@ extension ChatView {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 10)
-                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                                    .strokeBorder(AlivePalette.hairline, lineWidth: NativeAgentMobileTheme.Layout.hairline)
                             }
                             .accessibilityLabel("Attached photo")
                         Button {
@@ -349,7 +352,7 @@ extension ChatView {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(AlivePalette.text)
                     .frame(width: 36, height: 36)
-                    .background(NativeAgentMobileTheme.Colors.softFill, in: Circle())
+                    .background(AlivePalette.softFill, in: Circle())
                     .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
@@ -528,5 +531,46 @@ extension ChatView {
 
     func importSharedItems() {
         store.importSharedItems(controls: runtimeControls)
+    }
+}
+
+private struct ComposerRows: Layout {
+    let oneRow: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        frames(in: CGRect(x: 0, y: 0, width: proposal.width ?? idealWidth(subviews), height: 0), subviews: subviews)
+            .reduce(CGRect.null) { $0.union($1) }.size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, frames(in: bounds, subviews: subviews)) {
+            subview.place(at: frame.origin, proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func idealWidth(_ subviews: Subviews) -> CGFloat {
+        let widths = subviews.map { $0.sizeThatFits(.unspecified).width }
+        return oneRow ? widths.reduce(0, +) : max(widths.first ?? 0, widths.dropFirst().reduce(0, +))
+    }
+
+    private func frames(in bounds: CGRect, subviews: Subviews) -> [CGRect] {
+        guard subviews.count == 3 else { return subviews.map { _ in CGRect(origin: bounds.origin, size: .zero) } }
+        let leading = subviews[0].sizeThatFits(.unspecified), trailing = subviews[2].sizeThatFits(.unspecified)
+        if oneRow {
+            let fieldWidth = max(0, bounds.width - leading.width - trailing.width)
+            let field = subviews[1].sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil))
+            let height = max(leading.height, field.height, trailing.height)
+            func centred(_ x: CGFloat, _ size: CGSize) -> CGRect {
+                CGRect(x: x, y: bounds.minY + (height - size.height) / 2, width: size.width, height: size.height)
+            }
+            return [centred(bounds.minX, leading), centred(bounds.minX + leading.width, CGSize(width: fieldWidth, height: field.height)),
+                    centred(bounds.maxX - trailing.width, trailing)]
+        }
+        let field = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        let row = max(leading.height, trailing.height)
+        let top = bounds.minY + field.height + NativeAgentSpacing.xs
+        return [CGRect(x: bounds.minX, y: top + (row - leading.height) / 2, width: leading.width, height: leading.height),
+                CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: field.height),
+                CGRect(x: bounds.maxX - trailing.width, y: top + (row - trailing.height) / 2, width: trailing.width, height: trailing.height)]
     }
 }

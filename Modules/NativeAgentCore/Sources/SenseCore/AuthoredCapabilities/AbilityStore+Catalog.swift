@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AbilityStore+Catalog.swift` | Checked inventory and redacted identity-matched accounting projections |
+// Blueprint: | `AbilityStore+Catalog.swift` | Checked inventory shared by part calls and redacted accounting projections |
 extension AbilityStore {
     typealias Catalog = (files: [File], retained: [Slot: [String: File]], states: [String: JSONValue])
     typealias RecordProjection = (file: File, fields: [String: JSONValue], paths: [URL])
@@ -12,7 +12,6 @@ extension AbilityStore {
     package struct CatalogSnapshot: Sendable {
         let files: Stamped<[EntryStamp], FileSnapshot>
         var source: FileSnapshot { files.value }
-        package var guidanceExclusions: Set<String> { source.guidanceExclusions }
         package var isClean: Bool { source.inventory.damaged.isEmpty }
         let accounting: Accounting
         let accountingRevision: String
@@ -110,7 +109,7 @@ extension AbilityStore {
         let revision = try source.revisionKeys.read { try files.revision.map { try $0.key() } }
         return SelectedPart(row: row, file: current, revision: revision, files: files)
     }
-    package func registry(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> JSONValue {
+    private func checkedRecords(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> [RecordProjection] {
         guard let registry = snapshot.source.registries[kind] else { throw Self.failure("Missing ability registry projection.") }
         let result = try registry.read {
             let selected = snapshot.source.selected.filter { kind == nil || ($0.kind == kind && Self.isPublished($0)) }
@@ -123,8 +122,40 @@ extension AbilityStore {
             return (records, records.flatMap(\.paths))
         }
         try checkPaths(result.paths)
+        return result.rows
+    }
+    private func checkedHeader(_ record: RecordProjection, in snapshot: CatalogSnapshot) throws -> [String: JSONValue] {
+        if record.fields["runs"] != nil, snapshot.accounting.rows[record.file.id]?.objectValue?["runs"] == nil {
+            _ = try overlay(nil, on: record.fields, file: record.file, previous: snapshot.source.retained[.previous]?[record.file.id])
+        }
+        return try Parts.readRow(.object(record.fields))
+    }
+    package func partCallRows() throws -> [[String: JSONValue]] {
+        try withCatalog { snapshot in
+            try checkedRecords(snapshot, kind: .part).map { try checkedHeader($0, in: snapshot) }
+        }
+    }
+    package func listing(offset: Int, limit: Int) throws -> (rows: [[String: JSONValue]], page: Range<Int>) {
+        try withCatalog { snapshot in
+            let records = try checkedRecords(snapshot, kind: nil)
+            let stats = try snapshot.accounting.redactedRows()
+            let start = min(max(0, offset), records.count)
+            let page = start..<(start + min(max(0, limit), records.count - start))
+            let rows = try records.enumerated().map { index, record in
+                if !page.contains(index), record.file.kind != .sense {
+                    return try checkedHeader(record, in: snapshot)
+                }
+                let fields = try overlay(stats[record.file.id], on: record.fields, file: record.file,
+                    previous: snapshot.source.retained[.previous]?[record.file.id])
+                return try Parts.readRow(.object(fields))
+            }
+            return (rows, page)
+        }
+    }
+    package func registry(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> JSONValue {
+        let records = try checkedRecords(snapshot, kind: kind)
         let stats = try snapshot.accounting.redactedRows()
-        return .array(try result.rows.map { record in
+        return .array(try records.map { record in
             .object(try overlay(stats[record.file.id], on: record.fields, file: record.file,
                 previous: snapshot.source.retained[.previous]?[record.file.id]))
         })

@@ -57,6 +57,7 @@ public enum EngineSleep {
         var skipped: [String: Int] = [:]
         var gaps: [JSONValue] = []
         var said: [String: String] = [:]
+        var efforts: [String] = []
         var asked: [String] = []
         var baselines: [(part: String, version: String, kept: PartTrial.Tally)] = []
     }
@@ -91,7 +92,7 @@ public enum EngineSleep {
         let current = catalog.retained[.current] ?? [:]
 
         found = await readSleepTrials(
-            found, dataRoot: dataRoot, through: through, store: store, catalog: catalog, current: current, capture: capture
+            found, dataRoot: dataRoot, since: since, through: through, window: window, store: store, catalog: catalog, current: current, capture: capture
         )
         guard found.revision else { return found }
         let (withGaps, debts, standing, considered, traced) = await sleepCandidateIDs(found, dataRoot: dataRoot, since: since, through: through,
@@ -113,7 +114,9 @@ public enum EngineSleep {
     private static func readSleepTrials(
         _ initial: Findings,
         dataRoot: URL,
+        since: Date,
         through: Date,
+        window: SurpriseReading,
         store: AbilityStore,
         catalog: SleepCatalog,
         current: [String: AbilityStore.File],
@@ -220,13 +223,32 @@ public enum EngineSleep {
                         continue
                     }
                 }
-                let verdict = PartTrial.verdict(trial: tried, kept: kept)
+                let key = store.versionKey(file)
+                let clear = !Self.unread(window) && !window.surprises.contains { surprise in
+                    guard surprise.owner == .ability(id) else { return false }
+                    return (surprise.versionKey(in: versions) ?? key) == key
+                }
+                let verdict = PartTrial.verdict(trial: tried, kept: kept, clearWindow: clear)
                 entry["trial_record"] = Self.tally(tried)
                 entry["kept_record"] = Self.tally(kept)
                 entry["m0"] = verdict.m0.map(JSONValue.double)
                 entry["target"] = verdict.target.map(Self.bound)
                 entry["surprise"] = verdict.surprise.map(Self.bound)
                 entry["cost"] = verdict.cost.map(Self.bound)
+                if let effort = verdict.effort {
+                    entry["effort"] = .object([
+                        "at_most_rounds": .int(Int64(effort.atMostRounds)), "share": Self.bound(effort.share),
+                        "kept_turns": .int(Int64(effort.keptTurns)), "trial_turns": .int(Int64(effort.trialTurns)),
+                        "fewer_rounds": .bool(effort.fewerRounds),
+                    ])
+                    if effort.fewerRounds, found.revision, let mean = tried.meanRounds, let prior = kept.meanRounds,
+                       let last = versions[key]?.objectValue?["last"]?.objectValue?["at"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601),
+                       last > since, last <= through {
+                        found.efforts.append("\(id) completed the same recorded operation in fewer tool rounds per turn. "
+                            + "It averaged \(String(format: "%.2f", mean)) over \(effort.trialTurns) turns, down from "
+                            + "\(String(format: "%.2f", prior)) over \(effort.keptTurns). The trial stays open for your judgment.")
+                    }
+                }
                 entry["heals"] = .int(Int64(verdict.heals))
                 found.said[id] = Self.said(id, verdict, tried: tried, kept: kept)
                 found.trials.append(finding(.judged(verdict.outcome)))
@@ -261,7 +283,11 @@ public enum EngineSleep {
         var considered = debts
         for (id, file) in current where file.kind != .turn {
             do {
-                if try Self.hours(runs(id, catalog: catalog)[store.versionKey(file)], from: since, to: through).misses > 0 { considered.insert(id) }
+                let evidence = runs(id, catalog: catalog)[store.versionKey(file)]
+                let recent = try Self.hours(evidence, from: since, to: through)
+                if recent.misses > 0 || (recent.uses > 0 && PartTrial.effortCandidate(kept: recent.record) != nil) {
+                    considered.insert(id)
+                }
             } catch { found.gaps.append(Self.accountingGap(id, error)) }
         }
         let traced = !Self.unread(window)
@@ -282,12 +308,30 @@ public enum EngineSleep {
             do {
                 if try AbilityStore.openTrial(id: id, row: catalog.states[id]) != nil { found.skipped["open_trial", default: 0] += 1; continue }
                 guard let file = current[id] else { found.skipped["gone", default: 0] += 1; continue }
-                let key = store.versionKey(file), evidence = runs(id, catalog: catalog)[key]
-                let record = try Self.partTally(evidence)
+                let versions = runs(id, catalog: catalog)
+                let key = store.versionKey(file), evidence = versions[key]
+                let owed = debts.contains(id)
+                let record: PartTrial.Tally
                 let owner: SurpriseReading.Owner = file.kind == .turn ? .turnProgram(store.identity(file)) : .ability(id)
                 let uses: Int, misses: Int, expected: Int
                 let rest: (uses: Int, misses: Int)
+                func candidate(_ reason: String, uses: Int, misses: Int, mean: Double?) -> [String: JSONValue] {
+                    var fields: [String: JSONValue] = [
+                        "part": .string(id), "kind": .string(file.kind.rawValue), "version": .string(key),
+                        "reason": .string(owed ? "repair_owed" : reason), "uses": .int(Int64(uses)), "misses": .int(Int64(misses)),
+                        "mean_rounds": mean.map(JSONValue.double) ?? .null,
+                    ]
+                    if owed, uses == 0, misses == 0, standing.contains(id) { fields["unchanged"] = .bool(true) }
+                    if traced {
+                        let corrected = file.kind == .turn ? window.count(owner, kind: "corrected") : window.surprises.filter {
+                            $0.owner == owner && $0.kind == "corrected" && $0.versionKey(in: versions) == key
+                        }.count
+                        fields["corrected"] = .int(Int64(corrected))
+                    }
+                    return fields
+                }
                 if file.kind == .turn {
+                    record = try Self.partTally(evidence)
                     guard traced else { found.skipped["unread", default: 0] += 1; continue }
                     guard let born = evidence?.objectValue?["first_seen"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601) else {
                         found.gaps.append(Self.gap("turn_provenance", reason: "The turn version has no first_seen provenance.", part: id))
@@ -322,14 +366,30 @@ public enum EngineSleep {
                     (uses, misses, expected) = (window.uses[owner] ?? 0, window.misses(owner), decision.uses[owner] ?? 0)
                     rest = (life.uses[owner] ?? 0, life.misses(owner))
                 } else {
-                    (uses, misses) = try Self.hours(evidence, from: since, to: through)
+                    let recent = try Self.hours(evidence, from: since, to: through)
+                    (uses, misses, record) = (recent.uses, recent.misses, recent.record)
                     rest = (record.uses - uses, record.targetMisses - misses)
                     let from = through.addingTimeInterval(-Self.decisionSpan)
-                    let previous = try catalog.retained[.previous]?[id].map { try Self.hours(runs(id, catalog: catalog)[store.versionKey($0)], from: from, to: through).uses }
-                    expected = try Self.countSum(Self.hours(evidence, from: from, to: through).uses, previous ?? 0)
+                    let recentUses = try Self.hours(evidence, from: from, to: through).uses
+                    if let (measured, needed) = PartTrial.effortCandidate(kept: record), let mean = record.meanRounds {
+                        let turnsPerRun = Double(measured) / Double(record.uses)
+                        let expectedTurns = (Double(recentUses) * turnsPerRun).rounded(.down)
+                        guard expectedTurns >= Double(needed) else { found.skipped["undecidable", default: 0] += 1; continue }
+                        var fields = candidate("effort", uses: uses, misses: misses, mean: mean)
+                        fields["measured_turns"] = .int(Int64(measured))
+                        fields["expected_turns"] = .double(expectedTurns)
+                        fields["needed_turns"] = .int(Int64(needed))
+                        let reason = owed ? "is owed a repair and " : ""
+                        let line = "\(id) \(reason)completed the same operation across \(record.uses) runs, averaging "
+                            + "\(String(format: "%.2f", mean)) tool rounds per turn in \(measured) measured turns. Could it take fewer? "
+                            + "A comparison needs at least \(needed) trial turns."
+                        candidates.append((owed, Double(uses) * turnsPerRun * (mean - 1), id, .object(fields), line))
+                        continue
+                    }
+                    let previous = try catalog.retained[.previous]?[id].map { try Self.hours(versions[store.versionKey($0)], from: from, to: through).uses }
+                    expected = try Self.countSum(recentUses, previous ?? 0)
                 }
                 let longRun: Double? = rest.uses > 0 ? Double(rest.misses) / Double(rest.uses) : nil
-                let owed = debts.contains(id)
                 if !owed {
                     guard let longRun else { found.skipped["no_baseline", default: 0] += 1; continue }
                     guard PartTrial.rose(uses: uses, misses: misses, longRun: longRun) else { continue }
@@ -341,15 +401,10 @@ public enum EngineSleep {
                     found.skipped["undecidable", default: 0] += 1; continue
                 }
                 let rounds = record.meanRounds.map { Double(misses) * $0 }
-                var fields: [String: JSONValue] = [
-                    "part": .string(id), "kind": .string(file.kind.rawValue), "version": .string(key),
-                    "reason": .string(owed ? "repair_owed" : "surprise"),
-                    "uses": .int(Int64(uses)), "misses": .int(Int64(misses)),
-                    "lower": .double(Expectation.lowerBound(hits: misses, tries: uses)),
-                    "mean_rounds": record.meanRounds.map(JSONValue.double) ?? .null, "expected_uses": .int(Int64(expected)), "needed_uses": .int(Int64(needed)),
-                ]
-                if owed, uses == 0, misses == 0, standing.contains(id) { fields["unchanged"] = .bool(true) }
-                if traced { fields["corrected"] = .int(Int64(window.count(owner, kind: "corrected"))) }
+                var fields = candidate("surprise", uses: uses, misses: misses, mean: record.meanRounds)
+                fields["lower"] = .double(Expectation.lowerBound(hits: misses, tries: uses))
+                fields["expected_uses"] = .int(Int64(expected))
+                fields["needed_uses"] = .int(Int64(needed))
                 fields["long_run"] = longRun.map(JSONValue.double)
                 let reason = owed ? "is owed a repair" : "surprised more than its record"
                 let rate = longRun.map { "a long-run \(Self.percent($0)) miss rate" } ?? "no long-run record"
@@ -412,6 +467,7 @@ public enum EngineSleep {
         for trial in found.trials where trial.outcome == .judged(.setAside) {
             if let line = found.said[trial.part] { lines.append(line) }
         }
+        lines += found.efforts
         lines += found.asked
         var sources: [String] = []
         for case .object(let gap) in found.gaps {
@@ -487,8 +543,8 @@ public enum EngineSleep {
         return sum
     }
 
-    static func hours(_ evidence: JSONValue?, from: Date, to: Date) throws -> (uses: Int, misses: Int) {
-        _ = try partTally(evidence)
+    static func hours(_ evidence: JSONValue?, from: Date, to: Date) throws -> (uses: Int, misses: Int, record: PartTrial.Tally) {
+        let record = try partTally(evidence)
         let from = completedHour(from), to = completedHour(to)
         var total = (uses: 0, misses: 0)
         for (hour, bucket) in evidence?.objectValue?["hours"]?.objectValue ?? [:] {
@@ -502,7 +558,7 @@ public enum EngineSleep {
                 if ["error", "cut"].contains(outcome) { total.misses = try countSum(total.misses, n) }
             }
         }
-        return total
+        return (total.uses, total.misses, record)
     }
 
     static func unread(_ reading: SurpriseReading) -> Bool {
@@ -525,7 +581,7 @@ public enum EngineSleep {
     }
 
     static func silent(_ found: Findings) -> Bool {
-        found.gaps.isEmpty && found.candidates.isEmpty
+        found.gaps.isEmpty && found.candidates.isEmpty && found.efforts.isEmpty
             && found.trials.allSatisfy { $0.outcome == .judged(.open) || $0.outcome == .waiting }
     }
 

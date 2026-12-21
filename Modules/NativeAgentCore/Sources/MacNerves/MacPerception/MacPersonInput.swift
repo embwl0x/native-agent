@@ -1,5 +1,4 @@
 import CoreFoundation
-import Dispatch
 import Foundation
 import Synchronization
 import NativeAgentCore
@@ -7,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import CoreGraphics
 import Darwin
-// Blueprint: | `MacPersonInput.swift` | `MacPersonInput`, `observeReturn`, `NativeAgentMacEventIdentity`, `ScriptedInputSources` |
+// Blueprint: | `MacPersonInput.swift` | `MacPersonInput`, `observeReturn`, `pressed(since:)`, `NativeAgentMacEventIdentity`, `ScriptedInputSources` |
 
 public enum NativeAgentMacEventIdentity {
     public static let sourceUserData: Int64 = 0x4E_41_54_49_56_45
@@ -62,9 +61,12 @@ public enum MacPersonInput {
 
     private struct State {
         var lastPerson = -Double.infinity
+        var lastPress = -Double.infinity
+        var lastPressKeyboard = false
         var lastSynthetic = -Double.infinity
         var lastBlind = -Double.infinity
         var started = Double.infinity
+        var quietFrom = Double.infinity
         var port: HeldHandle<CFMachPort>?
         var away = false
         var presenceTransition: (here: Bool, since: Date)?
@@ -73,11 +75,9 @@ public enum MacPersonInput {
         var inputRunLoop: HeldHandle<CFRunLoop>?
         var inputSource: HeldHandle<CFRunLoopSource>?
         var inputThread: HeldHandle<Thread>?
-        var stopping = false
         var settleAgain = false
     }
     private static let clock = Mutex(State())
-    private static let threadExit = DispatchGroup()
 
     public struct PresenceChanged: NotificationCenter.AsyncMessage {
         public typealias Subject = NSObject
@@ -91,35 +91,13 @@ public enum MacPersonInput {
         return clock.withLock { $0.port != nil }
     }
 
-    public static func shutdown() async {
-        let retire: @Sendable () -> Void = clock.withLock { state in
-            state.stopping = true
-            let resources = (tap: state.port.take()?.value, timer: state.awayDue.take()?.value,
-                             source: state.inputSource.take()?.value, loop: state.inputRunLoop.take()?.value)
-            nonisolated(unsafe) let held = resources
-            return {
-                if let tap = unsafe held.tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
-                if let timer = unsafe held.timer { CFRunLoopTimerInvalidate(timer) }
-                if let source = unsafe held.source { CFRunLoopSourceInvalidate(source) }
-                if let loop = unsafe held.loop {
-                    CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { CFRunLoopStop(CFRunLoopGetCurrent()) }
-                    CFRunLoopWakeUp(loop)
-                }
-            }
-        }
-        retire()
-        await withCheckedContinuation { done in
-            threadExit.notify(queue: .global(qos: .utility)) { done.resume() }
-        }
-    }
-
     public static func startPresenceWakes() {
         guard listening else { return }
         settleSoon()
     }
 
     private static func listen() -> Bool {
-        guard !clock.withLock({ $0.stopping }), CGPreflightListenEventAccess() else { return false }
+        guard CGPreflightListenEventAccess() else { return false }
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
                                     .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
                                     .otherMouseDown, .otherMouseUp, .mouseMoved,
@@ -154,34 +132,29 @@ public enum MacPersonInput {
                 clock.withLock { state in
                     state.port = nil; state.awayDue = nil; state.inputSource = nil; state.inputRunLoop = nil; state.inputThread = nil
                 }
-                threadExit.leave()
             }
-            let run = clock.withLock { state in
-                guard !state.stopping else { return false }
+            clock.withLock { state in
                 let loop = CFRunLoopGetCurrent()
                 state.inputRunLoop = HeldHandle(loop!)
                 unsafe CFRunLoopAddSource(loop, source, .commonModes)
                 unsafe CFRunLoopAddTimer(loop, due, .commonModes)
-                return true
             }
-            if run { CFRunLoopRun() }
+            CFRunLoopRun()
         }
         thread.name = "com.nativeagent.person-input"
+        let kept = remembered(), now = Date(), quiet = idleAtLeast() ?? 0
         let admitted = clock.withLock { state in
-            guard !state.stopping else { return false }
             state.awayDue = unsafe HeldHandle(due!)
             state.port = unsafe HeldHandle(ownedTap)
             state.inputSource = unsafe HeldHandle(source)
             state.started = ProcessInfo.processInfo.systemUptime
+            state.quietFrom = state.started - quiet
+            if let kept, now.addingTimeInterval(-quiet) <= kept.at {
+                state.quietFrom = min(state.quietFrom, state.started - now.timeIntervalSince(kept.person))
+            }
             state.inputThread = HeldHandle(thread)
-            threadExit.enter()
             thread.start()
             return true
-        }
-        if !admitted {
-            unsafe CFMachPortInvalidate(ownedTap)
-            unsafe CFRunLoopSourceInvalidate(source)
-            unsafe CFRunLoopTimerInvalidate(due)
         }
         return admitted
     }
@@ -189,9 +162,14 @@ public enum MacPersonInput {
     private static func note(_ event: CGEvent) -> Bool {
         let person = NativePersonInput.isPerson(event)
         let uptime = TimeInterval(event.timestamp) / 1_000_000_000
+        let keyboard = event.type == .keyDown
+        let press = event.getIntegerValueField(.eventSourceUserData) != NativeAgentMacEventIdentity.sourceUserData
+            && (keyboard || [CGEventType.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type)
+                && !PersonOnlyWindows.contains(point: event.location))
         clock.withLock { state in
             if person { state.lastPerson = max(state.lastPerson, uptime) }
             else { state.lastSynthetic = max(state.lastSynthetic, uptime) }
+            if press, uptime > state.lastPress { state.lastPress = uptime; state.lastPressKeyboard = keyboard }
         }
         if person { MacBodyNerve.shared.notePersonInput() }
         return person
@@ -283,7 +261,38 @@ public enum MacPersonInput {
         return age >= 0 && age <= threshold && now - age > boundary
     }
 
+    private struct Remembered: Codable {
+        let person: Date
+        let at: Date
+    }
+
+    private static var rememberedURL: URL {
+        defaultDataRoot().appendingPathComponent("body/person_input.json")
+    }
+
+    private static func remembered() -> Remembered? {
+        (try? Data(contentsOf: rememberedURL)).flatMap { try? JSONDecoder().decode(Remembered.self, from: $0) }
+    }
+
+    public static func remember() throws {
+        guard listening else { return }
+        let now = Date(), uptime = ProcessInfo.processInfo.systemUptime
+        let person: Double? = clock.withLock { state in
+            state.lastPerson.isFinite ? state.lastPerson : state.quietFrom.isFinite ? state.quietFrom : nil
+        }
+        guard let person else { return }
+        let data = try JSONEncoder().encode(Remembered(person: now.addingTimeInterval(person - uptime), at: now))
+        try FileManager.default.createDirectory(at: rememberedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: rememberedURL, options: .atomic)
+    }
+
     public static let awayAfter: TimeInterval = 300
+    static let pressSettle: TimeInterval = 0.5
+
+    static func pressed(since began: TimeInterval) -> String? {
+        guard listening else { return nil }
+        return clock.withLock { $0.lastPress > began - pressSettle ? ($0.lastPressKeyboard ? "keyboard" : "pointer") : nil }
+    }
 
     public static func observeReturn(after departure: Date) {
         guard listening else { return }
@@ -298,7 +307,11 @@ public enum MacPersonInput {
     }
 
     public static func presence() -> (here: Bool, seconds: Double)? {
-        let seconds = idle()?.seconds ?? idleAtLeast().flatMap { $0 >= awayAfter ? $0 : nil }
+        let heard = idle()
+        let unseen = heard == nil ? nil : clock.withLock { state in
+            state.lastPerson == -.infinity && state.quietFrom.isFinite ? ProcessInfo.processInfo.systemUptime - state.quietFrom : nil
+        }
+        let seconds = heard?.seconds ?? [unseen, idleAtLeast()].compactMap { $0 }.max().flatMap { $0 >= awayAfter ? $0 : nil }
         return seconds.map { ($0 < awayAfter, $0) }
     }
 

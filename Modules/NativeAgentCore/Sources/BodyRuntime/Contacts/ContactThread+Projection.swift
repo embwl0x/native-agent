@@ -203,18 +203,19 @@ extension ContactThread {
 
     public enum Entry: Sendable {
         case send(owner: String, conversation: String?, text: String, sendID: String, byPerson: Bool, turn: Turn)
-        case reply(owner: String, conversation: String?, name: String, text: String, replyID: String, at: Date, from: String, steeredBy: [String])
+        case reply(owner: String, conversation: String?, name: String, text: String, replyID: String, at: Date, from: String,
+                   steeredBy: [String], attribution: MessageAttribution)
         case state(owner: String, conversation: String?, sendID: String, status: String)
 
         var owner: String {
             switch self {
-            case .send(let owner, _, _, _, _, _), .reply(let owner, _, _, _, _, _, _, _), .state(let owner, _, _, _): owner
+            case .send(let owner, _, _, _, _, _), .reply(let owner, _, _, _, _, _, _, _, _), .state(let owner, _, _, _): owner
             }
         }
 
         public var session: String {
             switch self {
-            case .send(let owner, let conversation, _, _, _, _), .reply(let owner, let conversation, _, _, _, _, _, _),
+            case .send(let owner, let conversation, _, _, _, _), .reply(let owner, let conversation, _, _, _, _, _, _, _),
                  .state(let owner, let conversation, _, _): ContactThread.session(owner: owner, conversation: conversation)
             }
         }
@@ -225,7 +226,7 @@ extension ContactThread {
         let key = switch entry {
         case .send(_, _, _, let id, _, _): "send:" + id
         case .state(_, _, let id, let status): "state:\(status.utf8.count):\(status):\(id)"
-        case .reply(_, _, _, _, let id, _, _, _): "reply:" + id
+        case .reply(_, _, _, _, let id, _, _, _, _): "reply:" + id
         }
         let operation = "contacts.thread_append:\(session.utf8.count):\(session):\(key)"
         do {
@@ -263,7 +264,7 @@ extension ContactThread {
                 sendID: sendID, status: status) {
                 throw AgentConversationStore.Failure(message: "Send \(sendID) has no transcript row in \(entry.session) for its \(status) state.")
             }
-        case let .reply(owner, _, name, text, replyID, at, from, steeredBy):
+        case let .reply(owner, _, name, text, replyID, at, from, steeredBy, attribution):
             guard from.hasPrefix("peer:") else {
                 throw AgentConversationStore.Failure(message: "A reply copy needs the attested door that said it; \(from) is not one.")
             }
@@ -274,7 +275,7 @@ extension ContactThread {
                 sessionID: entry.session, surface: AgentBridgeSurface.id,
                 envelope: TurnEnvelope(surface: AgentBridgeSurface.id, agent: "peer", verifiedUserId: String(from.dropFirst(5)),
                                        commandSignatureVerified: true, declaredRemote: true),
-                origin: origin, threadKind: .agent)
+                origin: origin, attribution: attribution, threadKind: .agent)
             var turn = request.turn(dataRoot: dataRoot)
             turn.rows.importedMessageCreatedAt = NativeTimestampFormat.fractionalZulu(at)
             _ = try await engine.chatClient(profile: .bridge).enqueueUserMessage(message: request.message,

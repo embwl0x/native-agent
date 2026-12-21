@@ -5,7 +5,7 @@ import MindCore
 import PersistenceCore
 import SenseCore
 import ProviderRouting
-// Blueprint: | `TurnEngine+ContextPreparation.swift` | Order context gathering and close its final summary |
+// Blueprint: | `TurnEngine+ContextPreparation.swift` | Share the context clock and trace across preparation and close the final summary |
 
 extension TurnEngine {
     public func buildTurnContext(
@@ -17,7 +17,7 @@ extension TurnEngine {
         includeClockContext: Bool = true,
         sessionID: String? = nil,
         recentTurns: [String] = [],
-        recentExchanges: [[String]] = [],
+        recentDeliveryKeys: [[String]] = [],
         queryUserMessage: String? = nil,
         clockNowOverride: Date? = nil,
         offeredToolNames: Set<String>? = nil,
@@ -34,7 +34,7 @@ extension TurnEngine {
             includeClockContext: includeClockContext,
             sessionID: sessionID,
             recentTurns: recentTurns,
-            recentExchanges: recentExchanges,
+            recentDeliveryKeys: recentDeliveryKeys,
             queryUserMessage: queryUserMessage,
             clockReading: clockReading,
             offeredToolNames: offeredToolNames,
@@ -54,7 +54,8 @@ extension TurnEngine {
         includeClockContext: Bool,
         sessionID: String?,
         recentTurns: [String],
-        recentExchanges: [[String]],
+        deliveryKey: String? = nil,
+        recentDeliveryKeys: [[String]],
         queryUserMessage: String?,
         clockReading: TurnClockReading,
         offeredToolNames: Set<String>? = nil,
@@ -71,41 +72,45 @@ extension TurnEngine {
             ? try currentTurnFacts(clock: clockReading,
                                sessionID: sessionID, queryUserMessage: queryMessage, turn: turn, work: work)
             : nil
-        var read = try await readAttentionAndRecallGate(gathering, surface: surface, recentTurns: recentTurns, turn: turn)
+        var read = try await readAttentionAndRecallGate(gathering, surface: surface, sessionID: sessionID,
+            recentTurns: recentTurns, turn: turn)
         let semantic = try await awaitQueryEmbedding(gathering, semanticQuery: read.semanticQuery, queryEmbeddingTicket: read.queryEmbeddingTicket,
             contextFlowMode: read.contextFlowMode, crossSessionRecall: read.crossSessionRecall)
         read.crossSessionRecall = try allowsCrossSessionRecall(turn) && read.crossSessionRecall
         gathering.trace.setFlag("memory.crossSessionRecall", read.crossSessionRecall)
         let core = try await readUserCore(gathering, surface: surface, crossSessionRecall: read.crossSessionRecall)
+        let intentions: IntentionsContext = gathering.rehearsing
+            ? .empty : try await readIntentions(gathering, sessionID: sessionID, surface: surface, turn: turn)
         let preparedContextTurn = try await prepareContextFlow(gathering, surface: surface, personaOverride: personaOverride,
-            sessionID: sessionID, recentTurns: recentTurns, recentExchanges: recentExchanges, attention: read.attention,
+            sessionID: sessionID, recentTurns: recentTurns, deliveryKey: deliveryKey, recentDeliveryKeys: recentDeliveryKeys,
+            attention: read.attention,
             suppressActiveIntent: read.suppressActiveIntent, contextFlowMode: read.contextFlowMode, crossSessionRecall: read.crossSessionRecall,
             readyQueryEmbedding: semantic.readyQueryEmbedding, semanticRecallEnabled: semantic.semanticRecallEnabled,
-            userMemoryCore: core.userMemoryCore, turn: turn)
+            userMemoryCore: core.userMemoryCore, focusedAtomIDs: intentions.focusedAtomIDs, turn: turn)
         guard let route = gathering.route else {
             try Task.checkCancellation()
-            _ = try? await intentionsContext(now: currentTurnClock, sessionID: sessionID, surface: surface, turn: turn, rehearsing: true)
+            _ = try? await intentionsContext(gathering, sessionID: sessionID, surface: surface, turn: turn)
             try Task.checkCancellation()
-            _ = try? await episodicContext(sessionID: sessionID, crossSessionRecall: read.crossSessionRecall, now: currentTurnClock,
+            _ = try? await episodicContext(scope: episodicScope(sessionID), crossSessionRecall: read.crossSessionRecall, now: currentTurnClock,
                 turn: turn, rehearsing: true)
             return nil
         }
         let personaPick = try await compilePersona(gathering, surface: surface, personaOverride: personaOverride, sessionID: sessionID,
             preparedContextTurn: preparedContextTurn, userMemoryCore: core.userMemoryCore, turn: turn)
-        let memories = try await recallMemories(gathering, surface: surface, recallQueryOverride: recallQueryOverride,
+        let memories = try await recallMemories(gathering, surface: surface, sessionID: sessionID, recallQueryOverride: recallQueryOverride,
             recallHistory: recallHistory, preparedContextTurn: preparedContextTurn, crossSessionRecall: read.crossSessionRecall)
         let catalog = try await loadToolCatalog(gathering, surface: surface, offeredToolNames: offeredToolNames, turn: turn)
-        let composed = try await composeTurnReach(gathering, intentionsStartNs: catalog.intentionsStartNs, surface: surface,
+        let composed = try await composeTurnReach(gathering, intentions: intentions,
             sessionID: sessionID, crossSessionRecall: read.crossSessionRecall, preparedContextTurn: preparedContextTurn,
-            userMemoryCore: core.userMemoryCore, userEstablished: core.userEstablished, compiledPersonaPrompt: personaPick.compiledPersonaPrompt,
-            stableDocuments: personaPick.stableDocuments, userDocument: personaPick.userDocument,
+            userMemoryCore: core.userMemoryCore, userEstablished: core.userEstablished, personaPrompt: personaPick.personaPrompt,
+            userDocument: personaPick.userDocument,
             remPins: memories.remPins, recalled: memories.recalled, turn: turn, work: work)
         gathering.trace.setFlag("clock.quietHoursActive", clockReading.activeQuietHours != nil)
         let baseContext = baseTurnContext(route: route, surface: surface, userMessage: userMessage, imageBlocks: imageBlocks,
             preparedContextTurn: preparedContextTurn, resolvedPersonaID: personaPick.resolvedPersonaID,
             personaMap: personaPick.personaMap, personaFingerprint: personaPick.personaFingerprint, recalled: memories.recalled,
             toolNames: catalog.toolNames, toolSchemas: catalog.toolSchemas, reach: composed.reach, episodic: composed.episodic,
-            partsInMind: composed.partsInMind)
+            partsInMind: composed.partsInMind, activeDeskWork: composed.activeDeskWork)
         var finalContext: TurnContext
         let factsJoinStart = DispatchTime.now().uptimeNanoseconds
         if let facts = try await currentFacts {
@@ -132,14 +137,17 @@ extension TurnEngine {
         let route: (admission: ModelAdmission, effort: String)?
         var rehearsing: Bool { route == nil }
         let queryMessage: String
+        let recallSubject: String?
         let currentTurnClock: Date
         let recallRepairRoot: URL
         var recallUnavailableReasons: [String] = []
-        init(trace: ContextStageTrace, turnBudget: ContextBudgetPolicy.Resolved, route: (admission: ModelAdmission, effort: String)?, queryMessage: String, currentTurnClock: Date, recallRepairRoot: URL) {
+        init(trace: ContextStageTrace, turnBudget: ContextBudgetPolicy.Resolved, route: (admission: ModelAdmission, effort: String)?,
+             queryMessage: String, recallSubject: String?, currentTurnClock: Date, recallRepairRoot: URL) {
             self.trace = trace
             self.turnBudget = turnBudget
             self.route = route
             self.queryMessage = queryMessage
+            self.recallSubject = recallSubject
             self.currentTurnClock = currentTurnClock
             self.recallRepairRoot = recallRepairRoot
         }
@@ -166,7 +174,7 @@ extension TurnEngine {
         let turnBudget: ContextBudgetPolicy.Resolved
         if let budget { turnBudget = budget } else {
             let budgetStart = DispatchTime.now().uptimeNanoseconds
-            turnBudget = try ContextBudgetPolicy.resolve(turn: turn, dataRoot: remPinsDataRoot)
+            turnBudget = try ContextBudgetPolicy.resolve(turn: turn)
             trace.record(.contextBudget, since: budgetStart, of: .contextBase)
         }
         let route: (admission: ModelAdmission, effort: String)?
@@ -183,8 +191,10 @@ extension TurnEngine {
         }
         let queryMessage = queryUserMessage ?? userMessage
         trace.setCount("contextFlow.queryMessageChars", queryMessage.count)
-        return ContextGathering(trace: trace, turnBudget: turnBudget, route: route, queryMessage: queryMessage, currentTurnClock: currentTurnClock,
-            recallRepairRoot: remPinsDataRoot ?? defaultDataRoot())
+        let subject = MindStream.boundThoughtID(turn) != nil && turn.userText == queryMessage
+            ? turn[MindStream.ThoughtRun.self]?.queueSubject : nil
+        return ContextGathering(trace: trace, turnBudget: turnBudget, route: route, queryMessage: queryMessage,
+            recallSubject: subject, currentTurnClock: currentTurnClock, recallRepairRoot: remPinsDataRoot ?? defaultDataRoot())
     }
     func allowsCrossSessionRecall(_ turn: Turn) throws -> Bool {
         let enabled = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: remPinsDataRoot)

@@ -123,7 +123,7 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
                 note: "Credentials never go through chat. Use the account's secure setup control.",
                 read: { _ in
                     .string("""
-                        On the Mac, Providers → Accounts → Add key or Sign in opens protected entry directly. \
+                        On the Mac, open Providers → Accounts or Add a provider and choose Add key or Sign in to open protected entry. \
                         Enter keys and sign in only there; the phone and Telegram carry no credential entry.
                         """)
                 }

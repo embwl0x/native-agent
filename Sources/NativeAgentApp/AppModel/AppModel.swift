@@ -66,6 +66,7 @@ final class AppModel: Sendable {
     }
     var chatMessages: [ChatMessage] { engine.transcripts.displayedTranscript(for: activeChatSessionId).messages }
 
+    @ObservationIgnored var chatStartup: Task<Bool, Never>?
     var chatStateLoadFailed = false
 
     func markChatSidebarLoadSucceeded() {

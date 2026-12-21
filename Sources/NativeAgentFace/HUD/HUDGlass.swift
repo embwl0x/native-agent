@@ -1,4 +1,4 @@
-// Blueprint: | `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim; painted, or system Liquid Glass tinted by the look and dimmed by its clearness behind one switch), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates), animating only while its window is shown and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane and its drawn capture alike, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD) |
+// Blueprint: | `HUDGlass.swift` | `HUDGlass`: the one material every HUD pane and every surface inside one is drawn in (a ground, resting sheen, a 1 pt rim; painted, or system Liquid Glass tinted by the look and dimmed by its clearness behind one switch), coated by the look in force (`Coat`: today's black at 0.67 with a white sheen and rim when no look is set, else the legible ground `GlassLook` draws, its rim, sheen, lifted outline, shadow and status well taking their colour from it, crossfading to a new look unless Reduce Motion is on), with depth by state (flat at rest; the surface under the pointer in the pane that owns the click risen a hair; deepest while lifted, its outline concentric with the glass; set down from raised to rest over the glide), each surface's rim lit at its point nearest the pointer (`HUDGlassFeel`, the pointer in the pane's own coordinates), animating only while its window is shown and Reduce Motion is off, the look's solid ground under Reduce Transparency and in offscreen reads, one plain white 1 pt line under Increase Contrast, the resting rim under Reduce Motion; the words' dark edge (`hudInk`, today's faint halo, deepening and widening with a clearer look as `GlassLook.edge` says, the edge the legibility law counts on), their white ink at three levels, the third no fainter than the second so every word on the glass keeps the legibility law's 4.5:1 (`hudWords`, for a live pane, its drawn capture and a view the transcript hosts on the glass alike, a no-op when off so a hosted view keeps its identity and state as the HUD comes and goes, naming the secondary level as the drawings' quiet ink so a chart's or canvas's captions and a pane's title wear it exactly; `plateWords`, the shell's own inks again on an opaque plate the glass carries, such as a card or an attachment chip) and a dark well that keeps status words legible over any desktop (`hudStatusWell`, at least as deep as the words' edge, nothing outside the HUD); a surface carried by the glass around it (`hudCarried`, the presence card inside its places) draws none of its own |
 
 import AppKit
 import NativeAgentShared
@@ -33,7 +33,7 @@ enum HUDGlass {
     static let rimContrast: Double = 0.8
     static let rimLight: Double = 0.9
     static let rimReach: CGFloat = 120
-    static let approach: CGFloat = 80
+    static let approach: CGFloat = NativeAgentSpacing.xl
     static let lightIn = Animation.easeOut(duration: NativeAgentMotion.quickDuration)
     static let lightOut = Animation.easeOut(duration: NativeAgentMotion.standardDuration)
 
@@ -117,8 +117,11 @@ final class HUDGlassFeel {
     private(set) var setDowns = 0
     private(set) var shown = false
 
-    func follow(_ point: CGPoint, near: Bool, owns: Bool) {
+    func own(_ owns: Bool) {
         if self.owns != owns { self.owns = owns }
+    }
+
+    func follow(_ point: CGPoint, near: Bool) {
         if near, pointer != point { pointer = point }
         if lit != near { lit = near }
     }
@@ -137,6 +140,7 @@ extension EnvironmentValues {
     @Entry var hudInk: Bool = false
     @Entry var hudLifted: Bool = false
     @Entry var hudSurfaced: Bool = false
+    @Entry var hudCarried: Bool = false
     @Entry var hudFeel: HUDGlassFeel? = nil
     @Entry var hudCoat: HUDGlass.Coat = .standard
 }
@@ -146,10 +150,14 @@ extension View {
         modifier(HUDInkHalo())
     }
 
-    func hudWords() -> some View {
-        environment(\.hudInk, true)
-            .environment(\.faceSecondaryInk, .white.opacity(HUDGlass.secondaryInk))
-            .foregroundStyle(.white, .white.opacity(HUDGlass.secondaryInk), .white.opacity(HUDGlass.tertiaryInk))
+    func hudWords(_ on: Bool = true) -> some View {
+        modifier(HUDWords(on: on))
+    }
+
+    func plateWords() -> some View {
+        foregroundStyle(ShellInk.text, ShellInk.quiet, ShellInk.faint)
+            .environment(\.faceSecondaryInk, nil)
+            .environment(\.hudInk, false)
     }
 
     func hudStatusWell() -> some View {
@@ -158,6 +166,19 @@ extension View {
 
     func hudGlass(in shape: some Shape) -> some View {
         modifier(HUDGlassSurface(shape: shape))
+    }
+}
+
+private struct HUDWords: ViewModifier {
+    let on: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .transformEnvironment(\.hudInk) { if on { $0 = true } }
+            .transformEnvironment(\.faceSecondaryInk) { if on { $0 = .white.opacity(HUDGlass.secondaryInk) } }
+            .foregroundStyle(on ? AnyShapeStyle(Color.white) : AnyShapeStyle(HierarchicalShapeStyle.primary),
+                             on ? AnyShapeStyle(Color.white.opacity(HUDGlass.secondaryInk)) : AnyShapeStyle(HierarchicalShapeStyle.secondary),
+                             on ? AnyShapeStyle(Color.white.opacity(HUDGlass.tertiaryInk)) : AnyShapeStyle(HierarchicalShapeStyle.tertiary))
     }
 }
 
@@ -199,12 +220,21 @@ private struct HUDGlassSurface<S: Shape>: ViewModifier {
     @Environment(\.hudSurfaced) private var surfaced
     @Environment(\.hudFeel) private var feel
     @Environment(\.hudCoat) private var coat
+    @Environment(\.hudCarried) private var carried
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.quietOffscreenRead) private var offscreen
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
+        if carried {
+            content.environment(\.hudCarried, false)
+        } else {
+            glass(content)
+        }
+    }
+
+    @ViewBuilder private func glass(_ content: Content) -> some View {
         let outermost = !surfaced
         let solid = reduceTransparency || offscreen
         let plain = contrast == .increased

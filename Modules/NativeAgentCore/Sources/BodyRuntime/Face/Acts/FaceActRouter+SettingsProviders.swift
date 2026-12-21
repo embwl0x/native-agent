@@ -107,11 +107,16 @@ extension FaceActRouter {
         }
         if allow {
             var issue: String?
-            _ = await engine.providers.adoptProviderForBlankSurfaces("openai_oauth_direct", dataRoot: engine.dataRoot) { error, _ in
+            let adopted = await engine.providers.adoptProviderForBlankSurfaces("openai_oauth_direct", dataRoot: engine.dataRoot) { error, _ in
                 issue = error.localizedDescription
             }
             if let issue { throw WireFailure(code: "codex_adoption_failed", message: "Consent was saved, but Chat could not select the account.",
                 cause: NativeAppSecretRedactor.redactText(issue), effects: .known) }
+            if !adopted {
+                _ = try await providerReadback()
+                throw WireFailure(code: "codex_session_unusable",
+                    message: "That Codex CLI sign-in no longer works. Sign in with ChatGPT instead.", cause: nil, effects: .known)
+            }
         }
         _ = try await providerReadback()
         return try Self.committed(allow, identities: ["openai_oauth_direct"])

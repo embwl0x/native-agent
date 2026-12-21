@@ -115,6 +115,25 @@ struct ToolHost: OwnedProgramHostProfile {
     func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence { base.evidence(receipt) }
     func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue? { base.receiptField(key, in: receipt) }
     func answer(_ receipt: JSONValue) -> JSONValue { base.answer(receipt) }
+    func answerForm(_ value: JSONValue, input: [String: JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm? {
+        guard let binding = try? dottedRead(input), binding.action.read else {
+            return base.answerForm(value, input: input, read: read, flatContinuation: flatContinuation)
+        }
+        let receipt = value.objectValue
+        var form = base.answerForm(base.answer(value), input: binding.input, read: read,
+                                   flatContinuation: receipt?["next_call"] ?? flatContinuation)
+        if let key = form?.covers, receipt?["action"] != nil, receipt?["result"]?.objectValue?[key] != nil {
+            form?.valueInResult = true
+        }
+        return form
+    }
+    private func dottedRead(_ call: [String: JSONValue]) throws -> (action: OwnedProgramAction, input: [String: JSONValue])? {
+        guard call["action"] == nil, let page = call["page"]?.stringValue, page.contains("."),
+              let named = try base.action(page) else { return nil }
+        let input = call.filter { $0.key.hasPrefix("__") || $0.key == "preview" }
+            .merging(["action": .string(page), "args": .object([:])]) { $1 }
+        return (named, input)
+    }
     private func reads(_ call: [String: JSONValue], turn: Turn?) throws -> Bool {
         guard call["action"] == nil, call["actions"] == nil || call["actions"] == .null,
               call["page"] != nil || call["find"] != nil else { return false }
@@ -160,12 +179,12 @@ struct ToolHost: OwnedProgramHostProfile {
         }
         do {
         let readsPage = try reads(call, turn: execution.turn)
-        if readsPage, let page = call["page"]?.stringValue, page.contains("."), let named = try base.action(page) {
-            guard named.read else {
+        if readsPage, let binding = try dottedRead(call), let page = call["page"]?.stringValue {
+            guard binding.action.read else {
                 return Self.failure("not_a_read", "app.read(\"\(page)\") names an action that changes something; a read never runs it. "
                     + "Call it as its own action, declared, if the ability means to.", effects: "none")
             }
-            call = call.filter { $0.key.hasPrefix("__") || $0.key == "preview" }.merging(["action": .string(page), "args": .object([:])]) { $1 }
+            call = binding.input
         }
         guard try (readsPage && call["action"] == nil) || call["action"]?.stringValue.map({ try action($0) != nil }) == true else {
             return Self.failure("undeclared_dependency", "An ability calls only its declared app actions.", effects: "none")

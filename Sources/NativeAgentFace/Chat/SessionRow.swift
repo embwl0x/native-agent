@@ -1,5 +1,6 @@
-import SwiftUI
 import Foundation
+import NativeAgentShared
+import SwiftUI
 
 // Blueprint: | `SessionRow.swift` | `SessionRenameRow`, `ChatRenameStateMachine`: exactly-once rename settlement |
 
@@ -53,10 +54,11 @@ struct SessionRenameRow: View {
     var body: some View {
         TextField("Chat name", text: $renameState.draftTitle)
             .textFieldStyle(.plain)
-            .font(ShellType.bodySemibold)
+            .font(ShellType.labelSemibold)
             .lineLimit(1)
             .focused($titleFocused)
             .accessibilityIdentifier("chat.sidebar.session.rename.\(sessionID)")
+            .faceInput()
             .onSubmit { endRename(renameState.submit(currentTitle: title)) }
             .onKeyPress(.escape) {
                 endRename(renameState.cancel())

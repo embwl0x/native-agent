@@ -176,12 +176,14 @@ struct WorkPaneLookView: View {
                     }
                     if let issue {
                         Text(issue).font(ShellType.caption).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                            .padding(.horizontal, NativeAgentShellLayout.roomGutter)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onDrag { ThingOpening.dragProvider(thing) { dragIssue = $0 } }
                 if let dragIssue, dragIssue != issue {
                     Text(dragIssue).font(ShellType.caption).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+                        .padding(.horizontal, NativeAgentShellLayout.roomGutter)
                 }
             }
             .padding(.bottom, NativeAgentShellLayout.roomGutter)
@@ -193,7 +195,7 @@ struct WorkPaneLookView: View {
                 catch { issue = error.localizedDescription }
             }
         } else {
-            NativeEmptyState(title: "Nothing to look at yet", detail: "Click an image or file in the chat to look at it here.")
+            NativeEmptyState(title: "Nothing open to look at", detail: "Click a picture or file in our chat and I'll show it here.")
         }
     }
 

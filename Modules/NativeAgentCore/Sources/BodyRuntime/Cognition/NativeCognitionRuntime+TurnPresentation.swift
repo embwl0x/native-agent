@@ -31,7 +31,7 @@ extension NativeCognitionRuntime {
         if let last = request.previousUserTurnAt {
             request.usualQuietSincePreviousUserTurn = usualQuiet(from: last, to: fixedAt)
         }
-        let capsuleRequest = await requestWithOrganismProjection(
+        let capsuleRequest = requestWithOrganismProjection(
             request,
             projection: organism.projection,
             toward: organism.toward,
@@ -89,11 +89,10 @@ extension NativeCognitionRuntime {
         projection initialProjection: OrganismReadout,
         toward: OrganismTowardRead? = nil,
         at fixedAt: Date
-    ) async -> CognitiveCapsuleRequest {
+    ) -> CognitiveCapsuleRequest {
         var projection = initialProjection
         var request = request
         request.toward = toward
-        request.sleepDream = await savedSleepDreamReading(at: fixedAt)
         guard !projection.isNeutral else { return request }
         if request.mode == .inject,
            let line = projection.bodyLine,
@@ -105,18 +104,6 @@ extension NativeCognitionRuntime {
         var copy = request
         copy.organismProjection = projection
         return copy
-    }
-
-    private func savedSleepDreamReading(at fixedAt: Date) async -> CognitiveSleepDreamReading? {
-        do {
-            let admission = try await ExperienceStore.at(dataRoot).details(.init(sources: [Attention.detailSource], subjects: ["night"],
-                kinds: [Attention.nightKind], through: fixedAt, limit: 1, newestFirst: true)).first
-            guard let admission else { return nil }
-            let completion = try FileBackedDreamDiary.savedSettledCompletion(dataRoot: dataRoot, since: admission.at, through: fixedAt)
-            return .init(beganAt: admission.at, completion: completion)
-        } catch {
-            return .init(beganAt: nil, failure: error.localizedDescription)
-        }
     }
 
     public nonisolated static func bodyLine(inCapsuleDynamicContext dynamicContext: String) -> String? {

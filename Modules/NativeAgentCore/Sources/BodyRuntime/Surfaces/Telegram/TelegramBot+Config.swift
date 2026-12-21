@@ -49,6 +49,9 @@ public struct TelegramConfig: Sendable, Equatable {
     public let allowedChatIds: Set<Int64>
     public let allowedUserIds: Set<Int64>
     public var ownerUserId: Int64? {
+        Self.ownerUserId(allowedChatIds: allowedChatIds, allowedUserIds: allowedUserIds)
+    }
+    public static func ownerUserId(allowedChatIds: Set<Int64>, allowedUserIds: Set<Int64>) -> Int64? {
         let owners = allowedUserIds.isEmpty ? Set(allowedChatIds.filter { $0 > 0 }) : allowedUserIds
         guard owners.count == 1, let owner = owners.first, owner > 0 else { return nil }
         return owner

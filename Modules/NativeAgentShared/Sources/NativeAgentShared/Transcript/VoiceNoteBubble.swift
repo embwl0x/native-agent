@@ -52,6 +52,20 @@ private final class VoiceNotePlayback: NSObject, AVAudioPlayerDelegate {
     }
 }
 
+private enum VoiceNoteType {
+#if canImport(AppKit)
+    static let label = TranscriptLook.Mac.scaledFont(TranscriptLook.Mac.captionSize, weight: .semibold)
+    static let caption = TranscriptLook.Mac.scaledFont(TranscriptLook.Mac.captionSize)
+    static let time = caption.monospacedDigit()
+    static let words = TranscriptLook.Mac.scaledFont(TranscriptLook.Mac.bodySize)
+#else
+    static let label = Font.caption.weight(.semibold)
+    static let caption = Font.caption
+    static let time = caption.monospacedDigit()
+    static let words = Font.body
+#endif
+}
+
 public struct VoiceNoteBubble: View {
     private struct StopPlayback: NotificationCenter.MainActorMessage {
         typealias Subject = NSObject
@@ -73,17 +87,18 @@ public struct VoiceNoteBubble: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             Text(isOwn ? "Your voice note" : "\(speaker)’s voice note")
-                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
+                .font(VoiceNoteType.label).foregroundStyle(.secondary)
+            HStack(spacing: NativeAgentSpacing.sm) {
                 Button {
                     if !playback.isPlaying { Self.stopPlayback() }
                     playback.toggle()
                 } label: {
                     Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                        .foregroundStyle(.primary)
                         .frame(width: 40, height: 40)
-                        .background(Color.accentColor.opacity(0.12), in: Circle())
+                        .background(HierarchicalShapeStyle.primary.opacity(0.1), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(playback.player == nil)
@@ -91,31 +106,32 @@ public struct VoiceNoteBubble: View {
                 if playback.player != nil {
                     TimelineView(.animation(minimumInterval: 0.25, paused: !playback.isPlaying)) { _ in
                         let progress = (playback.player?.currentTime ?? 0) / max(0.01, playback.player?.duration ?? 0)
-                        HStack(spacing: 8) {
+                        HStack(spacing: NativeAgentSpacing.sm) {
                             HStack(spacing: 2) {
                                 ForEach(Array(playback.peaks.enumerated()), id: \.offset) { index, peak in
-                                    Capsule().fill(index < Int(progress * 48) ? Color.accentColor : Color.secondary.opacity(0.4))
+                                    Capsule().fill(index < Int(progress * 48) ? AnyShapeStyle(HierarchicalShapeStyle.primary)
+                                                                              : AnyShapeStyle(HierarchicalShapeStyle.secondary.opacity(0.4)))
                                         .frame(maxWidth: .infinity)
                                         .frame(height: max(3, CGFloat(sqrt(peak)) * 30))
                                 }
                             }.frame(height: 32).accessibilityHidden(true)
                             Text(Self.duration(playback.isPlaying ? playback.player?.currentTime ?? 0 : playback.player?.duration ?? 0))
-                                .font(.caption.monospacedDigit())
+                                .font(VoiceNoteType.time)
                         }
                     }
                 } else if playback.error == nil {
                     ProgressView().controlSize(.small)
-                    Text("Preparing audio…").font(.caption)
+                    Text("Preparing audio…").font(VoiceNoteType.caption)
                 } else {
                     Image(systemName: "waveform").foregroundStyle(.secondary)
                 }
             }
             if let error = playback.error {
-                Text("Audio unavailable: \(error)").font(.caption).foregroundStyle(.secondary)
+                Text("Audio unavailable: \(error)").font(VoiceNoteType.caption).foregroundStyle(.secondary)
             }
             Button { expanded.toggle() } label: {
                 Text(transcript.isEmpty ? "Transcript unavailable" : transcript)
-                    .font(.body).foregroundStyle(.primary)
+                    .font(VoiceNoteType.words).foregroundStyle(.primary)
                     .lineLimit(expanded ? nil : 2)
                     .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -123,9 +139,9 @@ public struct VoiceNoteBubble: View {
             .accessibilityLabel("Transcript: \(transcript)")
             .accessibilityHint(expanded ? "Collapse transcript" : "Expand transcript")
         }
-        .padding(12).frame(maxWidth: 360, alignment: .leading)
-        .background(isOwn ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 16))
+        .padding(NativeAgentSpacing.md).frame(maxWidth: 360, alignment: .leading)
+        .background(HierarchicalShapeStyle.primary.opacity(isOwn ? 0.08 : 0.05),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .task(id: id) {
             playback.stop()
             do {

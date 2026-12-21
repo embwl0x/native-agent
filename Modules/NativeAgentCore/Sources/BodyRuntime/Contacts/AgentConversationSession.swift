@@ -4,7 +4,7 @@ import Foundation
 import SenseCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AgentConversationSession.swift` | Contact action dispatch and admitting the requested conversation operation. |
+// Blueprint: | `AgentConversationSession.swift` | Contact admission, single-conversation limits and receipts from the route used for dispatch |
 
 package enum AgentConversationSession {
     package typealias Dispatch = @Sendable (String, [String: JSONValue], Turn, AgentConversationContext, MacOperationContext) async throws -> JSONValue
@@ -78,12 +78,18 @@ package enum AgentConversationSession {
             try await graphEntity(of: fields["agent_id"]?.nonblankString ?? input["agent"]?.nonblankString, dataRoot: dataRoot, into: &fields)
             return .object(fields)
         }
-        guard tool == "agent_message" else { return result }
-        let agent = input["agent"]?.nonblankString ?? ""
-        let peer = try AgentPeerStore(dataRoot: dataRoot).list().first {
-            "peer:" + $0.id == agent || ($0.handles ?? []).contains(agent)
-        }
-        return messageReceipt(result, live: AgentConversationDelivery.answersLive(peer: peer))
+        return result
+    }
+
+    static func singleConversation(_ peer: AgentPeerContact, dot: Bool) -> Bool {
+        peer.transport == .desktop || peer.transport == .grokBot || (dot && peer.ability == nil)
+    }
+
+    private static func separateThreadRefused(_ name: String, label: String?) -> JSONValue {
+        .object(["agent": .string(name), "conversation": .string(label ?? "Main"),
+            "status": .string("refused"), "reason": .string("single_conversation"), "state": .string("attention"),
+            "execution": .string("not_run"), "effects": .string("none"), "sent": .bool(false), "terminal": .bool(true),
+            "detail": .string("Nothing was sent. This contact has one conversation. Omit new_conversation and conversation only if continuing it is intended.")])
     }
 
     private static func graphEntity(of agent: String?, dataRoot: URL, into fields: inout [String: JSONValue]) async throws {
@@ -111,32 +117,34 @@ package enum AgentConversationSession {
         let (args, label, fresh) = (options.args, options.label, options.fresh)
         guard let agent = args["agent"]?.nonblankString else { return try await perform(tool, args, turn, conversation, mac) }
         if tool == "agent_message", HelperContact.matches(conversation: conversation, args) {
-            if fresh || label != nil {
-                throw AgentConversationStore.Failure(message: """
-                    This contact owns one persistent conversation through its saved route. Continue that conversation; a separate thread is not \
-                    supported by this adapter.
-                    """)
-            }
-            return try await perform(tool, args, turn, conversation, mac)
+            guard turn.userInitiatedSend?.replacement(for: args) == nil else { throw AgentConversationStore.Failure.movedOn }
+            if fresh || label != nil { return separateThreadRefused(agent, label: label) }
+            return messageReceipt(try await perform(tool, args, turn, conversation, mac), live: false)
         }
         let peers = try AgentPeerStore(dataRoot: dataRoot).list()
         let peer = peers.first { "peer:" + $0.id == agent }
-        let builtIn = peer?.ability == nil
-        let dot = builtIn && peer.map(ChatGPTDotIPCTransport.owns) == true
-        if dot, fresh {
-            throw AgentConversationStore.Failure(
-                message: "Dot has one conversation; new_conversation:true is not supported. Continue Dot's current conversation.")
+        let dot = peer?.ability == nil && peer.map(ChatGPTDotIPCTransport.owns) == true
+        if dot, fresh { return separateThreadRefused(peer?.name ?? agent, label: label) }
+        if dot, tool == "agent_message" {
+            guard turn.userInitiatedSend?.replacement(for: args) == nil else { throw AgentConversationStore.Failure.movedOn }
+            return messageReceipt(try await perform(tool, args, turn, conversation, mac), live: false)
         }
-        if dot, tool == "agent_message" { return try await perform(tool, args, turn, conversation, mac) }
-        let bots = try BotDefinitionStore(dataRoot: dataRoot).list()
+        let bots = try peer == nil ? BotDefinitionStore(dataRoot: dataRoot).list() : []
         let botName = bots.first { "bot:" + $0.id.uuidString.lowercased() == agent.lowercased() }?.name
         if peer == nil, botName == nil {
-            return unknownContact(agent, contacts: peers.map { ("peer:" + $0.id, $0.name) }
+            let result = unknownContact(agent, contacts: peers.map { ("peer:" + $0.id, $0.name) }
                 + bots.map { ("bot:" + $0.id.uuidString.lowercased(), $0.name) })
+            return tool == "agent_message" ? messageReceipt(result, live: false) : result
         }
-        return try await dispatchKnownConversation(turn: turn, mac: mac, conversation: conversation, workspace: workspace, tool: tool,
+        if peer != nil, reservation == nil, !conversation.isInternalRead, !conversation.dryRun,
+           tool == "agent_read" || tool == "agent_message" {
+            await HeldSends(dataRoot: dataRoot).reviewSilence(contact: agent)
+        }
+        let live = tool == "agent_message" && AgentConversationDelivery.answersLive(peer: peer)
+        let result = try await dispatchKnownConversation(turn: turn, mac: mac, conversation: conversation, workspace: workspace, tool: tool,
             options: options, agent: agent, peer: peer, botName: botName, dot: dot, surface: surface, scope: scope, dataRoot: dataRoot,
             reservation: reservation, waitSeconds: waitSeconds, inferred: inferred, perform: perform)
+        return tool == "agent_message" ? messageReceipt(result, live: live) : result
     }
 
     private struct ConversationArguments {
@@ -180,6 +188,11 @@ package enum AgentConversationSession {
         dot: Bool, surface: String, scope: String, dataRoot: URL, reservation: String?, waitSeconds: Int?,
         inferred: InferredConversation?, perform: @escaping Dispatch) async throws -> JSONValue {
         var args = options.args
+        if tool == "agent_read", peer?.transport != .a2a, let asked = args[AgentReadArgs.historyLengthField.name],
+           case .int(let count) = asked, count >= 1 {
+            args[AgentReadArgs.historyLengthField.name] = nil
+            if args[AgentReadArgs.limitField.name] ?? .null == .null { args[AgentReadArgs.limitField.name] = .int(min(count, 100)) }
+        }
         if tool == "agent_read" { try AgentReadArgs.validateListing(args, peer: peer) }
         var label = options.label
         let (clearQueue, historyBefore, historyExchange, fresh, expectsValue) =
@@ -189,16 +202,32 @@ package enum AgentConversationSession {
         let store = AgentConversationStore(dataRoot: dataRoot)
         if tool == "agent_read", let exchange = args["exchange"]?.nonblankString {
             let read: JSONValue
+            let selectors = args.filter { ["conversation_id", "message_id", "task_id"].contains($0.key) && $0.value != .null && $0.value != .string("") }
             do {
-                let rows = try store.records(reconcilingApprovals: false).filter { (label == nil || $0.id == label) && $0.agent == agent }
+                let known = try store.records(reconcilingApprovals: false).filter { $0.agent == agent }
+                let exact = known.filter { $0.id == label }
+                let rows = label.map { name in
+                    exact.isEmpty ? known.filter { $0.label.caseInsensitiveCompare(name) == .orderedSame } : exact
+                } ?? known
                 let ids = rows.flatMap { ($0.exchanges?.map(\.id) ?? []) + ($0.queued?.map(\.id) ?? []) }
                 let prefixed = Set(ids.filter { $0.hasPrefix(exchange) })
                 let full = ids.contains(exchange) ? exchange : (prefixed.count == 1 ? prefixed.first ?? exchange : exchange)
-                let row = rows.first {
-                    $0.exchanges?.contains(where: { $0.id == full }) == true || $0.queued?.contains(where: { $0.id == full }) == true
+                let held = store.held.read(full)
+                let tracked = held.sent.flatMap { $0.contact == agent ? $0 : nil }
+                let row = rows.first { row in
+                    if let owner = tracked?.row { return row.id == owner }
+                    return row.exchanges?.contains(where: { $0.id == full }) == true || row.queued?.contains(where: { $0.id == full }) == true
                 }
-                read = AgentConversationView.readMessage(row, id: full, agent: agent, dataRoot: dataRoot)
+                if tracked != nil {
+                    guard label == nil || row != nil, selectors.allSatisfy({ key, value in
+                        key == "conversation_id" ? row?.conversationID.map(JSONValue.string) == value : row?.readInput?[key] == value
+                    }) else {
+                        throw AgentConversationStore.Failure(message: "This held exchange does not match the requested conversation.")
+                    }
+                }
+                read = AgentConversationView.readMessage(row, id: full, agent: agent, dataRoot: dataRoot, held: held)
             } catch {
+                if label != nil || !selectors.isEmpty { throw error }
                 read = AgentConversationView.readMessage(nil, id: exchange, agent: agent, dataRoot: dataRoot, detail: error.localizedDescription)
             }
             if case .string(let send)? = read.objectValue?["held_answer"] { turn[HeldSends.Carries.self]?.take(send, turn: turn, dataRoot: dataRoot) }
@@ -224,9 +253,23 @@ package enum AgentConversationSession {
             }
         }
         var pinned = named(label, agent: agent, scope: scope, rows: (try? records.get()) ?? [])
+        if tool == "agent_message", reservation == nil, let resend = turn.userInitiatedSend?.replacement(for: args) {
+            guard let exact = try records.get().first(where: { $0.id == resend.record && $0.agent == agent }) else {
+                throw AgentConversationStore.Failure.movedOn
+            }
+            _ = try exact.heldForResend(resend.item)
+            pinned = (exact.label, exact)
+        }
         label = pinned.label
         if tool != "agent_read", peer?.transport != .a2a, AgentReadArgs.hasListingFilters(args) {
             args = args.filter { AgentReadArgs.listingFields[$0.key] == nil }
+        }
+        var historyOffset = 0
+        if historyExchange != nil, let offset = args.removeValue(forKey: "offset") {
+            guard let bytes = offset.exactIntegerValue, bytes >= 0 else {
+                throw AgentConversationStore.Failure(message: "Use the nonnegative byte offset returned with that message.")
+            }
+            historyOffset = bytes
         }
         var recent = 8
         if !dot, agent.hasPrefix("peer:"), args["message_id"]?.nonblankString == nil, args["task_id"]?.nonblankString == nil {
@@ -282,22 +325,16 @@ package enum AgentConversationSession {
             guard !fresh else { throw AgentConversationStore.Failure(message: "Start a new conversation by sending its first message.") }
             return AgentConversationHistoryView.adding(to: .object([
                 "status": .string("read"), "agent": .string(name), "agent_id": .string(agent)
-            ]), agent: agent, name: name, before: historyBefore, exchange: historyExchange, limit: recent, dataRoot: dataRoot)
+            ]), agent: agent, name: name, before: historyBefore, exchange: historyExchange, offset: historyOffset, limit: recent, dataRoot: dataRoot)
         }
         if dot, tool == "agent_read" {
             return try await perform(tool, args, turn, conversation, mac)
         }
-        if fresh, agent.hasPrefix("bot:") || peer?.transport == .desktop || peer?.transport == .grokBot {
-            return attention(name, label: label ?? "Main", """
-                This contact owns one persistent conversation through its saved route. Continue that conversation; a separate thread is not \
-                supported by this adapter.
-                """)
+        if fresh, agent.hasPrefix("bot:") || peer.map({ singleConversation($0, dot: dot) }) == true {
+            return separateThreadRefused(name, label: label)
         }
         if agent.hasPrefix("bot:"), let label, label != "Main" {
-            return attention(name, label: label, """
-                This helper has one continuous conversation. Omit the conversation label to continue it; a different label cannot create an \
-                independent discussion for this bot.
-                """)
+            return separateThreadRefused(name, label: label)
         }
         var previous = try pinned.record ?? store.find(scopeSessionID: scope, agent: agent, label: label, in: records.get())
         if !fresh, let continuingTurn, let row = previous {
@@ -306,7 +343,7 @@ package enum AgentConversationSession {
         if let row = previous, !AgentConversationStore.sameRoute(row.peerRouteFingerprint, peer) {
             guard tool == "agent_message", fresh else {
                 return attention(name, label: row.label,
-                    "The contact's connection changed. Start a separate conversation explicitly; this conversation has been preserved.")
+                    AgentConversationStore.routeChanged)
             }
         }
         if tool == "agent_cancel" {

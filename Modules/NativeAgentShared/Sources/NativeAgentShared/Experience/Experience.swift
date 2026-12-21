@@ -19,6 +19,13 @@ public struct Experience: Codable, Sendable, Equatable {
         case none, occurred, unknown
     }
 
+    public struct LifeReading: Codable, Sendable, Equatable {
+        public var elsewhereThrough: String?
+        public var actsThrough: String?
+
+        public init() {}
+    }
+
     public struct Outcome: Codable, Sendable, Equatable {
         private enum Status: Codable, Sendable, Equatable {
             case word(String)
@@ -127,6 +134,7 @@ public struct Experience: Codable, Sendable, Equatable {
     public var evidence: [Ref]
     public var outcome: Outcome?
     public var face: Face?
+    public var attribution: MessageAttribution?
     public static func addressSpellings(_ address: String) -> (current: String, earlier: String) {
         switch address {
         case "her", "self": ("self", "her")
@@ -143,6 +151,7 @@ public struct Experience: Codable, Sendable, Equatable {
     public var steeredBy: [String]?
     public var happening: Happening?
     public var thought: Thought?
+    public var lifeReading: LifeReading?
 
     public init(id: String, kind: Kind, cause: [String] = [], evidence: [Ref] = [], outcome: Outcome? = nil,
                 face: Face? = nil, addressedTo: [String] = [], owes: [String: Obligation] = [:], claims: [Claim] = [],
@@ -162,7 +171,8 @@ public struct Experience: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, at, updatedAt, sequence, progress, cause, evidence, outcome, face, addressedTo, owes, claims, steeredBy, happening, thought
+        case id, kind, at, updatedAt, sequence, progress, cause, evidence, outcome, face, attribution
+        case addressedTo, owes, claims, steeredBy, happening, thought, lifeReading
     }
 
     public init(from decoder: any Decoder) throws {
@@ -178,12 +188,18 @@ public struct Experience: Codable, Sendable, Equatable {
         evidence = try fields.decode([Ref].self, forKey: .evidence)
         outcome = try fields.decodeIfPresent(Outcome.self, forKey: .outcome)?.checked(for: kind)
         face = try fields.decodeIfPresent(Face.self, forKey: .face)
+        attribution = try? fields.decodeIfPresent(MessageAttribution.self, forKey: .attribution)
         addressedTo = try fields.decode([String].self, forKey: .addressedTo)
         owes = try fields.decode([String: Obligation].self, forKey: .owes)
         claims = try fields.decode([Claim].self, forKey: .claims)
         steeredBy = try fields.decodeIfPresent([String].self, forKey: .steeredBy)
         happening = try fields.decodeIfPresent(Happening.self, forKey: .happening)
         thought = try fields.decodeIfPresent(Thought.self, forKey: .thought)
+        if thought?.contributingDoors?.contains("") == true {
+            throw DecodingError.dataCorruptedError(forKey: .thought, in: fields,
+                debugDescription: "A thought's contributing door must have a name.")
+        }
+        lifeReading = try fields.decodeIfPresent(LifeReading.self, forKey: .lifeReading)
     }
 
     public var isOpen: Bool { owes.values.contains { !$0.phase.isSettled } }

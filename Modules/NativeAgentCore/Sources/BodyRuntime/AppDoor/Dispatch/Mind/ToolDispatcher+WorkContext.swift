@@ -198,7 +198,7 @@ extension ToolDispatcher {
     }
 
     static func workContextDeskItem(_ item: DeskItem, state: DeskState, plan: DeskSequencing.ItemPlan?,
-                                    dataRoot: URL, peerName: (String) -> String?) -> JSONValue {
+                                    dataRoot: URL, peerName: (String) -> String?, includePreviews: Bool = true) -> JSONValue {
         var out: [String: JSONValue] = [
             "handle": .string(item.handle), "alias": .string(item.alias),
             "title": .string(String(item.displayTitle(dataRoot: dataRoot, peerName: peerName).prefix(300))),
@@ -206,15 +206,6 @@ extension ToolDispatcher {
             "status": .string(item.statusDescription), "display_status": .string(AgentScreen.deskState(item)), "updated_at": .string(item.updatedAt),
             "is_open": .bool(!item.status.isTerminal),
             "read_locator": workContextRead("desk_read", ["handle": .string(item.handle)]),
-            "latest_recorded_notes": .array(item.notes.suffix(3).map {
-                .object(["timestamp": .string($0.ts), "excerpt": .string(String($0.text.prefix(600))),
-                         "truncated": .bool($0.text.count > 600)])
-            }),
-            "linked_evidence": .array(item.liveRefs(limit: 5).map {
-                boundedWorkContextValue($0.toJSON())
-            }),
-            "additional_notes": .bool(item.notes.count > 3),
-            "additional_links": .bool(item.refs.count > 5),
         ]
         for (key, value) in ["summary": item.summary, "blocked_reason": item.blockedReason,
                              "waiting_on": item.waitingOn, "defer_until": item.deferUntil] {
@@ -233,13 +224,22 @@ extension ToolDispatcher {
                 "meaning": .string("Desk dependency readiness only; does not authorize execution or prove external prerequisites.")
             ])
         }
-        let children = state.children(of: item.handle)
-        out["children"] = .array(children.prefix(5).map {
-            .object(["handle": .string($0.handle), "alias": .string($0.alias),
-                     "title": .string(String($0.displayTitle(dataRoot: dataRoot, peerName: peerName).prefix(300))), "status": .string($0.statusDescription),
-                     "read_locator": workContextRead("desk_read", ["handle": .string($0.handle)])])
-        })
-        out["additional_children"] = .bool(children.count > 5)
+        if includePreviews {
+            out["latest_recorded_notes"] = .array(item.notes.suffix(3).map {
+                .object(["timestamp": .string($0.ts), "excerpt": .string(String($0.text.prefix(600))),
+                         "truncated": .bool($0.text.count > 600)])
+            })
+            out["linked_evidence"] = .array(item.liveRefs(limit: 5).map { boundedWorkContextValue($0.toJSON()) })
+            out["additional_notes"] = .bool(item.notes.count > 3)
+            out["additional_links"] = .bool(item.refs.count > 5)
+            let children = state.children(of: item.handle)
+            out["children"] = .array(children.prefix(5).map {
+                .object(["handle": .string($0.handle), "alias": .string($0.alias),
+                         "title": .string(String($0.displayTitle(dataRoot: dataRoot, peerName: peerName).prefix(300))), "status": .string($0.statusDescription),
+                         "read_locator": workContextRead("desk_read", ["handle": .string($0.handle)])])
+            })
+            out["additional_children"] = .bool(children.count > 5)
+        }
         if let attempt = item.workAttempts.last(where: { $0.lane == .ownerCadence }), case .object(var row) = attempt.toJSON() {
             row.removeValue(forKey: "receiptHandedOff")
             out["last_recorded_attempt"] = boundedWorkContextValue(.object(row))

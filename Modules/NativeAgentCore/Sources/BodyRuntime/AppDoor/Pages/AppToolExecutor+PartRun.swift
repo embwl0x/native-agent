@@ -27,7 +27,7 @@ extension AppToolExecutor {
 
     @MainActor
     func doorPart(_ action: AppAction, call: [String: JSONValue], input: [String: JSONValue], surface: String, root: URL,
-                  turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
+                  turn: Turn, execution: AppActionExecution, observeOwnerResult: ((JSONValue) -> Void)?) async throws -> JSONValue {
         let given = call.filter { !$0.key.hasPrefix("__") }
         if let path = NativeAgentSecretRedactor.secretPath(.object(given)) {
             return Self.doorRefusal("secret_in_input", "\(path) carries a key or token, and an ability's input never does. Nothing ran.",
@@ -39,7 +39,8 @@ extension AppToolExecutor {
         var execution = execution
         execution.arrived = inFlight.map { held in { @Sendable () -> Parts.Arrival? in
             ChatCancelFlag.isRaised(held.stop) ? .stop : ChatTurnSteering.hasPending(held.sessionId) ? .message : nil } }
-        let result = try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
+        let result = try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution,
+                                         observeOwnerResult: observeOwnerResult)
         return await Self.afterPartRun(result, id: action.tool, input: given, surface: surface, root: root,
                                       turn: turn, execution: execution)
     }

@@ -4,7 +4,7 @@ import SenseCore
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `NativeCognitionRuntime+LivedMoments.swift` | Journal owed moments, readmit them and repair checked reads |
+// Blueprint: | `NativeCognitionRuntime+LivedMoments.swift` | Journal owed moments, readmit them and reconcile checked reads and settled queue posts |
 
 extension NativeCognitionRuntime {
     func livedMomentDoor() -> LivedMomentDoor {
@@ -304,8 +304,10 @@ extension NativeCognitionRuntime {
 
     func settleReadRepairsAlreadyPaid() async {
         guard let cognitiveStore, let open = try? await ExperienceStore.at(dataRoot).open() else { return }
+        let repairs = open.filter(RepairOwed.isOwed)
+        await settleCompletedQueuePosts(repairs)
         let prefix = "cognition.moment.read:"
-        for operation in Set(open.filter(RepairOwed.isOwed).compactMap { RepairDebt($0).operation })
+        for operation in Set(repairs.compactMap { RepairDebt($0).operation })
         where operation.hasPrefix(prefix) {
             let id = String(operation.dropFirst(prefix.count))
             let read: Bool

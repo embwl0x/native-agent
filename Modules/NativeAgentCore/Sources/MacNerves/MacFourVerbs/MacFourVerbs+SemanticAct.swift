@@ -11,7 +11,7 @@ import UserNotifications
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacFourVerbs+SemanticAct.swift` | `actOnce`: admit, sight (`MacFourVerbs+SemanticResolution.swift`), hit (`MacFourVerbs+SemanticHit.swift`) |
+// Blueprint: | `MacFourVerbs+SemanticAct.swift` | `actOnce`: admit, sight (`MacFourVerbs+SemanticResolution.swift`), hit (`MacFourVerbs+SemanticHit.swift`); in a window named by its title it acts by name only |
 extension MacFourVerbs {
     static let changedBeforeActing: Set<String> = ["ax_evidence_unavailable", "window_evidence_unavailable", "handle_drifted",
         "frame_window_gone", MacAccessibilityActuator.pathNotFoundError]
@@ -56,6 +56,7 @@ extension MacFourVerbs {
         let scrollAmount: Int?
         let attention: BurstAttention?
         let app: String?
+        let window: String?
         let expect: FrontExpectation?
         let carry: SightCarry?
         let commitFollows: Bool
@@ -72,8 +73,8 @@ extension MacFourVerbs {
         let bareFieldHit: Bool
 
         init(rawVerb: String, target: String, text: String?, mode: MacTypeMode, destination: String?, destinationApp: String?, seconds: Double?,
-             holding: String?, rawButton: String?, scrollAmount: Int?, attention: BurstAttention?, app: String?, expect: FrontExpectation?,
-             carry: SightCarry?, commitFollows: Bool, menus: Bool, place: MacImagePlace?,
+             holding: String?, rawButton: String?, scrollAmount: Int?, attention: BurstAttention?, app: String?, window: String?,
+             expect: FrontExpectation?, carry: SightCarry?, commitFollows: Bool, menus: Bool, place: MacImagePlace?,
              firstSighted: (label: String, kind: String, window: MacAXWindowIdentity)?, amount: Int, button: String?, direction: ScrollDirection,
              verb: MacActVerb, reobservedAfterTransientMiss: Bool, fromMemory: Bool, bareFields: [ActTarget], bareFieldHit: Bool) {
             self.rawVerb = rawVerb
@@ -88,6 +89,7 @@ extension MacFourVerbs {
             self.scrollAmount = scrollAmount
             self.attention = attention
             self.app = app
+            self.window = window
             self.expect = expect
             self.carry = carry
             self.commitFollows = commitFollows
@@ -118,6 +120,7 @@ extension MacFourVerbs {
         scrollAmount: Int?,
         attention: BurstAttention?,
         app: String? = nil,
+        window: String? = nil,
         expect: FrontExpectation? = nil,
         carry: SightCarry? = nil,
         commitFollows: Bool = false,
@@ -128,8 +131,8 @@ extension MacFourVerbs {
     ) async -> MacFourVerbsReply {
         let admitted: (rawButton: String?, target: String, amount: Int, button: String?, direction: ScrollDirection, verb: MacActVerb)
         switch await admitActOnce(verb: rawVerb, target: target, text: text, mode: mode, to: destination, toApp: destinationApp, seconds: seconds,
-                                  holding: holding, button: rawButton, scrollAmount: scrollAmount, attention: attention, app: app, expect: expect,
-                                  carry: carry, place: place, turn: turn, context: context) {
+                                  holding: holding, button: rawButton, scrollAmount: scrollAmount, attention: attention, app: app, window: window,
+                                  expect: expect, carry: carry, place: place, turn: turn, context: context) {
         case .reply(let reply): return reply
         case .ready(let ready): admitted = ready
         }
@@ -139,14 +142,14 @@ extension MacFourVerbs {
 
         let sighted: (sighting: Sighting, resolution: Resolution, reobservedAfterTransientMiss: Bool, fromMemory: Bool, bareFields: [ActTarget],
                     bareFieldHit: Bool)
-        switch await sightAndResolve(verb: verb, rawVerb: rawVerb, target: target, text: text, mode: mode, app: app, expect: expect, carry: carry,
-                                     attention: attention, firstSighted: firstSighted, turn: turn, context: context) {
+        switch await sightAndResolve(verb: verb, rawVerb: rawVerb, target: target, text: text, mode: mode, app: app, window: window, expect: expect,
+                                     carry: carry, attention: attention, firstSighted: firstSighted, turn: turn, context: context) {
         case .reply(let reply): return reply
         case .ready(let ready): sighted = ready
         }
         let once = ActOnce(rawVerb: rawVerb, target: target, text: text, mode: mode, destination: destination, destinationApp: destinationApp,
-            seconds: seconds, holding: holding, rawButton: rawButton, scrollAmount: scrollAmount, attention: attention, app: app, expect: expect,
-            carry: carry, commitFollows: commitFollows, menus: menus, place: place, firstSighted: firstSighted, amount: admitted.amount,
+            seconds: seconds, holding: holding, rawButton: rawButton, scrollAmount: scrollAmount, attention: attention, app: app, window: window,
+            expect: expect, carry: carry, commitFollows: commitFollows, menus: menus, place: place, firstSighted: firstSighted, amount: admitted.amount,
             button: admitted.button, direction: admitted.direction, verb: verb, reobservedAfterTransientMiss: sighted.reobservedAfterTransientMiss,
             fromMemory: sighted.fromMemory, bareFields: sighted.bareFields, bareFieldHit: sighted.bareFieldHit)
         switch sighted.resolution {
@@ -182,10 +185,16 @@ extension MacFourVerbs {
         )
     }
 
+    static func byNameIn(_ window: String) -> MacFourVerbsReply {
+        MacFourVerbsReply(ok: false,
+            text: "A point, a key or another hand gesture lands on the window in front, so in \"\(window)\" act by name. Nothing was sent.",
+            detail: ["error": .string("window_act_by_name"), "window": .string(window), "effects": .string("none")])
+    }
+
     func admitActOnce(
         verb rawVerb: String, target: String, text: String?, mode: MacTypeMode, to destination: String?, toApp destinationApp: String?,
         seconds: Double?, holding: String?, button rawButton: String?, scrollAmount: Int?, attention: BurstAttention?, app: String?,
-        expect: FrontExpectation?, carry: SightCarry?, place: MacImagePlace?, turn: Turn, context: MacOperationContext
+        window: String? = nil, expect: FrontExpectation?, carry: SightCarry?, place: MacImagePlace?, turn: Turn, context: MacOperationContext
     ) async -> ActOnceStep<(rawButton: String?, target: String, amount: Int, button: String?, direction: ScrollDirection, verb: MacActVerb)> {
         let rawButton = Self.isRightClick(rawVerb) ? "right" : rawButton
         let parsedVerb = Self.parseVerb(rawVerb)
@@ -207,6 +216,11 @@ extension MacFourVerbs {
             if holding != nil || rawButton.map({ ["left", "right"].contains($0.lowercased()) }) == true {
                 return .reply(Self.needsFront("held keys and explicit mouse buttons are real input, which only reaches the app in front", app: app))
             }
+        }
+        if let window, place == nil, PhysicalVerb(rawValue: verbName) != nil || holding != nil
+            || rawButton.map({ ["left", "right"].contains($0.lowercased()) }) == true
+            || verbName == "type" && target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .reply(Self.byNameIn(window))
         }
         let namedDestinationApp = destinationApp
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -233,9 +247,9 @@ extension MacFourVerbs {
             }
         }
         let amount = scrollAmount ?? 0
-        guard (0...120).contains(amount), amount == 0 || verbName == "scroll" else {
+        guard (0...MacScrollEvent.maxLines).contains(amount), amount == 0 || verbName == "scroll" else {
             return .reply(MacFourVerbsReply(ok: false,
-                text: "Scroll amount must be 1–120 lines, or 0 for the ordinary/default action. I haven't sent input.",
+                text: "Scroll amount is a number of lines for a scroll, up to \(MacScrollEvent.maxLines), or 0 for the ordinary/default action. I haven't sent input.",
                 detail: ["error": .string("invalid_scroll_amount")]))
         }
         let normalizedButton = rawButton?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -251,13 +265,6 @@ extension MacFourVerbs {
                 ))
             }
         }
-        if let place {
-            let reply = await context.holding(\.requiredFrontPid, expect?.pid) {
-                context in await performAtPlace(place, verb: verbName, text: text, seconds: seconds, holding: holding, button: button,
-                                     before: carry?.take(), attention: attention, turn: turn, context: context)
-            }
-            return .reply(Self.frontChangedWords(reply, verbName: verbName))
-        }
         let direction: ScrollDirection = {
             guard verbName == MacActVerb.scroll.rawValue else { return parsedDirection }
             let hint = Self.normalize(text ?? "")
@@ -267,6 +274,13 @@ extension MacFourVerbs {
             if hint == "right" || hint.contains("scroll right") { return .right }
             return parsedDirection
         }()
+        if let place {
+            let reply = await context.holding(\.requiredFrontPid, expect?.pid) {
+                context in await performAtPlace(place, verb: verbName, text: text, direction: direction, scrollAmount: amount, seconds: seconds, holding: holding, button: button,
+                                     before: await carry?.take(app: nil, expectedPid: expect?.pid, turn: turn, context: context), attention: attention, turn: turn, context: context)
+            }
+            return .reply(Self.frontChangedWords(reply, verbName: verbName))
+        }
         if let physical = PhysicalVerb(rawValue: verbName) {
             let reply = await context.holding(\.requiredFrontPid, expect?.pid) {
                 context in await performPhysical(
@@ -278,7 +292,7 @@ extension MacFourVerbs {
                     holding: holding,
                     button: button,
                     attention: attention,
-                    carried: carry?.take()
+                    carried: await carry?.take(app: nil, expectedPid: expect?.pid, turn: turn, context: context)
                 , turn: turn, context: context)
             }
             return .reply(Self.frontChangedWords(reply, verbName: verbName))

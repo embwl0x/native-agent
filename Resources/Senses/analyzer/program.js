@@ -86,7 +86,7 @@ function programIndex(source) {
     }
     function locations() {
         const lines = Object.create(null), direct = new WeakSet();
-        const verbs = new Set(["read", "find", "log", "expect", "expect_fail", "step", "decide"]);
+        const verbs = new Set(["read", "find", "log", "past", "expect", "expect_fail", "step", "decide"]);
         function mark(key, line) { lines[key] = key in lines && lines[key] !== line ? 0 : line; }
         for (const node of nodes) {
             if (node.type !== "CallExpression") continue;

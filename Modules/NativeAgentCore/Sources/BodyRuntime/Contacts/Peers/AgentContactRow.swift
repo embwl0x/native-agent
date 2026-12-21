@@ -35,6 +35,12 @@ public struct AgentContactRow: Identifiable, Sendable {
         let host = recipes.hostsByID[hostID]
         if let host {
             if repliesOnly(recipes: recipes) { return host.description }
+            if host.isCodexBridge, host.reachedLive, contact?.ability == nil {
+                return "Connect once to exchange messages, find local Codex chats, and start or continue work in a chat you choose."
+            }
+            if host.isClaudeCodeLine, host.reachedLive, contact?.ability == nil {
+                return "Connect once to exchange messages, find and read local Claude Code sessions, and send into one that is open."
+            }
             if host.route == .grokBot {
                 return host.description + " Messages start a routine; its local reply returns here. Grok Bot may ask you to approve each reply command."
             }

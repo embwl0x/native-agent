@@ -2,8 +2,13 @@ import Foundation
 // Blueprint: | `EventDeadlineLoopRunner.swift` | Deadline-driven loop port and duration conversion |
 
 public protocol EventDeadlineLoopRunner: LoopRunner {
+    var reconcileBeforeDeadline: Bool { get }
     func physiologyEvents() -> AsyncStream<Void>
     func nextMeaningfulDeadline(after now: Date) async -> Date?
+}
+
+extension EventDeadlineLoopRunner {
+    public var reconcileBeforeDeadline: Bool { false }
 }
 
 internal func timeoutNanoseconds(_ seconds: TimeInterval) -> UInt64 {

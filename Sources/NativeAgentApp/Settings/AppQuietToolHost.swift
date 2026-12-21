@@ -33,6 +33,7 @@ import DeskCore
     }
 
     var activeChatSessionId: String { face == nil ? appModel.activeChatSessionId : face?.scene?.selectedSession ?? "" }
+    var doctorItemReads: [String] { appModel.engine.doctor.findingItems }
     func pageRead(_ page: QuietToolPage, turn: Turn) async -> [JSONValue] {
         await QuietSelfAdminRender.pageRead(for: QuietPage(value: page), appModel: appModel, turn: turn, face: face)
     }

@@ -128,19 +128,20 @@ public enum MemoryDataProvenance {
     }
 
     static func recorded(in metadata: JSONValue?) -> [String] {
-        switch MemoryRoot.reading(metadata) {
-        case .held(let roots):
-            let retold = roots.filter { $0.how == .told && $0.through.isEmpty && $0.teller == nil }.map(\.written).max()
-            var principals: [String] = []
-            for root in roots {
-                for principal in root.through where !principals.contains(principal) {
-                    if principal == unreadableRoots, let retold, retold > root.written { continue }
-                    principals.append(principal)
-                }
+        guard case .held(let roots) = MemoryRoot.reading(metadata) else { return [unreadableRoots] }
+        return recorded(in: roots)
+    }
+
+    static func recorded(in roots: [MemoryRoot]) -> [String] {
+        let retold = roots.filter { $0.how == .told && $0.through.isEmpty && $0.teller == nil }.map(\.written).max()
+        var principals: [String] = []
+        for root in roots {
+            for principal in root.through where !principals.contains(principal) {
+                if principal == unreadableRoots, let retold, retold > root.written { continue }
+                principals.append(principal)
             }
-            return principals
-        case .unreadable: return [unreadableRoots]
         }
+        return principals
     }
 
     public static func sources(in metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> [String] {

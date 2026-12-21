@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TurnTraceEvent.swift` | Canonical events; bounded envelopes retain receipt evidence |
+// Blueprint: | `TurnTraceEvent.swift` | Bound canonical events using UTF-8 limits and JSON escape bounds, retaining receipt evidence and a dispatch's kept call (`called`) whole |
 
 public struct TurnTraceEvent: Sendable, Equatable {
     public enum TerminalState: String, Sendable, Codable {
@@ -11,8 +11,11 @@ public struct TurnTraceEvent: Sendable, Equatable {
     public static let maxPayloadStringChars = 2000
     public static let toolResultInlineUTF8Bytes = 8_000
     public static let maxPayloadBytes = 12 * 1024
+    package static let calledKey = "called"
+    package static let calledBytes = 16 * 1024
     private static let maxEnvelopeFieldUTF8Bytes = 480
     private static let maxEnvelopeFieldJSONBytes = 512
+    private static let maxEscapedBytesPerUTF8Byte = 6
     private static let oversizedPreviewBytes = 6 * 1024
 
     package enum Steering: TurnPart {
@@ -31,6 +34,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
     public let destinationId: String?
     public let threadId: String?
     public let payload: JSONValue
+    package var actAccount: JSONValue?
     internal var diagnostic: [String: JSONValue] = [:]
 
     struct TerminalVerdict {
@@ -75,6 +79,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
         var event = Self(canonicalTurnId: turnId, ts: ts, canonicalKind: kind, canonicalSessionId: sessionId,
             canonicalSurface: surface, canonicalDestinationId: destinationId, canonicalThreadId: threadId, boundedPayload: bounded)
         event.diagnostic = diagnostic
+        event.actAccount = actAccount
         return event
     }
 
@@ -188,9 +193,14 @@ public struct TurnTraceEvent: Sendable, Equatable {
         let byteLimit = rowByteLimit(kind: kind, payload: value)
         let summaryThreshold = kind == "llm.call" ? byteLimit : maxPayloadBytes
         let leafBound: JSONValue
+        var called: JSONValue?
         if kind == "llm.call" {
             leafBound = value
-        } else if ["context.snapshot", "tool.dispatch", dispatchSettledKind].contains(kind), case .object(let fields) = value {
+        } else if ["context.snapshot", "tool.dispatch", dispatchSettledKind].contains(kind), case .object(var fields) = value {
+            if kind == "tool.dispatch", let kept = fields.removeValue(forKey: calledKey),
+               (try? kept.serializedData(pretty: false).count).map({ $0 <= calledBytes }) == true {
+                called = kept
+            }
             var bounded: [String: JSONValue] = [:]
             for (key, field) in fields {
                 let result = kind == "tool.dispatch" && key == "result"
@@ -214,7 +224,9 @@ public struct TurnTraceEvent: Sendable, Equatable {
                 threadId: threadId
               )).serializedData(pretty: false).count + 1).map({ $0 > summaryThreshold }) == true,
               let serialized = try? leafBound.serializedData(pretty: false) else {
-            return leafBound
+            guard let called, case .object(var fields) = leafBound else { return leafBound }
+            fields[calledKey] = called
+            return .object(fields)
         }
 
         var summary: [String: JSONValue] = [
@@ -234,6 +246,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
             if kind == "tool.dispatch" {
                 summary["result"] = object["result"]
                 summary["face"] = object["face"]
+                summary[calledKey] = called
             }
             if kind == "context.snapshot", let frame = object["feelingFrame"] {
                 summary["feelingFrame"] = frame
@@ -295,7 +308,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
 
         summary.removeValue(forKey: "_preview")
         for key in [
-            "argKeys", "outputTokens", "inputTokens",
+            calledKey, "argKeys", "outputTokens", "inputTokens",
             "elapsedMs", "durationMs", "resultClass", "provider", "milestone",
             "stage", "tool", "face", "name", "status", "phase",
         ] {
@@ -319,7 +332,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
 
     private static func rowByteLimit(kind: String, payload: JSONValue) -> Int {
         if kind == "tool.dispatch" {
-            return maxPayloadBytes + 6 * toolResultInlineUTF8Bytes
+            return maxPayloadBytes + maxEscapedBytesPerUTF8Byte * toolResultInlineUTF8Bytes
         }
         if kind == "llm.call" || (kind == "context.snapshot" && payload.objectValue?["feelingFrame"] != nil) {
             return JSONLLineCaps.traceMaximumBytes
@@ -350,17 +363,21 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return row
     }
 
+    private static func omittedCharacterCount(_ s: String) -> Int {
+        guard s.utf8.count > maxPayloadStringChars else { return 0 }
+        return max(0, s.count - maxPayloadStringChars)
+    }
+
     private static func boundString(_ s: String) -> String {
-        let cap = maxPayloadStringChars
-        let count = s.count
-        guard count > cap else { return s }
-        return String(s.prefix(cap)) + omissionSuffix(count - cap)
+        let omitted = omittedCharacterCount(s)
+        guard omitted > 0 else { return s }
+        return String(s.prefix(maxPayloadStringChars)) + omissionSuffix(omitted)
     }
 
     private static func omissionSuffix(_ count: Int) -> String { "…[+\(count) chars]" }
 
     private static func boundSavedString(_ s: String) -> String {
-        hasOmissionSuffix(s) ? s : boundString(s)
+        s.utf8.count <= maxPayloadStringChars || hasOmissionSuffix(s) ? s : boundString(s)
     }
 
     private static func hasOmissionSuffix(_ s: String) -> Bool {
@@ -371,13 +388,15 @@ public struct TurnTraceEvent: Sendable, Equatable {
     }
 
     private static func boundEnvelopeString(_ value: String) -> String {
-        let source = Data(value.utf8)
-        if source.count <= maxEnvelopeFieldUTF8Bytes,
-           (try? JSONValue.string(value).serializedData(pretty: false).count)
+        let byteCount = value.utf8.count
+        if byteCount <= maxEnvelopeFieldUTF8Bytes,
+           2 + maxEscapedBytesPerUTF8Byte * byteCount <= maxEnvelopeFieldJSONBytes
+            || (try? JSONValue.string(value).serializedData(pretty: false).count)
                 .map({ $0 <= maxEnvelopeFieldJSONBytes }) == true {
             return value
         }
 
+        let source = Data(value.utf8)
         var prefixBytes = min(source.count, maxEnvelopeFieldUTF8Bytes)
         while prefixBytes >= 0 {
             guard let prefix = String(data: source.prefix(prefixBytes), encoding: .utf8) else {
@@ -451,12 +470,13 @@ public struct TurnTraceEvent: Sendable, Equatable {
     private static func hasOversizedStringLeaf(_ value: JSONValue, kind: String? = nil) -> Bool {
         switch value {
         case .string(let string):
-            return string.count > maxPayloadStringChars && !hasOmissionSuffix(string)
+            return omittedCharacterCount(string) > 0 && !hasOmissionSuffix(string)
         case .array(let values):
             return values.contains { hasOversizedStringLeaf($0) }
         case .object(let values):
             return values.contains { key, child in
-                !(kind == "context.snapshot" && key == "feelingFrame") && hasOversizedStringLeaf(child)
+                !(kind == "context.snapshot" && key == "feelingFrame") && !(kind == "tool.dispatch" && key == calledKey)
+                    && hasOversizedStringLeaf(child)
             }
         case .null, .bool, .int, .double:
             return false

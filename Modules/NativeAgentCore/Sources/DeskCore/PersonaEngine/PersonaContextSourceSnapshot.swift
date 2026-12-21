@@ -1,24 +1,15 @@
 import Foundation
-// Blueprint: | `PersonaContextSourceSnapshot.swift` | Checked persona source snapshot |
+// Blueprint: | `PersonaContextSourceSnapshot.swift` | Checked persona source snapshot: the compiled packet and the held documents it came from |
 
 public struct PersonaContextSourceSnapshot: Sendable, Equatable {
     public let packet: PersonalityPacket
-    public let personaRoot: URL
-    public let activePersonaDirectory: URL?
     public let documents: [PersonaContextDocumentSource]
-    public let watchedDirectories: [URL]
 
     public init(
         packet: PersonalityPacket,
-        personaRoot: URL,
-        activePersonaDirectory: URL?,
-        documents: [PersonaContextDocumentSource],
-        watchedDirectories: [URL]
+        documents: [PersonaContextDocumentSource]
     ) {
         self.packet = packet
-        self.personaRoot = personaRoot
-        self.activePersonaDirectory = activePersonaDirectory
         self.documents = documents
-        self.watchedDirectories = watchedDirectories
     }
 }

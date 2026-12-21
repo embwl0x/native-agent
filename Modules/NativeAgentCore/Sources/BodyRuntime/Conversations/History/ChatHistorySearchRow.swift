@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 // Blueprint: | `ChatHistorySearchRow.swift` | Persisted transcript row indexed for history search |
 
 struct ChatHistorySearchRow: Sendable {
@@ -11,7 +12,6 @@ struct ChatHistorySearchRow: Sendable {
     var rawContent: String?
     var content: String
     var searchable: String
-    var folded: String
     var instant: Date?
     var author: String?
     var route: String?
@@ -20,6 +20,7 @@ struct ChatHistorySearchRow: Sendable {
     var displayPrefix: String
     var shape = 0
     var mechanical = false
+    var attribution: MessageAttribution?
 
     var isToolRow: Bool { role?.lowercased() == "tool" }
 }

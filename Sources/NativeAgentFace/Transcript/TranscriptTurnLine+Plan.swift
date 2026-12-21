@@ -6,7 +6,8 @@ import SwiftUI
 struct TranscriptTurnPlan: View {
     let rows: [TranscriptTurnLineReading.PlanRow]
     let scale: CGFloat
-    @Environment(\.chatPageIsVisible) private var visible
+    @Environment(\.chatStage) private var chatStage
+    private var visible: Bool { chatStage.shown }
 
     var body: some View {
         let line = TranscriptTurnType.line(TranscriptLook.Mac.labelSize, scale: scale) + NativeAgentSpacing.xs
@@ -41,20 +42,20 @@ struct TranscriptTurnPlan: View {
             Image(systemName: "checkmark")
                 .font(ShellType.glyph)
                 .imageScale(.small)
-                .foregroundStyle(NativeAgentShell.tertiary)
+                .foregroundStyle(ShellInk.quiet)
         case .doing:
             PulsingDot(color: NativeAgentShell.text, size: 5, animates: visible)
         case .pending:
-            Circle().strokeBorder(NativeAgentShell.secondary, lineWidth: 1).frame(width: 5, height: 5)
+            Circle().strokeBorder(ShellInk.quiet, lineWidth: 1).frame(width: 5, height: 5)
         case .dropped:
-            Capsule().fill(NativeAgentShell.tertiary).frame(width: 6, height: 1.5)
+            Capsule().fill(ShellInk.faint).frame(width: 6, height: 1.5)
         }
     }
 
-    private func ink(_ state: TranscriptTurnLineReading.PlanRow.State) -> Color {
+    private func ink(_ state: TranscriptTurnLineReading.PlanRow.State) -> ShellInk {
         switch state {
-        case .doing: NativeAgentShell.text
-        case .done, .dropped, .pending: NativeAgentShell.secondary
+        case .doing: .text
+        case .done, .dropped, .pending: .quiet
         }
     }
 
@@ -83,7 +84,8 @@ struct TranscriptTurnSteps: View {
     let steps: FacePageSession
     @Binding var levers: TranscriptTurnLine.Levers?
     @Environment(AppModel.self) private var appModel
-    @Environment(\.chatPageIsVisible) private var active
+    @Environment(\.chatStage) private var chatStage
+    private var active: Bool { chatStage.shown }
 
     var body: some View {
         let rows = appModel.turnPart("transcript.turnLine.steps", for: session) { turn -> [Row] in
@@ -101,17 +103,17 @@ struct TranscriptTurnSteps: View {
                 ForEach(rows) { row in
                     HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
                         Text(row.text)
-                            .foregroundStyle(row.running ? NativeAgentShell.text : NativeAgentShell.secondary)
+                            .foregroundStyle(row.running ? ShellInk.text : ShellInk.quiet)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Text(row.outcome)
-                            .foregroundStyle(NativeAgentShell.secondary)
+                            .foregroundStyle(ShellInk.quiet)
                             .lineLimit(1)
                             .fixedSize()
                     }
                     .frame(height: line)
-                    .help(row.text + " · " + row.outcome)
+                    .help(row.outcome.isEmpty ? row.text : row.text + " · " + row.outcome)
                     .accessibilityElement(children: .combine)
                 }
                 if let live {
@@ -142,7 +144,8 @@ struct TranscriptTurnHeld: View {
     let scale: CGFloat
     let dismiss: () -> Void
     @Environment(AppModel.self) private var appModel
-    @Environment(\.chatPageIsVisible) private var active
+    @Environment(\.chatStage) private var chatStage
+    private var active: Bool { chatStage.shown }
 
     var body: some View {
         let operations = held.session.operations.values
@@ -159,7 +162,7 @@ struct TranscriptTurnHeld: View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
             HStack {
                 Text("The turn ended")
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
                     .lineLimit(1)
                 Spacer()
                 Button("Dismiss", action: dismiss)

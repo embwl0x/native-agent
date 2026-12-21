@@ -129,9 +129,10 @@ extension CognitiveSubstrate {
     }
 
 
-    func appraisalCares(in text: String, requiresEmbedding: Bool = false) async throws -> [CognitiveCare] {
+    func appraisalCares(in text: String, requiresEmbedding: Bool = false,
+                        heard: (HeardVector) -> Void = { _ in }) async throws -> [CognitiveCare] {
         let live = cares.values.filter { $0.fadedAt == nil }
-        guard let cosines = try await careCosines(to: text, among: live, turn: nil) else {
+        guard let cosines = try await careCosines(to: text, among: live, turn: nil, heard: heard) else {
             if requiresEmbedding { throw CognitiveCareNotSaved(detail: "The resident embedder is not ready to compare these cares.") }
             return []
         }
@@ -163,11 +164,16 @@ extension CognitiveSubstrate {
 }
 
 extension CognitiveSubstrate {
-    func liveCare(forConcern raw: String) -> CognitiveCare? {
-        guard raw.hasPrefix("care:"),
-              let id = UUID(uuidString: String(raw.dropFirst(5))),
-              let care = cares[id],
-              care.fadedAt == nil else { return nil }
+    func liveCare(forConcern raw: String, followingMerges: Bool) -> CognitiveCare? {
+        guard let id = OrganismSemanticExpectation.careID(forConcern: raw) else { return nil }
+        let resolvedID: UUID?
+        if followingMerges {
+            guard !forgettingInFlight else { return nil }
+            resolvedID = CognitiveCare.survivorID(for: id, among: cares)
+        } else {
+            resolvedID = id
+        }
+        guard let resolvedID, let care = cares[resolvedID], care.fadedAt == nil else { return nil }
         return care
     }
 

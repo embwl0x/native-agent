@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -111,6 +112,13 @@ public struct MacFourVerbsSupplement: Sendable, Equatable {
 public protocol MacFourVerbsSupplementalPerceptionSource: Sendable {
     func observe(app: String?, turn: Turn, context: MacOperationContext) async -> MacFourVerbsSupplement?
     func rejected()
+    func clearActPicture()
+    func actObserved(frameID: String?, before: CGImage?, imageTargeted: Bool, point: MacPointerPosition?, step: Int?, failure: [String: JSONValue]?)
+}
+
+extension MacFourVerbsSupplementalPerceptionSource {
+    public func clearActPicture() {}
+    public func actObserved(frameID: String?, before: CGImage?, imageTargeted: Bool, point: MacPointerPosition?, step: Int?, failure: [String: JSONValue]?) {}
 }
 
 public struct SystemMacFourVerbsClock: Sendable {
@@ -151,10 +159,14 @@ public struct MacActStep: Sendable, Equatable {
     public let frameID: String?
     public let direction: String?
     public let scrollAmount: Int?
+    public let until: String?
+    public let within: Double?
+    public var waitsOnly: Bool { verb == "wait" }
 
     public init(verb: String, target: String, text: String? = nil, mode: MacTypeMode = .replace,
                 to: String? = nil, place: MacImagePlace? = nil, holding: String? = nil, button: String? = nil,
-                handle: String? = nil, frameID: String? = nil, direction: String? = nil, scrollAmount: Int? = nil) {
+                handle: String? = nil, frameID: String? = nil, direction: String? = nil, scrollAmount: Int? = nil,
+                until: String? = nil, within: Double? = nil) {
         self.verb = verb
         self.target = target
         self.text = text
@@ -167,6 +179,8 @@ public struct MacActStep: Sendable, Equatable {
         self.frameID = frameID
         self.direction = direction
         self.scrollAmount = scrollAmount
+        self.until = until
+        self.within = within
     }
 }
 
@@ -176,8 +190,13 @@ public struct MacFourVerbsReply: Sendable, Equatable {
     public let text: String
     public let detail: [String: JSONValue]
 
+    static let bodyOnlyDetail: Set<String> = [
+        "vision_value_text", "observed_after", "verified", "verification_evidence", "verification_scope", "status_note", "posted_events",
+        "operationId", "operationState",
+    ]
+
     public var agentDetail: [String: JSONValue] {
-        var visible = detail.filter { $0.key != "vision_value_text" }
+        var visible = detail.filter { !Self.bodyOnlyDetail.contains($0.key) }
         if visible["verification"] == .string("satisfied") { visible["verification"] = .string("verified") }
         return visible
     }

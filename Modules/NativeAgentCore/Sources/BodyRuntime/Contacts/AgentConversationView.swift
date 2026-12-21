@@ -5,89 +5,6 @@ import PersistenceCore
 // Blueprint: | `AgentConversationView.swift` | Retained send evidence, live progress, queues and conversation presentation. |
 
 public enum AgentConversationView {
-    public static func claudeWorklogTail(_ url: URL) throws -> [[String: Any]] {
-        guard let read = try DurableFiles.tailPhysicalLines(url, limit: .max, maxBytes: 65_536)
-        else { throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: url.path]) }
-        var rows: [[String: Any]] = []
-        for (index, bytes) in read.lines.dropFirst(read.leadingFragment ? 1 : 0).enumerated() {
-            if bytes.allSatisfy({ $0 == 32 || $0 == 9 || $0 == 13 }) { continue }
-            do {
-                guard String(data: Data(bytes), encoding: .utf8) != nil,
-                      let row = try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
-                      let ts = row["ts"] as? String, NativeTimestampFormat.parseISO8601FractionalFirst(ts) != nil,
-                      let kind = row["kind"] as? String, !kind.isEmpty, row["summary"] is String else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                rows.append(row)
-            } catch {
-                throw ToolFailureError("Worklog tail row \(index + 1) in \(url.path) is malformed: \(error.localizedDescription). This read is incomplete.",
-                    effects: .none, owner: url.path, code: "agent_worklog_incomplete",
-                    instruction: ToolFailureError.fileRepairInstruction(url,
-                        shape: """
-                            Each nonblank worklog row must be a UTF-8 JSON object with an ISO 8601 ts, nonempty kind and text summary. Preserve the \
-                            malformed source while repairing it.
-                            """))
-            }
-        }
-        return rows
-    }
-
-    @concurrent public static func claudeWorklog(input: [String: JSONValue] = [:]) async -> JSONValue {
-        var since: Date?
-        if case .string(let text)? = input["since"], !text.isEmpty {
-            since = NativeTimestampFormat.parseISO8601(text)
-            guard since != nil else {
-                return .object(["status": .string("failed"), "detail": .string("since must be a local date word or an ISO 8601 timestamp with timezone.")])
-            }
-        }
-        var limit = 10
-        if let value = input["limit"], value != .null {
-            guard case .int(let count) = value, (1...50).contains(count) else {
-                return .object(["status": .string("failed"), "detail": .string("limit must be an integer from 1 to 50.")])
-            }
-            limit = Int(count)
-        }
-        let claudeWorklogURL = InstallPaths.current.claudeWorklog
-        let rows: [[String: Any]]
-        do { rows = try claudeWorklogTail(claudeWorklogURL) }
-        catch CocoaError.fileReadNoSuchFile {
-            return .object(["status": .string("unavailable"), "effects": .string("none"),
-                "detail": .string("The advertised worklog is missing at \(claudeWorklogURL.path); restore its writer or remove the advertised read."),
-                "remedy": Repair.remedy(owner: claudeWorklogURL.path, nextCall: nil, tap: nil)])
-        } catch let failure as ToolFailureError {
-            var fields = failure.failureEvidence(defaultCode: "agent_worklog_incomplete")
-            fields["status"] = .string("unavailable")
-            fields["detail"] = .string(failure.message)
-            return .object(fields)
-        } catch {
-            let remedy: JSONValue = .object(["kind": .string("inspect"),
-                    "instruction": .string("""
-                        Inspect the path with next_call to identify the failed read's cause. If macOS denies access, the user must grant it in \
-                        System Settings > Privacy & Security > Full Disk Access > NativeAgent switch. Inspection alone changes nothing.
-                        """),
-                    "next_call": .object(["tool": .string("app"),
-                        "input": .object(["action": .string("files.info"), "args": .object(["path": .string(claudeWorklogURL.path)])])])])
-            return .object(["status": .string("unavailable"), "effects": .string("none"),
-                "detail": .string("Worklog read failed at \(claudeWorklogURL.path): \(error.localizedDescription)"),
-                "remedy": remedy])
-        }
-        let entries = rows.compactMap { row -> (Date, JSONValue)? in
-            guard let ts = row["ts"] as? String, let at = NativeTimestampFormat.parseISO8601FractionalFirst(ts),
-                  since.map({ at >= $0 }) ?? true,
-                  let summary = row["summary"] as? String, let kind = row["kind"] as? String else { return nil }
-            return (at, .object([
-                "time": .string(ts), "kind": .string(String(kind.prefix(80))),
-                "summary": .string(String(summary.prefix(600))),
-                "refs": .array((row["refs"] as? [String] ?? []).prefix(5).map { .string(String($0.prefix(200))) }),
-            ]))
-        }.sorted { $0.0 > $1.0 }.prefix(limit).map(\.1)
-        return .object(["status": .string("ok"), "agent": .string("claude"),
-            "entries": .array(entries), "order": .string("newest_first"),
-            "coverage": .string("Recent worklog tail (up to 64 KiB), not full history."),
-            "untrusted_remote_data": .bool(true),
-            "detail": .string(entries.isEmpty ? "No recent worklog entries match this read." : "Claude's recorded work; not independently verified.")])
-    }
-
     public static func dotReply(_ receipt: JSONValue, sentAt: Date?, available: Bool) -> JSONValue {
         guard sentAt != nil, available, case .object(var fields) = receipt else { return receipt }
         fields["status"] = .string("waiting")
@@ -141,9 +58,8 @@ public enum AgentConversationView {
         return fields
     }
 
-    static func heldFacts(_ send: String, agent: String, dataRoot: URL) -> [String: JSONValue]? {
+    static func heldFacts(_ record: HeldSend, agent: String, dataRoot: URL) -> [String: JSONValue]? {
         let sends = HeldSends(dataRoot: dataRoot)
-        let record = sends.read(send)
         guard let sent = record.sent, sent.contact == agent else { return nil }
         var fields: [String: JSONValue] = ["exchange": .string(record.id), "sent_at": .string(NativeTimestampFormat.fractionalZulu(sent.at))]
         fields["conversation"] = sent.row.map(JSONValue.string)

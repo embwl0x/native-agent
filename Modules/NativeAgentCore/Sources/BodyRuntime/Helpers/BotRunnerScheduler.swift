@@ -4,7 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `BotRunnerScheduler.swift` | `BotRunnerScheduler`: helper cadences, occurrences accepted by claim or missed run, queued runs |
+// Blueprint: | `BotRunnerScheduler.swift` | Helper cadence, admission, missed checks and direct handoff of saved private reports |
 
 public actor BotRunnerScheduler {
     static let clockOwner = "helper"
@@ -16,6 +16,7 @@ public actor BotRunnerScheduler {
     nonisolated let runner: BotRunner
     private let providerCheck: BotRunner.ProviderCheck
     private let queue: BotRunQueue
+    private let attention: @Sendable () -> AttentionRouter
     private let unattendedRefusal: @Sendable () async -> JSONValue?
     private var inFlight: [UUID: Task<Bool, Never>] = [:]
     private var attached = false
@@ -27,9 +28,11 @@ public actor BotRunnerScheduler {
         dataRoot: URL,
         providerCheck: @escaping BotRunner.ProviderCheck,
         session: @escaping BotRunnerSession,
+        attention: @escaping @Sendable () -> AttentionRouter,
         unattendedRefusal: @escaping @Sendable () async -> JSONValue? = { nil }
     ) {
         self.dataRoot = dataRoot
+        self.attention = attention
         self.unattendedRefusal = unattendedRefusal
         disk = StandingBotsDisk(dataRoot: dataRoot)
         definitions = BotDefinitionStore(dataRoot: dataRoot)
@@ -55,7 +58,9 @@ public actor BotRunnerScheduler {
         let bots = try definitions.list()
         let times = try await OneClock.at(dataRoot).times(owner: Self.clockOwner)
         let dates = bots.compactMap { bot -> (UUID, Date)? in
-            guard unattended, !bot.paused, inFlight[bot.id] == nil, let time = times.first(where: { $0.id == Self.timeID(bot.id) }) else { return nil }
+            guard unattended, bot.automaticHold == nil, inFlight[bot.id] == nil,
+                  let time = times.first(where: { $0.id == Self.timeID(bot.id) }),
+                  bot.automaticUntil.map({ time.next < $0 }) ?? true else { return nil }
             return (bot.id, time.next)
         }
         let missed = try disk.locked { try disk.read([String: BotMissedRun].self, at: missedPath) ?? [:] }
@@ -117,23 +122,15 @@ public actor BotRunnerScheduler {
             let bots = try definitions.list()
             let declared = try await clock.times(owner: Self.clockOwner)
             var wanted: Set<String> = []
-            for bot in bots where !bot.paused && bot.deleted != true && bot.cadence != .manual {
+            for bot in bots where bot.automaticHold == nil && bot.deleted != true && bot.cadence != .manual {
                 let id = Self.timeID(bot.id)
                 wanted.insert(id)
-                let revision = JSONValue.double(bot.updatedAt.timeIntervalSince1970)
                 let rhythm = Self.rhythm(bot.cadence)
+                if declared.contains(where: { $0.id == id && $0.rhythm == rhythm }) { continue }
                 do {
-                    var time: OneClock.Time
-                    if let previous = declared.first(where: { $0.id == id }), previous.payload?.objectValue?["revision"] == revision {
-                        if previous.rhythm == rhythm { continue }
-                        time = previous
-                        time.rhythm = rhythm
-                    } else {
-                        let zone = TimeZone.current
-                        let next = try StandingBotsDisk.nextOccurrence(bot, after: Date(), zone: zone)
-                        time = .init(id: id, rhythm: rhythm, next: next, zone: zone, payload: .object(["revision": revision]))
-                    }
-                    try await clock.declare(time, spacing: Self.spacing)
+                    let zone = TimeZone.current
+                    let next = try StandingBotsDisk.nextOccurrence(bot, after: Date(), zone: zone)
+                    try await clock.declare(.init(id: id, rhythm: rhythm, next: next, zone: zone), spacing: Self.spacing)
                 } catch {
                     try recordMissed(bot.id, due: Date(), reason: .blocked, detail: "Its clock declaration failed: \(error)")
                 }
@@ -153,10 +150,32 @@ public actor BotRunnerScheduler {
             return
         }
         let run = StableHash.sha256UUID(utf8: time.id + "@" + String(due.timeIntervalSince1970))
-        guard let bot = try definitions.list().first(where: { $0.id == id }), !bot.paused, bot.deleted != true, bot.cadence != .manual else {
+        guard let bot = try definitions.list().first(where: { $0.id == id }), bot.deleted != true, bot.cadence != .manual, !bot.paused else {
             await declareTimes()
             return
         }
+        let ended = bot.scheduleEnded
+        if ended {
+            if let until = bot.automaticUntil, due < until, try !recorded(id, due: due, run: run) {
+                try recordMissed(id, due: due, reason: .notRun, detail: "automatic runs ended before this check could start")
+            }
+            await declareTimes()
+        } else {
+            try await scheduledRun(id, due: due, run: run)
+        }
+        guard bot.briefAgentWhen != nil,
+              let gap = try disk.locked({ try disk.read([String: BotMissedRun].self, at: missedPath)?[id.uuidString] }),
+              gap.dueAt == due, gap.reason != .autonomyOff, !closed, await unattendedHold() == nil else { return }
+        let current = try definitions.get(id)
+        guard ended || current.automaticHold == nil, current.deleted != true, current.briefAgentWhen != nil else { return }
+        let owner = "bot:" + id.uuidString
+        let name = TurnSecretRedactor.redactDisplayText(String(bot.name.prefix(60)))
+        let words = "Private helper \(name) missed its \(ISO8601DateFormatter().string(from: due)) check (\(gap.reason.words))."
+        try await Attention.postChecked(Happening(.returned, subject: owner, door: owner, words: words,
+            once: "helper-missed:" + run.uuidString), dataRoot: dataRoot)
+    }
+
+    private func scheduledRun(_ id: UUID, due: Date, run: UUID) async throws {
         if try recorded(id, due: due, run: run) { return }
         if let hold = await unattendedHold() {
             return try recordMissed(id, due: due, reason: hold.reason, detail: hold.detail)
@@ -170,10 +189,11 @@ public actor BotRunnerScheduler {
             defer { self.finished(id) }
             do {
                 let holdUnattended: @Sendable (BotDefinition) async -> String? = { claimed in
-                    await self.holdScheduledRun(bot: id, paused: claimed.paused)
+                    await self.holdScheduledRun(claimed)
                 }
-                if try await runner.run(bot: id, scheduled: run, parent: nil, scope: BotRunScope(), holdUnattended: holdUnattended) != nil {
-                    try self.completed(id)
+                if let entry = try await runner.run(bot: id, scheduled: run, parent: nil, scope: BotRunScope(),
+                        holdUnattended: holdUnattended) {
+                    try await completed(entry)
                 } else if let held = lastUnattendedHold[id] {
                     try recordMissed(id, due: due, reason: held.reason, detail: held.detail)
                 } else {
@@ -205,9 +225,8 @@ public actor BotRunnerScheduler {
                 }
                 if request.isEvent {
                     let hold = await unattendedHold()
-                    let paused = try definitions.get(id).paused
-                    if hold != nil || paused {
-                        let detail = hold?.detail ?? "The helper is paused"
+                    let helper = try definitions.get(id)
+                    if let detail = hold?.detail ?? helper.automaticHold {
                         try queue.rejectPending(bot: id, requestID: requestID, detail: detail, held: true)
                         continue
                     }
@@ -216,13 +235,14 @@ public actor BotRunnerScheduler {
                 let isEvent = request.isEvent
                 let holdUnattended: @Sendable (BotDefinition) async -> String? = { claimed in
                     guard isEvent else { return nil }
-                    return await self.holdUnattendedRun(paused: claimed.paused)?.detail
+                    return await self.holdUnattendedRun(claimed)?.detail
                 }
                 inFlight[id] = Task {
                     defer { self.finished(id) }
                     do {
-                        if try await runner.run(bot: id, requestID: requestID, parent: nil, scope: BotRunScope(), holdUnattended: holdUnattended) != nil {
-                            try self.completed(id)
+                        if let entry = try await runner.run(bot: id, requestID: requestID, parent: nil, scope: BotRunScope(),
+                                holdUnattended: holdUnattended) {
+                            try await completed(entry)
                         }
                         return true
                     } catch { return await rejected(id, due: Date(), error: error) }
@@ -236,17 +256,16 @@ public actor BotRunnerScheduler {
     }
 
 
-    private func holdScheduledRun(bot id: UUID, paused: Bool) async -> String? {
-        guard let hold = await holdUnattendedRun(paused: paused) else { return nil }
-        lastUnattendedHold[id] = hold
+    private func holdScheduledRun(_ bot: BotDefinition) async -> String? {
+        guard let hold = await holdUnattendedRun(bot) else { return nil }
+        lastUnattendedHold[bot.id] = hold
         return hold.detail
     }
 
-    private func holdUnattendedRun(paused: Bool) async -> (reason: BotMissedRun.Reason, detail: String)? {
+    private func holdUnattendedRun(_ bot: BotDefinition) async -> (reason: BotMissedRun.Reason, detail: String)? {
         let hold = await unattendedHold()
-        guard Task.isCancelled || hold != nil || paused else { return nil }
-        let detail = Task.isCancelled ? "Background work stopped" : (hold?.detail ?? "The helper is paused")
-        return (hold?.reason ?? .notRun, detail)
+        if Task.isCancelled { return (.notRun, "Background work stopped") }
+        return hold ?? bot.automaticHold.map { (.notRun, $0) }
     }
 
     private func unattendedHold() async -> (reason: BotMissedRun.Reason, detail: String)? {
@@ -256,7 +275,12 @@ public actor BotRunnerScheduler {
         return (reason, fields?["detail"]?.stringValue ?? "Unattended work was refused")
     }
 
-    private func completed(_ id: UUID) throws {
+    private func completed(_ entry: ShelfEntry) async throws {
+        if entry.agentBrief != nil, entry.conditionMet != false {
+            do { try await attention().deliverBrief(entry.id, from: ShelfStore(dataRoot: dataRoot)) }
+            catch { nativeLog("Private helper report remains pending: %@", error.localizedDescription) }
+        }
+        let id = entry.botId
         try disk.locked {
             var missed = try disk.read([String: BotMissedRun].self, at: missedPath) ?? [:]
             guard missed[id.uuidString]?.reason == .blocked else { return }

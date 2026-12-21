@@ -29,15 +29,5 @@ extension ChatStore {
             repliesByRun[run] = row
         }
         resolvePendingReplyFromMac(repliesByRun)
-        let movedPast = pendingICloudPlaceholders.filter { pendingId, _ in
-            guard let received = rows.firstIndex(where: { $0.role == .user && $0.runId == pendingId }) else { return false }
-            return !rows.contains { $0.isTerminalReply && $0.runId == pendingId }
-                && rows[(received + 1)...].contains { $0.isTerminalReply }
-        }
-        for (pendingId, placeholderId) in movedPast {
-            settlePendingReply(pendingId, placeholderId: placeholderId)
-            messages.removeAll { $0.id == placeholderId }
-            onTalkReply?(pendingId, "", true, "That turn ended before a reply. Send it again if you still need it.")
-        }
     }
 }

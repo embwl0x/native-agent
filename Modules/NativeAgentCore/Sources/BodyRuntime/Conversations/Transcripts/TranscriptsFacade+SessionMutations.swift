@@ -10,7 +10,8 @@ import Darwin
 import Observation
 // Blueprint: | `TranscriptsFacade+SessionMutations.swift` | Canonical session creation, archive and generation-checked clearing |
 extension TranscriptsFacade {
-    @concurrent public nonisolated func create(title: String, sourceKey: String? = nil) async throws -> NativeAgentShared.ChatSession {
+    @concurrent public nonisolated func create(title: String, sourceKey: String? = nil,
+        enforcingRetention: Bool = true) async throws -> NativeAgentShared.ChatSession {
         let dataRoot = self.dataRoot
         let id = UUID().uuidString
         let now = ISO8601DateFormatter().string(from: Date())
@@ -32,6 +33,7 @@ extension TranscriptsFacade {
             var sessions = try ChatSessionIndexFile.loadObjectRowsForMutation(at: sessionsPath)
             sessions.insert(rowToInsert, at: 0)
             try ChatSessionIndexFile.write(sessions, to: sessionsPath)
+            guard enforcingRetention else { return }
             ChatSessionRetention.enforceBestEffort(
                 dataRoot: dataRoot,
                 rows: sessions,

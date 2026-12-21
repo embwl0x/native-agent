@@ -7,18 +7,33 @@ import CryptoKit
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AgentConversationContinuation+BotResults.swift` | Completed helper runs, their conversation deliveries and own-page settlement. |
+// Blueprint: | `AgentConversationContinuation+BotResults.swift` | Validate a requested helper run and its delivered result against the same address for conversation, attention and workspace |
+
+extension AgentConversationRecord {
+    var requestedCheck: (bot: UUID, run: UUID)? {
+        guard agent.hasPrefix("bot-run:"), let owner = readInput?["agent"]?.stringValue, owner.hasPrefix("bot:"),
+              let bot = UUID(uuidString: String(owner.dropFirst(4))), agent == "bot-run:" + bot.uuidString,
+              let request = readInput?["message_id"]?.stringValue, let run = UUID(uuidString: request) else { return nil }
+        return (bot, run)
+    }
+
+    var completedCheck: (bot: UUID, run: UUID)? {
+        guard let check = requestedCheck, phase == "ready", deliveryState == "delivered" else { return nil }
+        let saved = sendEvidence
+        guard saved["status"] == .string("completed"), saved["completed"] == .bool(true),
+              saved["agent"] == readInput?["agent"], saved["message_id"] == readInput?["message_id"] else { return nil }
+        return check
+    }
+}
 
 extension AgentConversationContinuation {
     func handleBotRun(_ row: AgentConversationRecord) async throws -> Bool {
         guard NativeAgentChatSessionID.normalizedPathComponent(row.scopeSessionID) != nil,
-              let input = row.readInput, let agent = input["agent"]?.nonblankString, agent.hasPrefix("bot:"),
-              let botID = UUID(uuidString: String(agent.dropFirst(4))),
-              row.agent == "bot-run:" + botID.uuidString,
-              let request = input["message_id"]?.nonblankString, let requestID = UUID(uuidString: request) else {
+              let (botID, requestID) = row.requestedCheck else {
             try attention(row, "This requested check has lost its exact return reference. No run was repeated.")
             return false
         }
+        let agent = "bot:" + botID.uuidString
         let askedByItself = row.scopeSessionID.lowercased() == "bot-" + botID.uuidString.lowercased()
         if row.deliveryState == "delivering", let receipt = row.receipt {
             if askedByItself { try await finishBotRunOnOwnPage(row, botID: botID, requestID: requestID, receipt: receipt) }

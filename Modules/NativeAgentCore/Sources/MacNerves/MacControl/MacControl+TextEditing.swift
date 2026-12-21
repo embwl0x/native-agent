@@ -182,7 +182,10 @@ extension MacControl {
         method = "keystroke_injection"
         noteActuation("cmd+down")
         let positionedByKeys = await executeHand(MacHandRepertoire.chord(
-            MacKeyChord(modifiers: .command, keyCode: 0x7D, source: "cmd+down")), action: "act", body: body, turn: turn, context: context)
+            MacKeyChord(modifiers: .command, keyCode: 0x7D, source: "cmd+down")), action: "act", body: body, turn: turn, context: context) { step in
+            step.keyEvent?.down == true && !focusHolds()
+                ? self.injectionRefusal(action: "act", error: "append_focus_moved") : nil
+        }
         posted += positionedByKeys.emitted
         if let refusal = positionedByKeys.refusal { return result(refusal.error) }
         guard await waitForValue(before.value, selection: end), focusHolds(), atUnchangedEnd() else {
@@ -463,7 +466,14 @@ extension MacControl {
             if input.selection != NSRange(location: 0, length: input.value.utf16.count) {
                 noteActuation("select_all")
                 let emission = await executeHand(MacHandRepertoire.chord(MacKeyChord(modifiers: .command, keyCode: 0x00, source: "cmd+a")), action: "act",
-                    body: body, turn: turn, context: context)
+                    body: body, named: "Select All", turn: turn, context: context) { step in
+                    guard step.keyEvent?.down == true else { return nil }
+                    guard refuseInput("type") == nil,
+                          accessibilityActSource(context: context).isFocusedElement(focused, pid: framePid, context: context) else {
+                        return self.injectionRefusal(action: "act", error: "focus_moved")
+                    }
+                    return nil
+                }
                 if let refusal = emission.refusal { return typingFailure(refusal.error ?? "text_selection_not_ready") }
                 guard await waitForTextInput(pid: framePid, target: input.target, selectedAll: true,
                                             signals: textSignals, context: context) != nil else {

@@ -29,12 +29,8 @@ package actor ProviderToolResultRecoveryStore {
     package struct Receipt: Sendable {
         package let handle: String
         package let url: URL
-        package let pageCount: Int
-        package let characters: Int
         package let bytes: Int
         package let omittedBytes: Int
-        package let resultClass: ChatToolOutcome.ExactResultClass
-        package let textPreviews: [JSONValue]
     }
 
     struct Entry: Sendable {
@@ -81,11 +77,10 @@ package actor ProviderToolResultRecoveryStore {
 
         let data = Data(redacted.content.utf8)
         var head = min(data.count, Self.maxBodyUTF8Bytes)
-        while String(data: data.prefix(head), encoding: .utf8) == nil { head -= 1 }
+        while head < data.count, data[head] & 0xc0 == 0x80 { head -= 1 }
         let omittedBytes = data.count - head
         let content = omittedBytes == 0 ? redacted.content : String(decoding: data.prefix(head), as: UTF8.self)
             + "\n[Result body cut: kept \(head) bytes; \(omittedBytes) bytes omitted by the \(Self.maxBodyUTF8Bytes)-byte retention limit.]"
-        let parsed: JSONValue? = omittedBytes == 0 ? redacted.parsed : nil
         let fields = redacted.parsed?.objectValue ?? [:]
         let receipt = if case .string(let id)? = fields["dispatch_receipt_id"] { UUID(uuidString: id) } else { nil as UUID? }
         let source = if case .string(let source)? = fields["dispatch_receipt_source"] { source } else { "" }
@@ -96,23 +91,18 @@ package actor ProviderToolResultRecoveryStore {
         let url = root.appendingPathComponent(handle)
         var conversations = Set(conversation.map { [$0] } ?? [])
         if FileManager.default.fileExists(atPath: url.path) {
-            conversations.formUnion(try loadEntry(handle: handle, url: url).conversations)
+            conversations.formUnion(try loadResult(at: url).conversations)
         }
-        let entry = try makeEntry(handle: handle, content: content, parsed: parsed, toolName: toolName,
-            originalResultClass: originalResultClass, sectionBudget: sectionBudget, conversations: conversations,
-            omittedBytes: omittedBytes, originalBytes: data.count)
         let saved: JSONValue = .object(["content": .string(content), "tool": .string(toolName),
             "conversations": .array(conversations.sorted().map(JSONValue.string)), "omitted_bytes": .int(Int64(omittedBytes)),
             "original_bytes": .int(Int64(data.count)),
             "original_result_class": .string(originalResultClass.rawValue), "section_budget": .int(Int64(sectionBudget))])
-        try DurableFiles.writeDataAtomicDurable(Data(try saved.serialize(pretty: false).utf8), to: url)
+        try DurableFiles.writeDataAtomicDurable(saved.serializedData(pretty: false), to: url)
         invalidateCache(at: url)
-        return Receipt(handle: entry.handle, url: url, pageCount: entry.pageByteOffsets.count - 1,
-            characters: entry.characters, bytes: head, omittedBytes: omittedBytes, resultClass: entry.resultClass,
-            textPreviews: entry.textPreviews)
+        return Receipt(handle: handle, url: url, bytes: head, omittedBytes: omittedBytes)
     }
 
-    private func makeEntry(handle: String, content: String, parsed: JSONValue?, toolName: String,
+    func makeEntry(handle: String, content: String, parsed: JSONValue?, toolName: String,
                            originalResultClass: ChatToolOutcome.ExactResultClass, sectionBudget: Int,
                            conversations: Set<String>, omittedBytes: Int, originalBytes: Int) throws -> Entry {
         let fields = parsed?.objectValue ?? [:]
@@ -240,7 +230,10 @@ package actor ProviderToolResultRecoveryStore {
         })
     }
 
-    func loadEntry(handle: String, url: URL) throws -> Entry {
+    private func loadResult(at url: URL) throws -> (
+        content: String, tool: String, resultClass: ChatToolOutcome.ExactResultClass,
+        conversations: Set<String>, omittedBytes: Int, originalBytes: Int, sectionBudget: Int
+    ) {
         let saved = try JSONValue.parse(Data(contentsOf: url)).objectValue
         guard let content = saved?["content"]?.stringValue, let tool = saved?["tool"]?.stringValue,
               let result = saved?["original_result_class"]?.stringValue,
@@ -250,15 +243,20 @@ package actor ProviderToolResultRecoveryStore {
               case .int(let original)? = saved?["original_bytes"], let originalBytes = Int(exactly: original), originalBytes >= omittedBytes,
               case .int(let budget)? = saved?["section_budget"], let sectionBudget = Int(exactly: budget), sectionBudget > 0
         else { throw CocoaError(.fileReadCorruptFile) }
-        return try makeEntry(handle: handle, content: content, parsed: try? JSONValue.parse(Data(content.utf8)),
-            toolName: tool, originalResultClass: resultClass, sectionBudget: sectionBudget,
-            conversations: Set(conversations.compactMap(\.stringValue)), omittedBytes: omittedBytes, originalBytes: originalBytes)
+        return (content, tool, resultClass, Set(conversations.compactMap(\.stringValue)), omittedBytes, originalBytes, sectionBudget)
+    }
+
+    func loadEntry(handle: String, url: URL) throws -> Entry {
+        let saved = try loadResult(at: url)
+        return try makeEntry(handle: handle, content: saved.content, parsed: try? JSONValue.parse(Data(saved.content.utf8)),
+            toolName: saved.tool, originalResultClass: saved.resultClass, sectionBudget: saved.sectionBudget,
+            conversations: saved.conversations, omittedBytes: saved.omittedBytes, originalBytes: saved.originalBytes)
     }
 
     package func wholeBodyAvailable(handle: String, dataRoot: URL, turn: Turn) -> Bool {
-        guard validHandle(handle), let entry = try? loadEntry(handle: handle,
-            url: dataRoot.standardizedFileURL.appendingPathComponent("tool_results/" + handle)) else { return false }
-        return entry.omittedBytes == 0 && mayRead(entry, turn: turn)
+        guard validHandle(handle), let saved = try? loadResult(
+            at: dataRoot.standardizedFileURL.appendingPathComponent("tool_results/" + handle)) else { return false }
+        return saved.omittedBytes == 0 && mayRead(conversations: saved.conversations, turn: turn)
     }
 
     func validHandle(_ handle: String) -> Bool {
@@ -271,9 +269,9 @@ package actor ProviderToolResultRecoveryStore {
         return id.isEmpty ? nil : "turn:" + id
     }
 
-    func mayRead(_ entry: Entry, turn: Turn) -> Bool {
+    func mayRead(conversations: Set<String>, turn: Turn) -> Bool {
         !turn.untrustedSteering
-            || Self.resultOwner(turn: turn).map { entry.conversations.contains($0) } == true
+            || Self.resultOwner(turn: turn).map { conversations.contains($0) } == true
     }
 
     func invalidateCache(at key: URL) {

@@ -140,7 +140,7 @@ public enum MacAppActGate {
             if operation == "hand", let pid = input["require_front_pid"]?.integerValue.flatMap(Int32.init(exactly:)) {
                 return refusal(pid: pid, dataRoot: dataRoot, context: context)
             }
-            return refusal(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier, dataRoot: dataRoot, context: context)
+            return refusal(pid: MacKeyFront.app()?.processIdentifier, dataRoot: dataRoot, context: context)
         }
         if let id = input["frame_id"]?.stringValue, input["handle"] != nil {
             guard let frame = await MacLookFrameStore.shared.frame(frameId: id, context: context) else {
@@ -195,7 +195,7 @@ public enum MacAppActGate {
            let y = input["y"]?.numberValue(coercingStrings: false, finiteOnly: true) {
             return context.holding(\.dataRoot, dataRoot) { context in pointRefusal(x: x, y: y, context: context) }
         }
-        return refusal(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier, dataRoot: dataRoot, context: context)
+        return refusal(pid: MacKeyFront.app()?.processIdentifier, dataRoot: dataRoot, context: context)
     }
 
     public static func refusal(bundleID: String, looking: Bool = false, throughAppleEvents: Bool = false, dataRoot: URL? = nil,
@@ -307,8 +307,7 @@ public enum MacAppActGate {
         return "\(name) is \(bundle): act on it with app \"\(bundle)\"."
     }
 
-    static func frontRefusal(context: MacOperationContext) -> MacAppActRefusal? {
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    static func frontRefusal(pid: pid_t? = MacKeyFront.app()?.processIdentifier, context: MacOperationContext) -> MacAppActRefusal? {
         if let expected = context.requiredFrontPid, pid != expected {
             return MacAppActRefusal(code: "front_changed",
                 message: "The intended app is no longer in front. This key was not posted.", integration: nil)

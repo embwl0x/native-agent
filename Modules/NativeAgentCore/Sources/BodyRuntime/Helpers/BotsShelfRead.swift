@@ -28,8 +28,8 @@ public struct DeskTimedBot: Identifiable, Equatable, Sendable {
 
     public static func load(root: URL, timing: BotRunnerScheduler.BotSchedule) throws -> [DeskTimedBot] {
         let bots = try BotDefinitionStore(dataRoot: root).list()
-        return bots.filter { !$0.paused && $0.cadence != .manual }.map { bot in
-            DeskTimedBot(id: bot.id, name: bot.name, line: StandingBotSchedule.words(bot.cadence) + ".", nextRun: timing.dates[bot.id])
+        return bots.filter { $0.automaticHold == nil && $0.cadence != .manual }.map { bot in
+            DeskTimedBot(id: bot.id, name: bot.name, line: bot.scheduleWords + ".", nextRun: timing.dates[bot.id])
         }
     }
 }
@@ -78,7 +78,9 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         }
     }
     public var statusWord: String {
-        status.rawValue
+        let current = status
+        if definition.scheduleEnded, [.ready, .new, .paused].contains(current) { return "On demand" }
+        return current.rawValue
     }
     public var needsYou: Bool { [.waitingOnPerson, .waitingForApproval, .needsModelChoice].contains(status) }
     public var sortedEntries: [ShelfEntry] { entries.sorted { $0.runAt > $1.runAt } }
@@ -92,8 +94,8 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         return formatter.string(from: date)
     }
     public var wakeLine: String? {
-        guard let trigger = definition.eventTrigger else { return nil }
-        var line = "Wakes on: " + trigger.label
+        guard !definition.scheduleEnded, let trigger = definition.eventTrigger else { return nil }
+        var line = "Wakes on: " + trigger.label + (definition.automaticUntil.map { " until " + Self.shortDate($0) } ?? "")
         if let event = lastEvent {
             let when = Self.shortDate(event.at)
             if let wakeReadIssue { return line + " · Last event \(when) outcome unavailable. " + wakeReadIssue }
@@ -114,14 +116,16 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
     }
     public var scheduleLine: String {
         if needsModelChoice { return "Choose a model" }
+        if definition.scheduleEnded { return "Automatic runs ended · Available on demand" }
         if definition.paused { return "Paused" }
         if !unattendedAllowed, !runsWithUnattendedOff { return BotsShelfUnattended.cardLine }
         if let wakeLine { return wakeLine }
         if case .manual = definition.cadence { return "Manual" }
         if let nextRun { return "\(cadence) · Next \(Self.shortDate(nextRun))" }
+        if definition.automaticUntil != nil { return "\(cadence) · No further start scheduled" }
         return "\(cadence) · Not scheduled yet"
     }
-    public var cadence: String { StandingBotSchedule.words(definition.cadence) }
+    public var cadence: String { definition.scheduleWords }
     public static func health(_ health: ShelfRunHealth) -> String {
         switch health {
         case .ok: "Checked · findings available"

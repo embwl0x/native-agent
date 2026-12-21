@@ -3,18 +3,22 @@ import GRDB
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Fold.swift` | Validates experience births and folds checked changes into readable rows, collecting each obligation's dated phases when asked |
+// Blueprint: | `ExperienceStore+Fold.swift` | One streaming fold for recorded experience, dated obligation history and current open work |
 
 extension ExperienceStore {
+    static let circulationSelection = """
+        experience.id IN (
+            SELECT id FROM experience WHERE open
+            UNION ALL
+            SELECT id FROM (SELECT id FROM experience ORDER BY updated_at DESC LIMIT 64)
+        )
+        """
+
     static func projectionRows(_ db: Database) throws -> [Experience] {
-        try fold(db, matching: """
-            (experience.open OR experience.kind != 'thought') AND experience.id IN (
-                SELECT id FROM experience WHERE open
-                UNION ALL
-                SELECT id FROM (SELECT id FROM experience ORDER BY updated_at DESC LIMIT 64)
-            )
-            """)
+        try fold(db, matching: "(experience.open OR experience.kind != 'thought') AND \(circulationSelection)")
     }
+
+    enum FoldView { case records, history, circulation }
 
     public struct Unreadable: Sendable {
         public let id: String
@@ -28,6 +32,7 @@ extension ExperienceStore {
         public var experiences: [Experience] = []
         public var unreadable: [Unreadable] = []
         public var histories: [String: JSONValue] = [:]
+        var open: [Experience] = []
     }
 
     public struct UnreadableBirth: Error, LocalizedError, Sendable {
@@ -44,9 +49,10 @@ extension ExperienceStore {
     }
 
     static func foldReadable(_ db: Database, matching: String, arguments: StatementArguments = [],
-                                     order: String = "experience.id", history: Bool = false) throws -> Folded {
+                             order: String = "experience.id", view: FoldView = .records) throws -> Folded {
         var folded = Folded()
-        var current: Experience?
+        var current: RecordFold?
+        var currentOpen = false
         var currentID: String?
         var owes: [String: [JSONValue]] = [:], outcomeAt: JSONValue = .null
         func step(_ key: String, _ phase: ObligationPhase, _ at: String, _ attempt: String?) {
@@ -54,40 +60,48 @@ extension ExperienceStore {
                                                    "attempt": attempt.map(JSONValue.string) ?? .null]))
         }
         func settle() {
-            guard let current else { return }
-            folded.experiences.append(current)
-            if history { folded.histories[current.id] = .object(["owes": .object(owes.mapValues(JSONValue.array)), "outcome_at": outcomeAt]) }
+            guard let value = current?.experience else { return }
+            folded.experiences.append(value)
+            if currentOpen { folded.open.append(value) }
+            if view == .history { folded.histories[value.id] = .object(["owes": .object(owes.mapValues(JSONValue.array)), "outcome_at": outcomeAt]) }
         }
-        for row in try Row.fetchAll(db, sql: """
-            SELECT experience.id, experience.at AS born_at, born, updated_at, seq, event, event.at AS event_at FROM experience
+        func reject(_ row: Row, id: String, seq: Int64, cause: any Error) {
+            current = nil
+            if view == .circulation, !currentOpen, (row["kind"] as String) == Experience.Kind.thought.rawValue {
+                log("Closed thought read failed: %@", cause.localizedDescription)
+            } else {
+                folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: seq, cause: cause))
+            }
+        }
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT experience.id, experience.kind, experience.at AS born_at, experience.open AS is_open,
+                   born, updated_at, seq, event, event.at AS event_at FROM experience
             LEFT JOIN event ON event.experience_id = experience.id
             WHERE \(matching) ORDER BY \(order), event.seq
-            """, arguments: arguments) {
+            """, arguments: arguments)
+        while let row = try rows.next() {
             let id: String = row["id"]
             if currentID != id {
                 settle()
                 currentID = id
-                current = nil
+                currentOpen = view == .circulation && (row["is_open"] as Int? ?? 0) != 0
                 owes = [:]
                 outcomeAt = .null
                 do {
                     let born = try birth(row)
-                    current = born
-                    if history, let at = row["born_at"] as String? {
+                    current = RecordFold(born)
+                    if view == .history, let at = row["born_at"] as String? {
                         for key in born.owes.keys.sorted() { if let owed = born.owes[key] { step(key, owed.phase, at, owed.attempt) } }
                         if born.outcome != nil { outcomeAt = .string(at) }
                     }
                 } catch {
-                    folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: 0,
-                                                   cause: error))
+                    reject(row, id: id, seq: 0, cause: error)
                     continue
                 }
             }
-            guard var next = current else { continue }
             do {
-                let change = try replay(row, into: &next)
-                current = next
-                if history, let at = row["event_at"] as String? {
+                let change = try current?.replay(row)
+                if view == .history, let at = row["event_at"] as String? {
                     switch change {
                     case .obligation(let key, let phase, let attempt, _)?: step(key, phase, at, attempt)
                     case .letGo(let key, _)?: step(key, .letGo, at, nil)
@@ -96,8 +110,7 @@ extension ExperienceStore {
                     }
                 }
             } catch {
-                current = nil
-                folded.unreadable.append(.init(id: id, at: (row["born_at"] as String?) ?? "", seq: row["seq"], cause: error))
+                reject(row, id: id, seq: row["seq"], cause: error)
             }
         }
         settle()
@@ -114,19 +127,6 @@ extension ExperienceStore {
         } catch {
             throw UnreadableBirth(id: row["id"], detail: decodeFailure(error))
         }
-    }
-
-    static func replay(_ row: Row, into experience: inout Experience) throws -> Change? {
-        guard let event: String = row["event"] else { return nil }
-        let change: Change
-        do {
-            change = try decoder.decode(Change.self, from: Data(event.utf8))
-            _ = try apply(change, to: &experience)
-        } catch let error as LawError { throw error } catch {
-            throw LawError.unreadable(row["id"], row["seq"], decodeFailure(error))
-        }
-        experience.sequence = row["seq"]
-        return change
     }
 
     static func decodeFailure(_ error: Error) -> String {
@@ -147,44 +147,72 @@ extension ExperienceStore {
         }
     }
 
-    static func apply(_ change: Change, to experience: inout Experience) throws -> Bool {
-        let id = experience.id
-        switch change {
-        case .cause(let cause):
-            guard !experience.cause.contains(cause) else { return false }
-            experience.cause.append(cause)
-        case .face(let face):
-            guard experience.face != face else { return false }
-            experience.face = face
-        case .evidence(let ref):
-            guard !experience.evidence.contains(ref) else { return false }
-            experience.evidence.append(ref)
-        case .claim(let claim):
-            guard !experience.claims.contains(claim) else { return false }
-            experience.claims.append(claim)
-        case .outcome(let saved):
-            let outcome = try saved.checked(for: experience.kind)
-            guard experience.outcome != outcome else { return false }
-            guard experience.outcome == nil else { throw LawError.secondOutcome(id) }
-            experience.outcome = outcome
-        case .progress(let progress):
-            experience.progress = progress
-        case .obligation(let key, let phase, let attempt, let evidence):
-            guard var obligation = experience.owes[key] else { throw LawError.unknownObligation(id, key) }
-            switch obligation.phase.step(to: phase) {
-            case .already: return false
-            case .refused: throw LawError.refusedStep(id, key, obligation.phase, phase)
-            case .allowed: break
-            }
-            guard phase == .reserved || obligation.attempt == attempt else { throw LawError.otherAttempt(id, key) }
-            (obligation.phase, obligation.attempt, obligation.evidence) = (phase, attempt, evidence)
-            experience.owes[key] = obligation
-        case .letGo(let key, let reason):
-            guard var obligation = experience.owes[key] else { throw LawError.unknownObligation(id, key) }
-            guard !obligation.phase.isSettled else { return false }
-            (obligation.phase, obligation.reason) = (.letGo, reason)
-            experience.owes[key] = obligation
+    struct RecordFold {
+        var experience: Experience
+        private let initialEvidenceCount: Int
+        private var evidenceIndex: Set<Experience.Ref>?
+
+        init(_ experience: Experience) {
+            self.experience = experience
+            initialEvidenceCount = experience.evidence.count
         }
-        return true
+
+        mutating func replay(_ row: Row) throws -> Change? {
+            guard let event: String = row["event"] else { return nil }
+            let change: Change
+            do {
+                change = try ExperienceStore.decoder.decode(Change.self, from: Data(event.utf8))
+                _ = try apply(change)
+            } catch let error as LawError { throw error } catch {
+                throw LawError.unreadable(row["id"], row["seq"], ExperienceStore.decodeFailure(error))
+            }
+            experience.sequence = row["seq"]
+            return change
+        }
+
+        mutating func apply(_ change: Change) throws -> Bool {
+            let id = experience.id
+            switch change {
+            case .cause(let cause):
+                guard !experience.cause.contains(cause) else { return false }
+                experience.cause.append(cause)
+            case .face(let face):
+                guard experience.face != face else { return false }
+                experience.face = face
+            case .evidence(let ref):
+                if evidenceIndex == nil, experience.evidence.count - initialEvidenceCount >= 8 {
+                    evidenceIndex = Set(experience.evidence)
+                }
+                let inserted = evidenceIndex?.insert(ref).inserted ?? !experience.evidence.contains(ref)
+                guard inserted else { return false }
+                experience.evidence.append(ref)
+            case .claim(let claim):
+                guard !experience.claims.contains(claim) else { return false }
+                experience.claims.append(claim)
+            case .outcome(let saved):
+                let outcome = try saved.checked(for: experience.kind)
+                guard experience.outcome != outcome else { return false }
+                guard experience.outcome == nil else { throw LawError.secondOutcome(id) }
+                experience.outcome = outcome
+            case .progress(let progress):
+                experience.progress = progress
+            case .obligation(let key, let phase, let attempt, let evidence):
+                guard var obligation = experience.owes[key] else { throw LawError.unknownObligation(id, key) }
+                switch obligation.phase.step(to: phase) {
+                case .already: return false
+                case .refused: throw LawError.refusedStep(id, key, obligation.phase, phase)
+                case .allowed: break
+                }
+                guard phase == .reserved || obligation.attempt == attempt else { throw LawError.otherAttempt(id, key) }
+                (obligation.phase, obligation.attempt, obligation.evidence) = (phase, attempt, evidence)
+                experience.owes[key] = obligation
+            case .letGo(let key, let reason):
+                guard var obligation = experience.owes[key] else { throw LawError.unknownObligation(id, key) }
+                guard !obligation.phase.isSettled else { return false }
+                (obligation.phase, obligation.reason) = (.letGo, reason)
+                experience.owes[key] = obligation
+            }
+            return true
+        }
     }
 }

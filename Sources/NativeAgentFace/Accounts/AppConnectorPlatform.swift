@@ -3,17 +3,23 @@ import AppKit
 import SwiftUI
 import NativeAgentShared
 import os
-// Blueprint: | `AppConnectorPlatform.swift` | Protected account windows requested by the body |
+// Blueprint: | `AppConnectorPlatform.swift` | Protected account windows requested by the body; an account's window is titled with its name and hugs its sheet |
 
 @MainActor enum ProviderSetupWindow {
     private static let windows = ProtectedSetupWindows()
     static func closeAll() { windows.closeAll() }
     static func show(provider: String, operation: UUID, appModel: AppModel) async throws -> NSWindow {
-        try await windows.show(provider, size: NSSize(width: 600, height: 650), style: [.titled, .closable, .resizable],
-            title: "Account · Protected entry", identifier: .init(operation.uuidString)) { window in
-            NSHostingController(rootView: ProviderConfigSheet(providerID: provider) { [weak window] in
+        let name = appModel.face.slot(.settings).select("providers.account.\(provider)", as: SettingsFace.self) {
+            $0?.providers.snapshot?.providers.first { $0.provider_id == provider }
+        }?.shownName ?? "Account"
+        return try await windows.show(provider, size: NSSize(width: ShellSheetSize.setup.ideal.width, height: ShellSheetSize.form.minimum.height),
+            style: [.titled, .closable, .resizable, .fullSizeContentView],
+            title: name + " · Protected entry", identifier: .init(operation.uuidString)) { window in
+            let controller = NSHostingController(rootView: ProviderConfigSheet(providerID: provider) { [weak window] in
                 if let window { windows.close(provider, matching: window) }
-            }.environment(appModel))
+            }.protectedSetupRoom(hugging: true).environment(appModel))
+            controller.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
+            return controller
         }
     }
 }
@@ -23,10 +29,19 @@ import os
     static func closeAll() { windows.closeAll() }
     static func close(contact: String) { windows.close(contact) }
     static func show(contact: String, operation: UUID, appModel: AppModel) async throws -> NSWindow {
-        try await windows.show(contact, size: NSSize(width: 520, height: 360), style: [.titled, .closable, .resizable],
+        try await windows.show(contact, size: NSSize(width: 520, height: 360), style: [.titled, .closable, .resizable, .fullSizeContentView],
             title: "Routine credentials") { _ in
-            NSHostingController(rootView: GrokSecureSetupCard(contact: contact, operation: operation).padding(NativeAgentSpacing.pageInset).environment(appModel))
+            NSHostingController(rootView: GrokSecureSetupCard(contact: contact, operation: operation).padding(NativeAgentSpacing.pageInset)
+                .protectedSetupRoom().environment(appModel))
         }
+    }
+}
+
+private extension View {
+    func protectedSetupRoom(hugging: Bool = false) -> some View {
+        frame(maxWidth: .infinity, maxHeight: hugging ? nil : CGFloat.infinity, alignment: .topLeading)
+            .background { ShellSheet() }
+            .tint(NativeAgentShell.text)
     }
 }
 
@@ -84,6 +99,8 @@ import os
                 let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
                 window.identifier = identifier
                 window.title = title
+                window.titlebarAppearsTransparent = true
+                window.titlebarSeparatorStyle = .none
                 let host = Host(window)
                 hosts[key] = host
                 host.waiters[request] = waiter

@@ -1,7 +1,7 @@
 import Foundation
 import DeskCore
 import PersistenceCore
-// Blueprint: | `LivingStatusFileWatch.swift` | Observe durable inputs to the living-status reading |
+// Blueprint: | `LivingStatusFileWatch.swift` | Observe organism state, dream memory and the policy governing its reading |
 
 public enum LivingStatusFileWatch {
     public enum Availability: Equatable, Sendable {
@@ -10,13 +10,11 @@ public enum LivingStatusFileWatch {
     }
 
     public static func watchedPaths(dataRoot: URL) -> [URL] {
-        let desk = DeskStore(dataRoot: dataRoot)
-        return [
+        [
             dataRoot.appendingPathComponent("cognition/organism_state.json"),
-            desk.opsPath,
-            desk.basePath,
-            dataRoot.appendingPathComponent("workflows/approvals/requests.json"),
-            dataRoot.appendingPathComponent("dream_diary", isDirectory: true),
+            TrustCenter.policyURL(dataRoot: dataRoot),
+            dataRoot.appendingPathComponent("memory/memory.sqlite"),
+            dataRoot.appendingPathComponent("memory/memory.sqlite-wal"),
         ]
     }
 

@@ -49,7 +49,7 @@ extension AgentScreen {
         readWorldWork(workspace: workspace, dataRoot: dataRoot, now: now, at: at, reading: reading)
         if reading.world.today?.day != Calendar.current.startOfDay(for: Date()) { reading.world.today = nil }
         guard home else { return reading.world }
-        readWorldHome(jobs: workspace.jobs, bodyField: workspace.bodyField, dataRoot: dataRoot, at: at, reading: reading)
+        readWorldHome(bodyField: workspace.bodyField, dataRoot: dataRoot, at: at, reading: reading)
         return reading.world
     }
 
@@ -165,32 +165,15 @@ extension AgentScreen {
 
     private static func readWorldWork(workspace: WorkspaceOperation, dataRoot: URL, now: Date,
                                       at: @escaping @Sendable (String) -> URL, reading: WorldReading) {
-        if let desk: (circulation: DeskCirculation?, live: Set<String>, failure: String?) = reading.part("desk", [at("desk/desk_ops.jsonl"),
-                at("desk/desk_ops_base.json"), at("agents/jobs.json")], {
-            let store = DeskStore(dataRoot: dataRoot)
-            let circulation: DeskCirculation
-            do { circulation = try await store.readCirculation(at: Date(), locked: false) }
-            catch {
-                let remedy = (error as? DeskError)?.needsJournalRepair == true ? DeskRepairAction.remedy : .null
-                return (nil, [], readFailure(error, reason: "desk_unavailable", remedy: remedy))
-            }
-            let live: Set<String>
-            do { live = Set(try workspace.jobs.glances().filter(\.working).compactMap(\.desk)) }
-            catch {
-                return (nil, [], readFailure(error, reason: "jobs_unavailable", remedy: (error as? ToolFailureError)?.remedy() ?? .null))
-            }
-            return (circulation, live, nil)
+        reading.world.work = reading.part("work", [workspace.jobs.fileURL]) {
+            try workspace.jobs.glances()
+        } ?? []
+        let sends = HeldSends(dataRoot: dataRoot)
+        reading.world.exchanges = reading.part("held", sends.workPaths) { try sends.work(includingQuestions: false) }
+        if let circulation: DeskCirculation = reading.part("desk", [at("desk/desk_ops.jsonl"), at("desk/desk_ops_base.json")], {
+            try await DeskStore(dataRoot: dataRoot).readCirculation(at: Date(), locked: false)
         }) {
-            reading.world.desk = desk.circulation?.state; reading.world.deskFailure = desk.failure
-            if let failure = desk.failure { reading.world.failures["desk"] = failure; reading.world.unread.append("desk") }
-            if let circulation = desk.circulation {
-                let plan = circulation.sequencingPlan(at: now)
-                reading.world.deskPlan = plan
-                reading.world.deskBoardCountSummary = circulation.boardCountSummary
-                reading.world.split = deskSplit(
-                    circulation.state, boardItems: circulation.boardItems, plan: plan, live: desk.live, now: now
-                )
-            }
+            reading.world.take(circulation, now: now)
         }
 
         let shelf = ShelfStore(dataRoot: dataRoot)
@@ -220,7 +203,8 @@ extension AgentScreen {
         }) { reading.world.reviews = reviews }
         if let asks: [InboxItemRecord] = reading.part("asks", [], notifications: [HomeFace.ExperiencesChanged.name, ForPerson.DidChange.name], {
             try await ForPerson.at(dataRoot).inbox().filter { $0.id != $0.related_approval_id && $0.requiresOwnerInput }
-        }) { reading.world.asksToOpen = asks; reading.world.asks = asks.count; reading.world.newestAsk = asks.first?.title }
+        }) { reading.world.asksToOpen = asks; reading.world.asks = asks.count; let dayAgo = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-86_400))
+            reading.world.newestAsk = asks.first.map { $0.created_at < dayAgo ? "open since " + String($0.created_at.prefix(10)) + ", yours to take back" : $0.title } }
         reading.world.running = reading.part("running helpers", [at("bots/run-queue.json")], notifications: [BotRunQueue.DidChange.name]) {
             try BotRunQueue(dataRoot: dataRoot).activeOrQueuedIDs(locked: false)
         } ?? []
@@ -236,13 +220,10 @@ extension AgentScreen {
         }) { reading.world.senses = senses.rows; reading.world.senseFailures = senses.failures }
     }
 
-    private static func readWorldHome(jobs: AgentJobStore, bodyField: BodyField?, dataRoot: URL, at: @escaping @Sendable (String) -> URL, reading: WorldReading) {
+    private static func readWorldHome(bodyField: BodyField?, dataRoot: URL, at: @escaping @Sendable (String) -> URL, reading: WorldReading) {
         reading.world.profile = reading.part("profile", [at("memory/profile.json")]) {
             try await PersonaEngine.readPersonality(dataRoot: dataRoot)
         }
-        reading.world.work = reading.part("work", [at("agents/jobs.json")]) {
-            try jobs.glances()
-        } ?? []
         reading.world.windows = reading.part("windows", [], notifications: [BodyField.WindowsChanged.name]) {
             try await BodyField.require(bodyField).recentWindows(dataRoot)
         } ?? []

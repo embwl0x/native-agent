@@ -13,10 +13,10 @@ public enum AppDoorNames {
         "setup": "settings", "preferences": "settings", "iphone": "pairing", "phone": "pairing",
         "pair": "pairing", "pairing devices": "pairing", "iphone pairing": "pairing", "chrome": "browser",
         "phone senses": "pairing/phone-senses",
-        "ongoing": "desk", "computer": "mac", "skill": "skills", "agent": "agents", "abilities": "tools", "ability": "tools",
+        "ongoing": "desk", "computer": "mac", "skill": "tools", "skills": "tools", "agent": "agents", "abilities": "tools", "ability": "tools",
         "bot": "bots", "helpers": "bots", "connector": "connectors",
         "secrets": "connectors/secrets",
-        "skills & tools": "skills",
+        "skills & tools": "tools",
         "health": "status", "doctor": "diagnostics/doctor",
         "today/approvals": "inbox", "today/inbox": "inbox", "today/cognitionproposals": "cognition",
         "memories/graph": "knowledge", "memories/upkeep": "memory-upkeep",
@@ -84,16 +84,14 @@ public enum AppDoorNames {
             Phone senses guide: last reported per-sense on/off, iOS permission, missing setup and exact phone Settings steps; observations with \
             source/time
             """],
-        "diagnostics": ["doctor": "Summary of what Doctor found the last time it checked. Read the Diagnostics page for each finding."],
+        "diagnostics": ["doctor": "Last saved Doctor summary. For one finding use item doctor:<check ID or exact title>."],
         "trust": ["backups": "The last local backup of NativeAgent and when each available restore point was created"],
         "connectors": ["secrets": "Which service connections have saved keys or other kept secrets"],
         "capabilities": ["<row id>": "the document a row opens (page:capabilities/<row id>), as its owner answers it on the Mac's page too"],
         "telegram": ["status": "the poller's health, config and log freshness; never tokens or ids"],
-        "skills": ["<skill name>": "the built-in guidance, as ability.read reads it",
-                   "census": "conversion progress and blockers, including preserved historical originals"],
         "tools": ["<ability id or name>": "what the ability declares, its status, versions and validation, and its code in pages",
                   "census": """
-                      Abilities, persona procedures, senses and built-in guidance: what the agent grew, active/retired status, retained/waiting versions, \
+                      Abilities, persona procedures and senses: what the agent grew, active/retired status, retained/waiting versions, \
                       conversion counterparts and cutover blockers.
                       """],
     ]

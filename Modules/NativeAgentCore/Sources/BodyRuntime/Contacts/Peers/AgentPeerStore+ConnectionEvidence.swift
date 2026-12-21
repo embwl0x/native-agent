@@ -6,6 +6,24 @@ import ProviderRouting
 // Blueprint: | `AgentPeerStore+ConnectionEvidence.swift` | Connection challenge, round-trip proof, availability and evidence repair writes. |
 
 extension AgentPeerStore {
+    func refreshProgram(_ contact: AgentPeerContact, replacing previous: AgentACPExecutable,
+                      with updated: AgentACPExecutable) throws -> AgentACPExecutable {
+        try CredentialFileLock.withLock(fileURL) {
+            var peers = try read()
+            guard let index = peers.firstIndex(where: { $0.id == contact.id && $0.endpoint == contact.endpoint && $0.transport == .mcpHost }),
+                  peers[index].ability == contact.ability, peers[index].allowElevation == contact.allowElevation,
+                  peers[index].credentialKey == contact.credentialKey, peers[index].unavailableAt == contact.unavailableAt else {
+                throw JobRefusal("The \(contact.name) contact changed. Read agent.contacts before retrying.")
+            }
+            if let bound = peers[index].approvedACPExecutable, bound == updated { return bound }
+            guard peers[index].approvedACPExecutable == previous else { throw JobRefusal("\(contact.name) changed during launch. Check agent.contacts.") }
+            peers[index].approvedExecutablePath = updated.path
+            peers[index].acpExecutable = updated
+            try write(peers)
+            return updated
+        }
+    }
+
     @discardableResult public func approveExecutable(peerID: String, path: String, version: String? = nil) throws -> Bool {
         try prepareDirectory()
         return try CredentialFileLock.withLock(fileURL) {

@@ -256,14 +256,12 @@ extension NativeCognitionRuntime {
     }
 
     private func datedMemorySources(at now: Date) async -> (rows: [(token: String, dueAt: Date)], complete: Bool) {
-        guard let records = try? await MemoryStore.resolvedOwner(dataRoot: dataRoot).listMemory(kind: nil) else {
+        guard let dates = try? await MemoryStore.resolvedStorage(dataRoot: dataRoot).activeMemoryDueDates() else {
             return ([], false)
         }
         var seen: Set<String> = []
         var out: [(token: String, dueAt: Date)] = []
-        for record in records {
-            guard (record.status ?? "active") == "active" else { continue }
-            guard let due = MemoryDueDateStamp.dueAt(in: record.extras) else { continue }
+        for due in dates {
             guard let token = token(.statedPlan, label: "", natural: due, at: now) else { continue }
             guard seen.insert(OrganismHorizonRegister.rowID(
                 sourceKind: .statedPlan, label: "", dueAt: due

@@ -1,7 +1,7 @@
 import MacNerves
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacActions+Act.swift` | One admitted Mac act and compound steps |
+// Blueprint: | `MacActions+Act.swift` | One admitted Mac act and compound steps; a named act may name one of the app's windows by title |
 
 private struct MacActArgs: MacWireArgs {
     private static let holdingSchema = ToolSchema.strSchema("""
@@ -21,14 +21,14 @@ private struct MacActArgs: MacWireArgs {
     ]
     private static let atSchema = ToolSchema.obj(point + [("description", .string("""
         Instead of a target, give a point in pixels of the delivered image. Supports click, type (click then type into the focused editor), \
-        double_click, right_click, hover, move or hold. The point must map inside the front window.
+        double_click, triple_click, right_click, hover, move, hold or scroll. The point must map inside the front window or a pop-up its picture showed.
         """))])
     private static let fromSchema = ToolSchema.obj(point + [("description", .string("""
         For drag by point: where it starts, in pixels of the image; give `to` as a point too.
         """))])
     private static let imageSchema = ToolSchema.strSchema("""
         The screen observation's reference (frame_id and image.id are the same). With at/from: its delivered image's pixels. Omitted: the \
-        latest screen image this session was handed. Moved, resized, replaced or covered windows, changed controls, and missing \
+        latest coordinate image from a screen look this session. For an act result crop, use its explicit image ID. Moved, resized, replaced or covered windows, changed controls, and missing \
         capture-time control identity refuse the old point; take a fresh image.
         """)
     private static let screenAddress = ToolSchema.obj([
@@ -46,7 +46,7 @@ private struct MacActArgs: MacWireArgs {
     private static let scrollDirections = MacActScrollDirection.allCases.map(\.rawValue)
     static let verbField = DoorFieldDescriptor.choice("verb", MacFourVerbs.actionVerbs, """
         What to do. focus sets accessibility focus on a control that offers it. press = key for a key/chord (cmd+s, \
-        return), click for a named control. double_click and right_click are the real mouse gestures.
+        return), click for a named control. double_click, triple_click (selects a line or paragraph) and right_click are the real mouse gestures.
         """)
     static let targetField = DoorFieldDescriptor("target", ToolSchema.obj([
             ("anyOf", .array([ToolSchema.strSchema(), screenAddress])),
@@ -67,6 +67,7 @@ private struct MacActArgs: MacWireArgs {
         Old handles are refused; read the screen again to get current choices.
         """)
     static let textField = DoorFieldDescriptor.string("text", "For `type`: the literal text. Append adds exactly this text; include a newline when needed.")
+    static let valueField = DoorFieldDescriptor.string("value", "Literal text when text is omitted, as in a step.")
     static let modeField = DoorFieldDescriptor.choice("mode", ["replace", "append"], """
         For named `type`: replace (default) keeps form-fill behavior and may replace the whole value; append inserts at the \
         verified end, preserves prior text, and never sets the whole value. Append requires a named accessibility text \
@@ -75,9 +76,9 @@ private struct MacActArgs: MacWireArgs {
     static let directionField = DoorFieldDescriptor.choice("direction", scrollDirections,
         "For `scroll`: which way to move. Left/right sends horizontal wheel input.")
     static let scrollAmountField = DoorFieldDescriptor.int("scroll_amount", """
-        For scroll: wheel magnitude from 1 to 120 lines. Omit or use 0 for the default, three lines for a handle. \
+        For scroll: how many lines one wheel flick moves, as far as needed. Omit or use 0 for the default, three lines for a handle. \
         Other handle verbs require omission. A positive amount requests wheel input.
-        """, minimum: 0, maximum: 120)
+        """, minimum: 0, maximum: MacScrollEvent.maxLines)
     static let toField = DoorFieldDescriptor("to", ToolSchema.obj([("anyOf", .array([ToolSchema.strSchema(), ToolSchema.obj(point)])), ("description", .string("""
         For `drag`: the named/numbered destination. A displayed canvas is also a target: drag from 'left side of canvas' to \
         'right side of canvas', or use top/bottom corners. Move, hover, pointer hold and scroll also accept canvas; fresh \
@@ -103,9 +104,12 @@ private struct MacActArgs: MacWireArgs {
                 A handle records control identity; each step resolves it live in its recorded window and stops if it cannot be \
                 confirmed. frame_id may be inherited from the call; every look and image the steps name must still be held when the \
                 call starts, or no step runs. An unknown step field or point field refuses the whole call before any act. \
-                The flow reads the window fresh for each step, verifies each act, and stops on the first failure. With steps, top-level \
-                verb/target/mode are ignored; each step chooses its own mode (replace by default), and app/front apply to all. \
-                Waiting is not a step: call mac.wait {seconds} after the act.
+                The flow reads the window fresh for each step, says what it saw after each, and stops on the first failure or at a step \
+                whose effect stays unconfirmed, kept steps included. Waiting is part of the flow: any step may add until:"<text>" (within: \
+                seconds, only beside until, default 5; it waits at most 15) and the next step runs once that text is on the movement's \
+                window; {verb:"wait", until:"<text>", within?} only waits and takes nothing else. Text not seen in time, or that window \
+                closed or no longer selected, stops the flow there; a longer wait is mac.wait after the act. A step takes no after. With steps, top-level verb/target/mode are ignored; \
+                each step chooses its own mode (replace by default), and app/front apply to all.
                 """)),
             ("items", ToolSchema.obj([("anyOf", .array([
                 ToolSchema.obj([("type", .string("string"))]),
@@ -115,7 +119,12 @@ private struct MacActArgs: MacWireArgs {
                     ("properties", ToolSchema.obj([
                         ("verb",
                             ToolSchema.strSchema(MacFourVerbs.actionVerbs.joined(separator: ", ")
-                            + ". The same verbs and synonyms as a single act.")),
+                            + ". The same verbs and synonyms as a single act, or wait: a step that only waits for until.")),
+                        ("until", ToolSchema.strSchema("""
+                            Text the window shows when this step has done its part: after the step's input the flow waits until \
+                            the text is on the window, then runs the next step.
+                            """)),
+                        ("within", ActionDescriptor.numSchema("Only beside until: seconds it may wait, default 5; a step waits at most 15.")),
                         ("handle", ToolSchema.strSchema("""
                             Control identity from structured screen, with frame_id here or inherited from the call. Supports \
                             the same handle verbs as a single act. Only scroll takes direction (or to) and scroll_amount. \
@@ -154,9 +163,14 @@ private struct MacActArgs: MacWireArgs {
             ]))])),
         ]), required: false)
     static let appField = DoorFieldDescriptor.string("app", """
-        Optional: act in this running app's window (\"TextEdit\", \"Mail\") without bringing it forward. Works for \
+        Optional: act in this app's window (\"TextEdit\", \"Mail\") without bringing it forward. An app that is not open is \
+        opened behind first and the act runs once it has landed; the result says when it launched the app. Works for \
         accessibility clicks, typing, select, toggle and open; effects that need the screen stop with needs_front and say \
         why.
+        """)
+    static let windowField = DoorFieldDescriptor.string("window", """
+        Optional: act in this window of the app by its title (a panel such as Fonts) instead of its focused window. By name only: a \
+        point or a hand gesture lands on the window in front.
         """)
     static let frontField = DoorFieldDescriptor.bool("front", """
         Only when explicitly requested by the task. With app: bring that app forward for this act (menus, keys), then request \
@@ -168,27 +182,28 @@ private struct MacActArgs: MacWireArgs {
         omission uses 0.24 seconds. Drag duration controls movement, not two endpoint pauses.
         """, minimum: 0, maximum: 10)
     static let repeatCountField = DoorFieldDescriptor.int("repeat", """
-        Optional bounded burst count. The target is freshly re-resolved before every attempt; planning and real elapsed \
-        execution are capped at 30 seconds.
+        Optional bounded burst count. Key bursts keep one look and check live focus at emission. Named repeats resolve \
+        the target against their current observation. Planning and real elapsed execution are capped at 30 seconds.
         """, minimum: 1, maximum: 12)
     static let intervalField = DoorFieldDescriptor.number("interval", "Optional pause between repeated attempts.", minimum: 0, maximum: 2)
     static let holdingField = DoorFieldDescriptor("holding", holdingSchema, required: false)
     static let buttonField = DoorFieldDescriptor("button", buttonSchema, required: false)
     static let afterField = DoorFieldDescriptor("after", .object([
         "description": .string("""
-            With handle and frame_id only. answer: for any handle verb, target names one other readout handle from the same look \
-            (structured controls.readouts) as where the act's answer arrives (a display, a total, a status line); the act verifies when \
-            that readout changes, and the receipt's answer.value carries its new reading. A secret or unreadable readout is refused. text: \
-            an exact non-secret type/replace's complete value. surface, state, selected, focus, dismissed, window_title and ax_path_exists \
-            are unavailable.
+            Declare once for the whole act, steps or repeat. The easy form is plain text: after:"Saved" means that text is on the window the \
+            act was admitted for, after the act; a number is read as its text. Omit again:true and native surface targets. With a top-level handle, omit front:true. \
+            When bringing an app forward, the check runs before restoration. text checks the complete value at final keyboard \
+            focus or a named editor or readout handle. answer checks for change at a named readout. Use handles from the same look. \
+            The reading is in answer.value. Secret text is unavailable.
             """),
         "anyOf": .array([
+            .object(["type": .string("string"), "minLength": .int(1), "description": .string("Text that is on the act's window after the act.")]),
             .object([
                 "type": .string("object"), "additionalProperties": .bool(false),
                 "required": .array([.string("expect"), .string("target")]),
                 "properties": ToolSchema.obj([
                     ("expect", ToolSchema.enumStringSchema(["answer"])),
-                    ("target", ToolSchema.strSchema("A readout handle from the act's own look (controls.readouts), other than the acted handle.")),
+                    ("target", ToolSchema.strSchema("A readout handle from the act's own look (detail.controls.readouts), other than the acted handle.")),
                     ("within_ms", ToolSchema.intSchema("Optional settling budget.", minimum: 0, maximum: MacActClosedLoop.maxWaitMs)),
                 ]),
             ]),
@@ -199,7 +214,17 @@ private struct MacActArgs: MacWireArgs {
                     ("expect", ToolSchema.enumStringSchema(["text"])),
                     ("value", .object(["type": .string("string"), "pattern": .string("^[0-9a-f]{64}$"),
                         "description": .string("Lowercase SHA-256 of the expected complete UTF-8 AXValue.")])),
-                    ("target", ToolSchema.strSchema("Optional. Use the deed's same handle.")),
+                    ("target", ToolSchema.strSchema("Omit for final keyboard focus. With cleanup use the acted field.")),
+                    ("within_ms", ToolSchema.intSchema("Optional settling budget.", minimum: 0, maximum: MacActClosedLoop.maxWaitMs)),
+                ]),
+            ]),
+            .object([
+                "type": .string("object"), "additionalProperties": .bool(false),
+                "required": .array([.string("expect")]),
+                "properties": ToolSchema.obj([
+                    ("expect", ToolSchema.enumStringSchema(["text"])),
+                    ("text", ToolSchema.strSchema("The expected complete text, written plainly. On a type that replaces, omit it: the text typed is expected.")),
+                    ("target", ToolSchema.strSchema("Omit for final keyboard focus. With cleanup use the acted field.")),
                     ("within_ms", ToolSchema.intSchema("Optional settling budget.", minimum: 0, maximum: MacActClosedLoop.maxWaitMs)),
                 ]),
             ]),
@@ -207,7 +232,7 @@ private struct MacActArgs: MacWireArgs {
     ]), required: false)
     static let cleanupField = DoorFieldDescriptor("cleanup", .object([
         "type": .string("object"), "additionalProperties": .bool(false),
-        "description": .string("With after, restore the captured prior AXValue once on an observed mismatch if the same field still holds the write and Stop has not arrived. press, key, dismiss and unobserved are unavailable."),
+        "description": .string("Only on one exact type/replace with after. Restore the prior AXValue once on observed mismatch if the field still holds the write and Stop has not arrived."),
         "required": .array([.string("verb"), .string("when")]),
         "properties": ToolSchema.obj([
             ("verb", ToolSchema.enumStringSchema(["restore_text"])),
@@ -216,7 +241,7 @@ private struct MacActArgs: MacWireArgs {
             ("reversible_only", .object(["type": .string("boolean"), "const": .bool(true)])),
         ]),
     ]), required: false)
-    static let doorFields: [DoorFieldDescriptor] = [verbField, targetField, handleField, frameIdField, textField, modeField, directionField, scrollAmountField, toField, atField, fromField, imageField, toAppField, againField, stepsField, appField, frontField, secondsField, repeatCountField, intervalField, holdingField, buttonField, afterField, cleanupField]
+    static let doorFields: [DoorFieldDescriptor] = [verbField, targetField, handleField, frameIdField, textField, valueField, modeField, directionField, scrollAmountField, toField, atField, fromField, imageField, toAppField, againField, stepsField, appField, windowField, frontField, secondsField, repeatCountField, intervalField, holdingField, buttonField, afterField, cleanupField]
 
     let verb: String?
     let target: JSONValue?
@@ -234,6 +259,7 @@ private struct MacActArgs: MacWireArgs {
     let again: Bool?
     let steps: JSONValue?
     let app: String?
+    let window: String?
     let front: Bool?
     let seconds: DoorNumberLiteral?
     let repeatCount: DoorNumberLiteral?
@@ -248,7 +274,9 @@ private struct MacActArgs: MacWireArgs {
         target = try door.value(Self.targetField)
         handle = try door.string(Self.handleField)
         frameId = try door.string(Self.frameIdField)
-        text = try door.string(Self.textField)
+        let written = try door.string(Self.textField)
+        let valued = try door.string(Self.valueField)
+        text = written ?? valued
         mode = try door.string(Self.modeField)
         direction = try door.string(Self.directionField)
         scrollAmount = try door.numberLiteral(Self.scrollAmountField)
@@ -260,6 +288,7 @@ private struct MacActArgs: MacWireArgs {
         again = try door.bool(Self.againField)
         steps = try door.value(Self.stepsField)
         app = try door.string(Self.appField)
+        window = try door.string(Self.windowField)
         front = try door.bool(Self.frontField)
         seconds = try door.numberLiteral(Self.secondsField)
         repeatCount = try door.numberLiteral(Self.repeatCountField)
@@ -268,6 +297,12 @@ private struct MacActArgs: MacWireArgs {
         button = try door.string(Self.buttonField)
         after = try door.value(Self.afterField)
         cleanup = try door.value(Self.cleanupField)
+        if case .object(let expected)? = after, expected["expect"] == .string("text"), expected["text"] == nil, expected["value"] == nil,
+           !(verb == "type" && handle != nil && [nil, "", "replace"].contains(mode) && text != nil && (steps == nil || steps == .null)) {
+            throw DoorDecodeError(path: "after.text",
+                accepted: "the expected text (it may be left out only on one type into a handle that replaces, where the text typed is expected; "
+                    + "a type at the keyboard focus inserts at the caret, so to replace there press cmd+a first)")
+        }
     }
 
     var wire: [String: JSONValue] {
@@ -288,6 +323,7 @@ private struct MacActArgs: MacWireArgs {
         fields[Self.againField.name] = again.map(JSONValue.bool)
         fields[Self.stepsField.name] = steps
         fields[Self.appField.name] = app.map(JSONValue.string)
+        fields[Self.windowField.name] = window.map(JSONValue.string)
         fields[Self.frontField.name] = front.map(JSONValue.bool)
         fields[Self.secondsField.name] = seconds?.wire
         fields[Self.repeatCountField.name] = repeatCount?.wire
@@ -308,32 +344,39 @@ extension MacActions {
                 availability: .accessibility, courier: .act, run: MacActArgs.verbs,
                 toolClass: .write, reach: .person, capabilities: [.axInjection, .macControl, .toolCall],
                 description: """
-                    Act by name/visible ordinal against a fresh screen, or run up to 12 steps in order. A name needs no look first: the act \
-                    reads the screen itself before it acts. To see the immediate result, use one app call with actions in order: \
-                    [{action:"mac.act",args:{app:"TextEdit",verb:"scroll",direction:"down"}},{action:"mac.look",args:{app:"TextEdit",pixels:true}}]. \
-                    Steps accept names, menu paths, key \
-                    chords, {verb,target,text,mode}, or {verb,handle,frame_id}; handle steps re-resolve the recorded identity live, stopping \
-                    when it disappears or changes; each reads/verifies afresh, stops on first failure and returns a receipt line. A trailing ? \
+                    Act by name or visible ordinal, or run up to 12 steps in order. The act takes or reuses a current look and includes the \
+                    view after input. The result says what was seen after the input: detail.saw is changed, unchanged, elsewhere (another \
+                    window is in front) or now (no earlier look to compare), and the act is done. outcome_unknown means the input may not \
+                    have gone out or the window could not be read after it. A declared after is judged apart in detail.expectation: met, \
+                    unmet or unread. Without a met check the result can carry a masked crop in detail.result_image, named in one line as \
+                    "Picture <id>: <width>×<height> of <area>, screen (x, y) w×h"; a point (ix, iy) in it is screen (x + ix*w/width, \
+                    y + iy*h/height), and at:{x,y} with image:<id> takes its pixels as they are. Pictures reach only the agent; reply.attach {image:<id>} shows one to the \
+                    user. detail.frame_id is the latest look to act on next. Steps accept \
+                    names, menu paths, key chords, {verb,target,text,mode}, or {verb,handle,frame_id}. Handles are checked live, and a batch \
+                    stops on the first failure or at a step whose effect stays unconfirmed. Each step returns a receipt line. Any step may add \
+                    until:"<text>" (within: seconds, default 5, waits at most 15): the flow waits until that text is on the window before the next \
+                    step, and {verb:'wait',until} only waits; text not seen in time stops the flow there. A trailing ? \
                     skips an absent optional target. Example: app:'TextEdit', front:true, steps:['Format > Make Plain \
-                    Text','OK?','cmd+s',{verb:'type',target:'Save As',text:'~/Desktop/hello.txt'},'Save'] (a whole path typed into a save \
+                    Text','OK?',{verb:'key',target:'cmd+s',until:'Save As'},{verb:'type',target:'Save As',text:'~/Desktop/hello.txt'},'Save'] (a whole path typed into a save \
                     panel's name field places the folder and names the file; the file on disk is the proof it saved). Named controls use \
                     accessibility; unlabeled visual regions accept physical gestures only. For points, use \
-                    at:{x,y}, or drag from:{x,y} to:{x,y}, in the delivered image’s pixels; image defaults to this conversation’s latest screen \
-                    image. The receipt reports the mapped screen point; repeat/to_app do not apply to point acts. Named type defaults to \
+                    at:{x,y}, or drag from:{x,y} to:{x,y}, in the delivered image’s pixels; image defaults to this conversation’s latest look \
+                    image. Pass the explicit image ID for a result crop. The receipt reports the mapped screen point; repeat/to_app do not apply to point acts. Named type defaults to \
                     replace; append preserves verified prior text and inserts exactly text at its verified end (include newlines). Unverifiable \
                     append refuses. type with at clicks there then types into the editor that takes focus. Targetless type uses current \
-                    editable focus in replace mode, even with frame_id and no handle. An unreadable editor receives keys with an unverified \
-                    receipt and a pixel look offered; unknown or noneditable focus refuses. A bare scroll targets the window’s main content. \
-                    A named scroll can use a target whose enabled state is false or unknown. A handle act can name where its answer arrives: \
-                    after:{expect:"answer",target:"<a readout handle from the same structured look's controls.readouts>"} verifies it when \
-                    that readout changes and returns its new reading as answer.value; a change elsewhere verifies nothing. An exact \
-                    type/replace with handle and frame_id can declare \
-                    after:{expect:"text",value:"<lowercase UTF-8 SHA-256>"} and cleanup:{verb:"restore_text",when:"mismatch"}. \
-                    Cleanup runs only on an observed mismatch while the same field still holds the write. Stop skips cleanup. \
-                    Key chords post keys directly. repeat re-resolves each attempt and stops on ambiguity, drift, disappearance or time limit. \
+                    editable focus in replace mode, even with frame_id and no handle. An unreadable editor receives keys and the result \
+                    reports what was seen after them. Unknown or noneditable focus refuses. A bare scroll targets the window’s main content. \
+                    A named scroll can use a target whose enabled state is false or unknown. Declare after once for the whole act, steps or repeat. \
+                    The easy form is plain text: after:"Saved" checks that text is on the act's window after the act. \
+                    {expect:"text",text:"<the complete text>"} (or value:"<its lowercase SHA-256>") checks the complete text at final keyboard focus or a target handle. \
+                    {expect:"answer",target:"<detail.controls.readouts handle>"} checks for change there. Read answer.value. Only an exact \
+                    type/replace can add cleanup:{verb:"restore_text",when:"mismatch"} while that field still holds the write. Stop skips cleanup. \
+                    Key bursts keep one look through emission and include the observation after the burst. Each emission checks live focus \
+                    and ownership. Named repeats re-resolve targets and stop on ambiguity, drift, disappearance or time limit. \
                     holding wraps physical input in held keys/modifiers. Parameter help retains each gesture’s controls. With app behind, \
                     accessibility acts in the background; menus/keys/real input stop with needs_front unless the task explicitly requests \
-                    front:true, which requests restoration of the previous front app afterward. Shotgun may bring the app forward. Requires Full Mac \
+                    front:true, which requests restoration of the previous front app afterward. window names another of the app's windows \
+                    by title, as the look names them, and acts there by name only. Shotgun may bring the app forward. Requires Full Mac \
                     Accessibility app control; no per-call approval.
                     """
             ),

@@ -46,7 +46,8 @@ enum AgentContactRuntime {
            let peerID = try revalidated(principal, dataRoot: dataRoot).peerID {
             let from = "peer:" + peerID
             let claim = try await settle {
-                try HeldSends(dataRoot: dataRoot).claim(send, contact: from, by: turn.taskID, text: plain, from: from)
+                try HeldSends(dataRoot: dataRoot).claim(send, contact: from, by: turn.taskID, text: plain, from: from,
+                                                       attribution: turn.attribution)
             }
             if claim == .answered {
                 return AgentContactOutcome(state: .completed, parts: [.text(HeldSends.answeredNote(send))])
@@ -56,7 +57,7 @@ enum AgentContactRuntime {
         let enqueued: EnqueuedUserMessage
         if let acceptedMessage { enqueued = acceptedMessage } else {
             var request = try revalidated(principal, dataRoot: dataRoot).turnRequest(context: turn.context, plain: plain,
-                attachments: attachments, messageID: turn.requestID, jobLines: jobLines)
+                attachments: attachments, messageID: turn.requestID, jobLines: jobLines, attribution: turn.attribution)
             request.pinnedRunID = .some(runID)
             let pinnedSession = try TurnRunner.resolveSessionId(request.sessionID)
             try await turn.bindRun(pinnedSession, runID)
@@ -64,14 +65,15 @@ enum AgentContactRuntime {
             await turn.inputCommitted()
         }
         let arriving = principal.turnRequest(context: turn.context, plain: plain, attachments: attachments,
-            messageID: turn.requestID, jobLines: jobLines).consuming(enqueued)
+            messageID: turn.requestID, jobLines: jobLines, attribution: turn.attribution).consuming(enqueued)
         let admitted = try await TurnAdmission.admittedRun(turn: arriving.turn(dataRoot: dataRoot), arrival: arriving.arrival(.saved), dataRoot: dataRoot,
             waitForCapacity: true) { held in
             try Task.checkCancellation()
             if acceptedMessage != nil { try await turn.bindRun(session, enqueued.runId) }
             let current = try revalidated(principal, dataRoot: dataRoot)
             var request = current.turnRequest(context: turn.context, plain: plain,
-                attachments: attachments, messageID: turn.requestID, originID: turn.bridgeInput?.originID, jobLines: jobLines)
+                attachments: attachments, messageID: turn.requestID, originID: turn.bridgeInput?.originID,
+                jobLines: jobLines, attribution: turn.attribution)
             if let peerID = principal.peerID { AgentPeerStore(dataRoot: dataRoot).recordProof(peerID: peerID, inbound: true) }
             if let binding = turn.bridgeInput {
                 request.message = plain

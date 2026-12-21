@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `TodayWords.swift` | Today text, count and time formatting |
+// Blueprint: | `TodayWords.swift` | Today text formatting |
 
 
 public enum TodayWords {
@@ -115,19 +115,6 @@ public enum TodayWords {
         return !ext.isEmpty && ext.count <= 8 && ext.allSatisfy { $0.isLetter || $0.isNumber }
     }
 
-    public static func clock(_ date: Date, calendar: Calendar = Calendar.autoupdatingCurrent) -> String {
-        var style = Date.FormatStyle(date: .omitted, time: .shortened)
-        style.timeZone = calendar.timeZone
-        return date.formatted(style)
-    }
-
-    public static func weekday(_ date: Date, now: Date = Date(), calendar: Calendar = Calendar.autoupdatingCurrent) -> String {
-        let style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone)
-        guard abs(date.timeIntervalSince(now)) >= 6.5 * 86_400 else { return date.formatted(style.weekday(.abbreviated)) }
-        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        return date.formatted(sameYear ? style.month(.abbreviated).day() : style.month(.abbreviated).day().year())
-    }
-
     public static func withoutIDs(_ text: String) -> String {
         var out = text
             .replacing(/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/, with: "")
@@ -139,13 +126,6 @@ public enum TodayWords {
             out = String(out.dropLast()).trimmingCharacters(in: .whitespaces)
         }
         return out
-    }
-
-    public static func dayLabel(_ date: Date, now: Date = Date(), calendar: Calendar = Calendar.autoupdatingCurrent) -> String {
-        if calendar.isDateInYesterday(date) { return "Yesterday" }
-        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
-        if days < 7 { return date.formatted(Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).weekday(.wide)) }
-        return date.formatted(Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).day().month(.abbreviated))
     }
 
     public static func firstSentence(_ text: String, limit: Int = 180) -> String {

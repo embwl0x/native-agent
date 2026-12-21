@@ -54,9 +54,17 @@ extension TurnRunner {
             try MacInjectionArgRedaction.redactedPayload(tool: toolName, payload: input, turn: turn).serialize(pretty: false),
             maximumCharacters: Self.persistedToolInputMaximumCharacters, label: "tool input")
         let ranTool = ranCall?.tool ?? ToolNameAliases.shown(toolName, input: input).name
-        let safeResult = MacInjectionResultRedaction.redacted(tool: ranTool,
+        var safeResult = MacInjectionResultRedaction.redacted(tool: ranTool,
             result: MacScreenViewResultRedaction.redacted(tool: ranTool,
                 result: AppToolExecutor.transcribedTurnRecord(toolName, result: result)), turn: turn)
+        if ranTool.hasPrefix("authored."), var fields = safeResult.objectValue {
+            fields.removeValue(forKey: "dependencySnapshot")
+            if var run = fields["result"]?.objectValue {
+                run.removeValue(forKey: "dependencySnapshot")
+                fields["result"] = .object(run)
+            }
+            safeResult = .object(fields)
+        }
         let safeResultJSON = try safeResult.serialize(pretty: false)
         let safeResultSummary = PersistedToolReceipt.project(tool: ranTool, value: safeResult, json: safeResultJSON,
             maximumCharacters: Self.persistedToolResultMaximumCharacters)
@@ -110,10 +118,19 @@ extension TurnRunner {
             "envelope": origin.persistedMetadata(),
         ]
         if let ranCall {
-            let raw = try JSONValue.object(ranCall.input).serialize(pretty: false)
-            let safe = Self.redactedPersistedToolInput(tool: ranCall.tool, json: raw, turn: turn)
-            metadata["ranCall"] = .object(["tool": .string(ranCall.tool),
-                "input": try JSONValue.parse(Data(safe.utf8))])
+            let ranInput = JSONValue.object(ranCall.input)
+            let savedInput: JSONValue
+            if PersistedToolReceipt.isNerveRefusal(result) {
+                let redacted = ChatSecretRedactor.redactValue(
+                    MacInjectionArgRedaction.redactedPayload(tool: ranCall.tool, payload: ranInput, turn: turn))
+                savedInput = try redacted.serialize(pretty: false).count <= Self.persistedToolInputMaximumCharacters
+                    ? redacted : .object(["_transcript_input": .string("Tool input truncated in transcript.")])
+            } else {
+                let raw = try ranInput.serialize(pretty: false)
+                let safe = Self.redactedPersistedToolInput(tool: ranCall.tool, json: raw, turn: turn)
+                savedInput = try JSONValue.parse(Data(safe.utf8))
+            }
+            metadata["ranCall"] = .object(["tool": .string(ranCall.tool), "input": savedInput])
         }
         let generated = ChatGeneratedImageArtifacts.generatedImages(ranTool, ranCall?.input ?? callInput, originalResult)
         if !generated.isEmpty { metadata["generatedImages"] = .array(generated) }

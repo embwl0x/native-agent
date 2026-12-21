@@ -50,6 +50,8 @@ public struct ConnectorActionRecord: Identifiable, Codable, Hashable, Sendable {
     public var id: String
     public var connectorId: String?
     public var name: String
+    public var userTitle: String?
+    public var userLine: String?
     public var risk: String?
     public var dryRunAvailable: Bool?
     public var requiresApproval: Bool?
@@ -71,6 +73,8 @@ extension ConnectorActionRecord {
                 id: descriptor.id,
                 connectorId: descriptor.connectorId,
                 name: descriptor.name ?? descriptor.id,
+                userTitle: descriptor.userTitle,
+                userLine: descriptor.userLine,
                 risk: descriptor.risk,
                 dryRunAvailable: descriptor.dryRunAvailable,
                 requiresApproval: descriptor.requiresApproval,

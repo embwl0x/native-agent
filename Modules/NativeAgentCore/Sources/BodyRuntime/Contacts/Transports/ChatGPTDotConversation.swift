@@ -309,11 +309,13 @@ actor ChatGPTDotConversation {
             if let recovery, !isCurrent(recovery) || Task.isCancelled { throw CancellationError() }
         }
         try checkRecovery()
-        guard let peer = try AgentPeerStore(dataRoot: dataRoot).list().first(where: { $0.id == peer.id }),
+        let contacts = try AgentPeerStore(dataRoot: dataRoot).list()
+        guard let peer = contacts.first(where: { $0.id == peer.id }),
               ChatGPTDotIPCTransport.owns(peer) else {
             throw AgentConversationStore.Failure(message: "Dot's contact is no longer connected.")
         }
         let principal = principal(peer), context = "mcp-" + peer.id
+        let identity = AgentContactIdentity(contacts: contacts)
         let session = principal.storedConversation(context)
         let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
         var rows = try await DurableFiles.readJSONL(transcript)
@@ -351,15 +353,20 @@ actor ChatGPTDotConversation {
             let failed = pending[id]?.failed
             if failed != nil { continue }
             let lifeID = try DataRootLife.current(in: dataRoot)
+            let savedRows = replyRows[id] ?? []
+            let attribution: MessageAttribution? = if let row = savedRows.first {
+                .recorded(in: JSONValue.objectOrEmpty(row.objectValue?["metadata"]))
+            } else {
+                .contact(credential: peer.id, via: peer.transport.rawValue, conversationID: context, replyTo: nil, identity: identity)
+            }
             let turn = AgentContactTurn(taskID: UUID().uuidString, context: context, requestID: id, principal: principal,
                 parts: [.text(text + "\n\n(Dot sees your answer only if you send it to Dot with agent_message.)")],
-                bindRun: { _, _ in try await self.startAdmission(id: id, peer: peer.id) })
+                attribution: attribution, bindRun: { _, _ in try await self.startAdmission(id: id, peer: peer.id) })
             let plain = turn.parts.compactMap { if case .text(let text) = $0 { return text }; return nil }.joined(separator: "\n")
             let request = principal.turnRequest(context: context, plain: plain,
-                messageID: id, originID: id)
+                messageID: id, originID: id, attribution: attribution)
             if pending[id] == nil { try updateAdmissions(peer: peer.id) { $0[id] = Admission(lifeID: lifeID, message: message) } }
             var enqueued: EnqueuedUserMessage?
-            let savedRows = replyRows[id] ?? []
             if !savedRows.isEmpty, failed == nil {
                 guard savedRows.count == 1, case .object(let row) = savedRows[0],
                       case .string(let run)? = row["runId"] else {

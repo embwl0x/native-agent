@@ -62,10 +62,6 @@ public final class MacApplications: Sendable {
         }
         let held = try await openApplication(at: url, pid: running?.processIdentifier, activates: front, context: context)
         let app = held.value
-        if front && !Task.isCancelled {
-            do { try await observeActivation(of: app.processIdentifier) }
-            catch is CancellationError {}
-        }
         let frontmost = NSWorkspace.shared.frontmostApplication
         let activated = front && frontmost?.processIdentifier == app.processIdentifier
         if front && !activated {
@@ -86,7 +82,7 @@ public final class MacApplications: Sendable {
         try Task.checkCancellation()
         let held = try await MacBodyNerve.holding(pid: app.processIdentifier, context: context, expect: .activateOrRaise,
                                                 restorationRequested: context.restoring == nil ? nil : { _ in true }) {
-            guard context.driver?.allowsEmission(context: context) == true else {
+            guard context.driver?.allowsForeground(context: context) == true else {
                 throw MacControlError.appControlFailed(MacAttentionSessionStore.driverRefusal(context: context))
             }
             guard app.activate() else {
@@ -99,30 +95,28 @@ public final class MacApplications: Sendable {
 
     @MainActor
     static func observeActivation(of pid: Int32) async throws {
-        let (events, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let collector = MacAXEffectCollector()
         let center = NSWorkspace.shared.notificationCenter
-        let observers = activationObservations(pid: pid, center: center, signal: signal)
-        defer { observers.forEach { center.removeObserver($0) }; signal.finish() }
-        func confirmed() throws -> Bool {
+        let observers = activationObservations(pid: pid, center: center, collector: collector)
+        defer { observers.forEach { center.removeObserver($0) } }
+        let end = await macSettle("activation", signals: MacWaitSignals(collector: collector), patience: 3) {
             try Task.checkCancellation()
             guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
                 throw MacControlError.appControlFailed("The app exited while waiting for macOS to activate pid \(pid).")
             }
             return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         }
-        if try confirmed() { return }
-        for await _ in events { if try confirmed() { return } }
         try Task.checkCancellation()
-        throw MacControlError.appControlFailed("Workspace activation observation closed without confirming pid \(pid).")
+        if case .failed(let error) = end { throw error }
     }
 
     private static func activationObservations(
-        pid: Int32, center: NotificationCenter, signal: AsyncStream<Void>.Continuation
+        pid: Int32, center: NotificationCenter, collector: MacAXEffectCollector
     ) -> [NSObjectProtocol] {
         [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { name in
             center.addObserver(forName: name, object: nil, queue: nil) { notification in
                 if (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == pid {
-                    signal.yield(())
+                    collector.signal()
                 }
             }
         }
@@ -213,26 +207,36 @@ public final class MacApplications: Sendable {
         return try await MacBodyNerve.holding(pid: pid, bundleURL: url, context: context,
                                              background: !activates, expect: .activateOrRaise) {
             try Task.checkCancellation()
-            guard (activates ? context.driver?.allowsEmission(context: context)
+            guard (activates ? context.driver?.allowsForeground(context: context)
                              : context.driver?.allowsBackgroundEmission(context: context)) == true else {
                 throw ToolFailureError(MacAttentionSessionStore.driverRefusal(context: context), effects: .none,
                     owner: "Mac attention", tap: "NativeAgent Mac chat > composer controls > Let [agent name] use the Mac",
                     personDecides: true)
             }
-            return try await withCheckedThrowingContinuation { (completion: CheckedContinuation<NSRunningApplication, Error>) in
-                NSWorkspace.shared.openApplication(at: url, configuration: config) { @Sendable app, error in
-                    if let app, error == nil {
-                        completion.resume(returning: app)
-                    } else {
-                        let cause = error.map { error in
-                            let error = error as NSError
-                            return "\(error.domain) (\(error.code)): \(error.localizedDescription)"
-                        } ?? "Workspace returned no application or error for \(url.path)."
-                        completion.resume(throwing: ToolFailureError(cause, effects: .unknown,
-                            owner: "macOS Launch Services", tap: "Finder > \(url.path) > Open"))
-                    }
-                }
+            let budget = context.waitBudget.capped(seconds: Double(MacControl.operationTimeoutSeconds(action: "go", body: [:])))
+            let completion = ContinuationOnce<(app: NSRunningApplication?, error: Error?)?>()
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { @Sendable app, error in
+                completion.resume((app, error))
             }
+            guard let reply = await completion.wait(budget: budget, cancellingWith: nil) else {
+                try Task.checkCancellation()
+                throw ToolFailureError("Workspace did not confirm opening \(url.path) before the deadline.", effects: .unknown,
+                    owner: "macOS Launch Services", tap: "Finder > \(url.path) > Open", status: .timeout)
+            }
+            if let app = reply.app, reply.error == nil {
+                context.driver?.noteDelivered(to: app.processIdentifier)
+                if activates && !Task.isCancelled {
+                    do { try await observeActivation(of: app.processIdentifier) }
+                    catch is CancellationError {}
+                }
+                return app
+            }
+            let cause = reply.error.map { error in
+                let error = error as NSError
+                return "\(error.domain) (\(error.code)): \(error.localizedDescription)"
+            } ?? "Workspace returned no application or error for \(url.path)."
+            throw ToolFailureError(cause, effects: .unknown,
+                owner: "macOS Launch Services", tap: "Finder > \(url.path) > Open")
         }
     }
 

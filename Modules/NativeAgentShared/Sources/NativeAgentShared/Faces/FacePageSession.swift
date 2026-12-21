@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-// Blueprint: | `FacePageSession.swift` | Door-held edits, document demands and subject-owned operations above disposable rows; on a conversation pane (its host hands the session the presentation it draws: version, page revision, face), an act that hands the face's values onward (an ask, Send or Keep) first sets each edit still pending in the pane's own setters, found under the section identity the face draws them with (`FaceView.drawnID`) (text fields, folded or filtered or not, and pane forms, through the form's own validation), one at a time, each from the revision the last one published, checking before each step that the same presentation still holds that control, then acts at the newest revision; any other setter's draft waits for the user's own submission, protected entry is never touched, and an edit not taken keeps every draft and sends nothing; and a `pane.set` slider's moves sent while dragging at the Mac: one in flight, the next only after it was accepted and the page's revision moved, the release by the same rule, a failure settled as the release's |
+// Blueprint: | `FacePageSession.swift` | Door-held edits, document demands and subject-owned operations above disposable rows; on a conversation pane (its host hands the session the presentation it draws: version, page revision, face), an act that hands the face's values onward (an ask, Send or Keep) first sets each edit still pending in the pane's own setters, found under the section identity the face draws them with (`FaceView.drawnID`) (text fields, folded or filtered or not, and pane forms, through the form's own validation), one at a time, each from the revision the last one published, checking before each step that the same presentation still holds that control, then acts at the newest revision; any other setter's draft waits for the user's own submission, protected entry is never touched, and an edit not taken keeps every draft and sends nothing; and a `pane.set` slider's moves sent while dragging at the Mac: one in flight, the next only after it was accepted and the page's revision moved, the release by the same rule, a failure settled as the release's; and the page's drawing (`FaceDrawing`: its drawn sections and each control's measured width, observed per control so only a row that reads its control's width is redrawn by it), which `FacePageSessions` hands to every session it makes for that page and keeps for the dozen pages shown last, so what the page drew outlives an idle session's release, with the width its pages last measured (`FaceColumn`) shared by all of them; the rows built now, and the row a keyboard move waits on to take the focus when it is built; and which rows' details are open (`Fold.detail`) |
 
 public struct FaceItemID: Hashable, Sendable {
     public let section: String
@@ -26,6 +26,11 @@ enum FaceFocus: Hashable {
     public let collections = FaceCollectionReads()
     public let children = FacePageSessions()
     @ObservationIgnored public var scrollAnchor: FaceItemID?
+    let drawing: FaceDrawing
+    var width: CGFloat {
+        get { drawing.column.width }
+        set { drawing.column.width = newValue }
+    }
     static let foldAfter = 8
     public var selection: FaceItemID?
     var filter = ""
@@ -48,7 +53,7 @@ enum FaceFocus: Hashable {
     }
 
     enum Fold: Hashable, Sendable {
-        case section(String), more(String), row(FaceItemID)
+        case section(String), more(String), row(FaceItemID), detail(FaceItemID)
     }
     @ObservationIgnored private var openFolds: Set<Fold> = []
 
@@ -65,6 +70,22 @@ enum FaceFocus: Hashable {
     }
 
     @ObservationIgnored private var rows: [String: RowState] = [:]
+    @ObservationIgnored private var mounted: [FaceItemID: Int] = [:]
+    @ObservationIgnored var awaitedFocus: FaceItemID?
+
+    func mounts(_ item: FaceItemID) -> Bool { mounted[item] != nil }
+
+    func mount(_ item: FaceItemID) -> Bool {
+        mounted[item, default: 0] += 1
+        guard awaitedFocus == item else { return false }
+        awaitedFocus = nil
+        return true
+    }
+
+    func unmount(_ item: FaceItemID) {
+        guard let count = mounted[item] else { return }
+        mounted[item] = count > 1 ? count - 1 : nil
+    }
 
     private struct Drag {
         var seen: String?
@@ -170,6 +191,17 @@ enum FaceFocus: Hashable {
         }
     }
 
+    subscript(controlWidth subject: String) -> CGFloat {
+        get {
+            access(keyPath: \.[controlWidth: subject])
+            return drawing.controlWidths[subject] ?? 0
+        }
+        set {
+            guard drawing.controlWidths[subject] != newValue else { return }
+            withMutation(keyPath: \.[controlWidth: subject]) { drawing.controlWidths[subject] = newValue }
+        }
+    }
+
     subscript(row subject: String) -> RowState? {
         access(keyPath: \.[row: subject])
         return rows[subject]
@@ -199,7 +231,9 @@ enum FaceFocus: Hashable {
     public var isHovering = false
     public var isPinned = false
 
-    public init() {}
+    public init() { drawing = FaceDrawing() }
+
+    init(drawing: FaceDrawing) { self.drawing = drawing }
 
     public func matchesFilter(_ row: PartFace.Row) -> Bool {
         filter.isEmpty || row.descendants.contains { child in
@@ -448,7 +482,11 @@ enum FaceFocus: Hashable {
 }
 
 @MainActor public final class FacePageSessions {
+    private static let keptDrawings = 12
     private var sessions: [String: FacePageSession] = [:]
+    private var drawings: [String: FaceDrawing] = [:]
+    private var shown: [String] = []
+    private let column = FaceColumn()
     public var defaultNotice: ((String) -> Void)? {
         didSet {
             for session in sessions.values {
@@ -459,8 +497,18 @@ enum FaceFocus: Hashable {
     }
     public init() {}
     public func page(_ key: String) -> FacePageSession {
-        if let session = sessions[key] { return session }
-        let session = FacePageSession()
+        let session = sessions[key] ?? made(key)
+        if shown.last != key {
+            shown.removeAll { $0 == key }
+            shown.append(key)
+            drawings[key] = session.drawing
+            if shown.count > Self.keptDrawings { drawings[shown.removeFirst()] = nil }
+        }
+        return session
+    }
+
+    private func made(_ key: String) -> FacePageSession {
+        let session = FacePageSession(drawing: drawings[key] ?? FaceDrawing(column: column))
         session.notice = defaultNotice
         session.children.defaultNotice = defaultNotice
         sessions[key] = session
@@ -528,26 +576,6 @@ enum FaceFocus: Hashable {
         let draft = cell.edit
         if draft.revision == revision { clear(subject) }
         else { cell.edit = (draft.value, saved, draft.revision) }
-    }
-
-    public func accept<Value: Codable & Equatable>(_ subject: String, submitted: Value, rebasingOn saved: Value) throws {
-        guard let cell = cells[subject], let pending = cell.edit.value as? Value else { return }
-        if pending == submitted { clear(subject) }
-        else { cell.edit = (try merging(subject, edited: pending, into: saved, baseline: submitted), saved, UUID()) }
-    }
-
-    public func merging<Value: Codable>(
-        _ subject: String, edited: Value, into current: Value, baseline originalBaseline: Value? = nil
-    ) throws -> Value {
-        guard let original = originalBaseline ?? (self[subject]?.edit.baseline as? Value) else { return current }
-        let encoder = JSONEncoder(), decoder = JSONDecoder()
-        func fields(_ value: Value) throws -> [String: PartFace.Value] {
-            try decoder.decode([String: PartFace.Value].self, from: encoder.encode(value))
-        }
-        let baseline = try fields(original), changes = try fields(edited)
-        var merged = try fields(current)
-        for key in Set(baseline.keys).union(changes.keys) where baseline[key] != changes[key] { merged[key] = changes[key] }
-        return try decoder.decode(Value.self, from: encoder.encode(merged))
     }
 
     public func clear(_ subject: String) { if cells[subject] != nil { self[subject] = nil } }

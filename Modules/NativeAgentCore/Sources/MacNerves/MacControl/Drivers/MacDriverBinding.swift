@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import SenseCore
 import Synchronization
-// Blueprint: | `MacDriverBinding.swift` | Mac driver binding, revocation and held input settlement |
+// Blueprint: | `MacDriverBinding.swift` | Mac driver binding, revocation, held input settlement, the processes its input was delivered to, and yielding to the person's input or waiting word |
 
 public final class MacDriverBinding: Sendable {
     public let generation: UInt64
@@ -14,7 +14,16 @@ public final class MacDriverBinding: Sendable {
         var cancelled = false
         var yielded = false
         var postedEvents = 0
+        var delivered: [Int32: Int] = [:]
         var refusedAppAct: MacAppActRefusal?
+        var personYield: PersonYield?
+        var gestures: [(at: TimeInterval, plan: [MacHandStep], named: String?)] = []
+    }
+    struct PersonYield {
+        let why: String
+        let heldForeground: Bool
+        let afterRaise: Bool
+        var words: String?
     }
     private let state = Mutex(State())
 
@@ -24,6 +33,37 @@ public final class MacDriverBinding: Sendable {
             defer { state.refusedAppAct = nil }
             return state.refusedAppAct
         }
+    }
+    func yieldsToPerson(context: MacOperationContext, foreground: Bool = false, afterRaise: Bool = false) -> Bool {
+        guard context.restoring == nil, let began = context.actBegan else { return false }
+        let why: String
+        if let device = MacPersonInput.pressed(since: began) {
+            why = "The user is using the \(device); wait for them to stop."
+        } else if let arrival = context.session.flatMap(WaitingArrival.blocking) {
+            why = "A \(arrival.subject) is waiting; read it before sending any more input."
+        } else { return false }
+        state.withLock {
+            if $0.personYield == nil { $0.personYield = PersonYield(why: why, heldForeground: foreground, afterRaise: afterRaise) }
+        }
+        return true
+    }
+    func allowsForeground(context: MacOperationContext, afterRaise: Bool = false) -> Bool {
+        allowsEmission(context: context) && !yieldsToPerson(context: context, foreground: true, afterRaise: afterRaise)
+    }
+    var holdsInputs: Bool { heldInputs.withLock { !$0.releases.isEmpty } }
+    var personActive: String? { state.withLock { $0.personYield?.why } }
+    func notePersonYield(words: String) { state.withLock { $0.personYield?.words = words } }
+    func takePersonYield() -> PersonYield? {
+        state.withLock { state in
+            defer { state.personYield = nil }
+            return state.personYield
+        }
+    }
+    func noteGesture(_ plan: [MacHandStep], named: String?) {
+        state.withLock { $0.gestures = Array($0.gestures.suffix(7)) + [(at: ProcessInfo.processInfo.systemUptime, plan: plan, named: named)] }
+    }
+    func gestures(since began: TimeInterval) -> [(plan: [MacHandStep], named: String?)] {
+        state.withLock { $0.gestures.filter { $0.at >= began }.map { (plan: $0.plan, named: $0.named) } }
     }
     func noteAppActRefusal(_ refusal: MacAppActRefusal) {
         state.withLock { state in if state.refusedAppAct == nil { state.refusedAppAct = refusal } }
@@ -90,8 +130,23 @@ public final class MacDriverBinding: Sendable {
 
     public var yieldedToPerson: Bool { state.withLock { $0.yielded } }
 
+    var personInputSinceBound: Bool { owner.handoffGeneration != generation }
+
     var inputCount: Int {
         state.withLock { $0.postedEvents }
+    }
+
+    var deliveries: [Int32: Int] {
+        state.withLock { $0.delivered }
+    }
+
+    func noteDelivered(to pid: Int32) {
+        guard pid > 0 else { return }
+        state.withLock { $0.delivered[pid, default: 0] += 1 }
+    }
+
+    func noteTravelEvent() {
+        state.withLock { $0.postedEvents += 1 }
     }
 
     func notePostedEvent(turn: Turn) {
@@ -115,18 +170,28 @@ public final class MacDriverBinding: Sendable {
     }
 
     func postHeldRelease(_ key: String, context: MacOperationContext, posting post: @escaping () -> Bool) -> Bool {
-        withForegroundEmission(context: context) {
+        let released = withForegroundEmission(context: context) {
             heldInputs.withLock { $0.release(key, posting: post) }
         } == true
+        if released, !holdsInputs { Self.owed.withLock { $0[ObjectIdentifier(self)] = nil } }
+        return released
+    }
+
+    private static let owed = Mutex([ObjectIdentifier: MacDriverBinding]())
+
+    static func retryOwedReleases() {
+        for binding in owed.withLock({ Array($0.values) }) { binding.releaseHeldInputs() }
     }
 
     @discardableResult
     func releaseHeldInputs() -> Int {
-        heldInputs.withLock { state in
+        let (count, owing) = heldInputs.withLock { state in
             for key in Array(state.releases.keys) {
                 if state.release(key) { state.recoveryEventCount += 1 }
             }
-            return state.recoveryEventCount
+            return (state.recoveryEventCount, !state.releases.isEmpty)
         }
+        Self.owed.withLock { $0[ObjectIdentifier(self)] = owing ? self : nil }
+        return count
     }
 }

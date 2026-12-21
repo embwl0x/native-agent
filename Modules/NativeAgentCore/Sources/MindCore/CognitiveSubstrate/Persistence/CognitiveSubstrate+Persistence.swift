@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+Persistence.swift` | `CognitiveSubstrate`: `persistAffectAndNodes`, checked stage repair |
+// Blueprint: | `CognitiveSubstrate+Persistence.swift` | `persistAffectAndNodes`, shared affect checkpoint with memory cooldowns and checked stage repair |
 
 extension CognitiveSubstrate {
     public func persistAffectAndNodes() async throws {
@@ -29,11 +29,15 @@ extension CognitiveSubstrate {
         guard epoch == mindEpoch else { throw CognitiveWriteDiscarded() }
     }
 
+    func affectArtifactPayload(at now: Date) -> JSONValue {
+        affect.toJSON(lastUserPresenceAt: lastUserPresenceAt, lastWarmPresenceAt: lastWarmPresenceAt,
+            refeltNodes: lastRefeltAt, refeltRecords: lastRefeltRecordAt, at: now)
+    }
+
     func affectCheckpoint() -> [CognitiveArtifactWrite] {
         var artifacts = [CognitiveArtifactWrite(
             kind: "affect", id: stableArtifactID("affect"), status: "current",
-            score: affect.arousal, payload: affect.toJSON(
-                lastUserPresenceAt: lastUserPresenceAt, lastWarmPresenceAt: lastWarmPresenceAt)
+            score: affect.arousal, payload: affectArtifactPayload(at: dependencies.now())
         ), CognitiveArtifactWrite(
             kind: "dream_residue", id: stableArtifactID("dream_residue"), status: "current",
             score: 0, payload: dreamResidueArtifactPayload()

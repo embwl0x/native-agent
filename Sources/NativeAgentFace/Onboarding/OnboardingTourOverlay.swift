@@ -135,7 +135,7 @@ enum OnboardingTourEffect: Equatable, Sendable {
 
     init?(state: OnboardingTourState) {
         guard state.step != nil else { return nil }
-        progressText = "Step \(state.stepIndex + 1) of \(state.steps.count)"
+        progressText = ShellWords.step(state.stepIndex + 1, of: state.steps.count)
         advanceLabel = state.stepIndex == state.steps.count - 1 ? "Got it" : "Continue"
         backEnabled = state.stepIndex > 0
     }
@@ -174,7 +174,7 @@ struct OnboardingTourOverlay: View {
 
     private func tourBody(step: OnboardingTourStep, presentation: OnboardingTourPresentation) -> some View {
         ZStack {
-            Color.black.opacity(0.55)
+            NativeAgentShell.scrim
                 .ignoresSafeArea()
                 .onTapGesture { }
 
@@ -182,25 +182,24 @@ struct OnboardingTourOverlay: View {
                 tabRail
                     .plate()
 
-                VStack(spacing: NativeAgentSpacing.xl) {
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.xl) {
                     Text(presentation.progressText)
                         .font(ShellType.label)
-                        .foregroundStyle(NativeAgentShell.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(ShellInk.quiet)
 
-                    VStack(spacing: NativeAgentSpacing.sm) {
+                    VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
                         Text(step.title)
-                            .font(ShellType.display)
-                            .foregroundStyle(NativeAgentShell.text)
-                            .multilineTextAlignment(.center)
+                            .font(ShellType.title)
+                            .foregroundStyle(ShellInk.text)
+                            .accessibilityAddTraits(.isHeader)
 
                         Text(step.body)
                             .font(ShellType.body)
-                            .foregroundStyle(NativeAgentShell.secondary)
-                            .multilineTextAlignment(.center)
+                            .foregroundStyle(ShellInk.quiet)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: 420)
+                            .frame(maxWidth: 420, alignment: .leading)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .motionArrival()
                     .id(step.id)
 
@@ -229,10 +228,9 @@ struct OnboardingTourOverlay: View {
                         .accessibilityIdentifier("onboarding-tour.advance")
                     }
                     .font(ShellType.label)
-                    .frame(maxWidth: 420)
                 }
                 .padding(NativeAgentSpacing.xl)
-                .houseInset(in: RoundedRectangle(cornerRadius: NativeAgentShellLayout.railPlateRadius, style: .continuous))
+                .shellPlate()
                 .frame(maxWidth: 520)
             }
             .padding(NativeAgentSpacing.xl)
@@ -247,7 +245,7 @@ struct OnboardingTourOverlay: View {
 
     private var tabRail: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.hair) {
                 ForEach(tour.steps) { tabStep in
                     TourRailStop(title: tabStep.item.shellRailTitle, isSelected: tabStep.id == tour.currentStopID,
                                  selectionBar: selectionBar) {
@@ -264,7 +262,7 @@ struct OnboardingTourOverlay: View {
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 180)
+        .frame(width: NativeAgentShellLayout.tourRailWidth)
         .frame(maxHeight: 460)
     }
 
@@ -304,13 +302,11 @@ private struct TourRailStop: View {
         Button(action: select) {
             Text(title)
                 .font(ShellType.rail)
-                .foregroundStyle(isSelected ? NativeAgentShell.text
-                    : (hovering ? NativeAgentShell.hoverInk : NativeAgentShell.secondary))
+                .foregroundStyle(isSelected || hovering ? ShellInk.text : ShellInk.quiet)
                 .animation(Animation.respecting(NativeAgentMotion.quick, reduceMotion: reduceMotion), value: [isSelected, hovering])
                 .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, NativeAgentShellLayout.railWordInset)
-                .frame(minHeight: 30)
+                .shellRowLabel()
+                .frame(minHeight: NativeAgentShellLayout.tourRailRowHeight)
                 .overlay(alignment: .leading) {
                     let bar = ShellRailBar()
                     if reduceMotion {
@@ -320,9 +316,8 @@ private struct TourRailStop: View {
                         bar.matchedGeometryEffect(id: "onboarding-tour.selection-bar", in: selectionBar)
                     }
                 }
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.shellRow)
         .onHover { hovering = $0 }
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }

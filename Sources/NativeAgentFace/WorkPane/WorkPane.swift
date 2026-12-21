@@ -1,3 +1,5 @@
+import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import NativeAgentShared
@@ -34,6 +36,7 @@ final class WorkPaneState {
 
     var tab: WorkPaneTab = .steps {
         didSet {
+            endPreviewChoice()
             if case .make(let ref) = tab { makeRef = ref }
             guard tab.kind != .look, tab.kind != .pane else { return }
             durableTab = tab.kind
@@ -56,6 +59,13 @@ final class WorkPaneState {
     @ObservationIgnored private var closedByUser: Set<String> = []
     @ObservationIgnored private var closedWithoutTurnRoster = false
     @ObservationIgnored private var autoOpened: Set<String> = []
+    private struct PreviewChoice {
+        let session: String
+        let turn: String
+        let occurrence: PresentationOccurrence
+        var mount: UUID?
+    }
+    @ObservationIgnored private var previewChoice: PreviewChoice?
     @ObservationIgnored private var mountedGeometry: (id: UUID, width: Double)?
 
     private init() {
@@ -104,11 +114,32 @@ final class WorkPaneState {
 
     var mountedWidth: Double? { mountedGeometry?.width }
 
-    func setMountedWidth(_ width: Double?, for id: UUID) {
+    func endPreviewChoice() { previewChoice = nil }
+
+    static func visibleChat(_ appModel: AppModel) -> Bool {
+        guard let window = ShotgunController.mainWindow(), window.isVisible, !window.isMiniaturized,
+              window.occlusionState.contains(.visible), window.alphaValue > 0,
+              !HUDController.shared.isOn, ApplicationLifetime.shared.chatIsVisible == true else { return false }
+        return appModel.facePreference(SimpleViewMode.key, as: String.self) == SimpleViewMode.advanced
+    }
+
+    private func live(_ choice: PreviewChoice, _ appModel: AppModel) -> Bool {
+        guard choice.session == appModel.activeChatSessionId, Self.visibleChat(appModel),
+              let turn = appModel.turnFace(for: choice.session), turn.activeTurnID == choice.turn,
+              turn.turnID == choice.turn, turn.isRunning, turn.preview?.isShowable == true else { return false }
+        return choice.occurrence.current(appModel)
+    }
+
+    func setMountedWidth(_ width: Double?, for id: UUID, appModel: AppModel) {
         if let width {
             mountedGeometry = (id, width)
+            guard let choice = previewChoice else { return }
+            guard isOpen, choice.mount == nil || choice.mount == id, live(choice, appModel),
+                  choice.occurrence.withheld ? tab != .screen : tab == .screen else { return endPreviewChoice() }
+            previewChoice?.mount = id
         } else if mountedGeometry?.id == id {
             mountedGeometry = nil
+            if previewChoice?.mount == id { endPreviewChoice() }
         }
     }
 
@@ -129,20 +160,40 @@ final class WorkPaneState {
     }
 
     func closeIfIdle() {
+        endPreviewChoice()
         guard transient else { return }
         transient = false
         isOpen = false
     }
 
-    func userToggle(appModel: AppModel) {
+    func userToggle(appModel: AppModel, byPerson: Bool) {
+        let choice = previewChoice
+        endPreviewChoice()
         if isOpen {
+            if byPerson, let choice, !choice.occurrence.withheld, let mount = choice.mount,
+               mount == mountedGeometry?.id, tab == .screen, live(choice, appModel) {
+                choice.occurrence.displaced(byPerson: byPerson, appModel: appModel)
+            }
             if let turns = appModel.turnSessionsFace { closedByUser.formUnion(turns.activeTurnIDs.values) }
             else { closedWithoutTurnRoster = true }
+            if let turn = appModel.turnFace(for: appModel.activeChatSessionId)?.activeTurnID { closedByUser.insert(turn) }
             transient = false
             isOpen = false
         } else {
             userShow(tab)
+            if byPerson, let choice, choice.occurrence.withheld, isOpen, live(choice, appModel) {
+                if tab == .screen { choice.occurrence.displaced(byPerson: byPerson, appModel: appModel) }
+                else { previewChoice = choice }
+            }
         }
+    }
+
+    func selectScreen(appModel: AppModel, mount: UUID, byPerson: Bool) {
+        let choice = previewChoice
+        tab = .screen
+        guard let choice, choice.occurrence.withheld, isOpen, choice.mount == mount,
+              mountedGeometry?.id == mount, live(choice, appModel) else { return }
+        choice.occurrence.displaced(byPerson: byPerson, appModel: appModel)
     }
 
     func userShow(_ tab: WorkPaneTab) {
@@ -182,6 +233,7 @@ final class WorkPaneState {
     }
 
     func agentHide() {
+        endPreviewChoice()
         transient = false
         isOpen = false
     }
@@ -195,13 +247,20 @@ final class WorkPaneState {
         isOpen = true
     }
 
-    func autoOpen(turnID: String, running: some Sequence<String>) {
-        guard !userClosed(turnID: turnID), !autoOpened.contains(turnID) else { return }
-        autoOpened = autoOpened.intersection(running).union([turnID])
-        guard !isOpen else { return }
-        tab = .screen
-        transient = true
-        isOpen = true
+    func autoOpen(session: String, turnID: String, appModel: AppModel) {
+        guard !userClosed(turnID: turnID), !autoOpened.contains(turnID),
+              session == appModel.activeChatSessionId, Self.visibleChat(appModel) else { return }
+        if let running = appModel.turnSessionsFace?.activeTurnIDs { autoOpened.formIntersection(running.values) }
+        autoOpened.insert(turnID)
+        guard !isOpen, let occurrence = PresentationOccurrence(.screen, appModel: appModel) else { return }
+        let choice = PreviewChoice(session: session, turn: turnID, occurrence: occurrence)
+        guard live(choice, appModel) else { return }
+        if !occurrence.withheld {
+            tab = .screen
+            transient = true
+            isOpen = true
+        }
+        previewChoice = choice
     }
 }
 
@@ -209,6 +268,8 @@ final class WorkPaneState {
 struct WorkPane: View {
     static let minimumWidth = 320.0
     static let floorWidth = 240.0
+    static let inset = EdgeInsets(top: NativeAgentSpacing.xs, leading: NativeAgentShellLayout.roomGutter,
+                                  bottom: NativeAgentShellLayout.roomGutter, trailing: NativeAgentShellLayout.roomGutter)
 
     let maximumWidth: Double
     @Environment(AppModel.self) private var appModel
@@ -224,7 +285,8 @@ struct WorkPane: View {
             .select("workPane.holdsPane", as: PartFaceSnapshot.self) { $0 != nil }
     }
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
 
     var body: some View {
         FacePreferences(keys: [WorkPaneSnapshot.Preferences.widthKey]) { preferenceContent }
@@ -238,48 +300,35 @@ struct WorkPane: View {
         HStack(spacing: 0) {
             seam(width: width)
             VStack(alignment: .leading, spacing: 0) {
-                Picker("Work", selection: Binding(
+                ShellTabs(tabs: tabs(looked: looked != nil), selection: Binding(
                     get: { state.tab.kind },
                     set: { kind in
+                        guard !quietOffscreenRead else { return }
+                        let byPerson = NativePersonInput.currentActivation
                         state.keep()
                         switch kind {
                         case .steps: state.tab = .steps
-                        case .screen: state.tab = .screen
+                        case .screen: state.selectScreen(appModel: appModel, mount: mountID, byPerson: byPerson)
                         case .make: state.tab = .make(ref: state.makeRef)
                         case .sense: state.tab = .sense
                         case .look: state.tab = .look(id: looked?.id ?? "")
                         case .pane: state.tab = .pane
                         }
                     }
-                )) {
-                    Text("Steps").tag(WorkPaneTab.Kind.steps)
-                    Text("Screen").tag(WorkPaneTab.Kind.screen)
-                    Text("Make").tag(WorkPaneTab.Kind.make)
-                    if sense?.html != nil || state.tab == .sense {
-                        Text("Sense").tag(WorkPaneTab.Kind.sense)
-                    }
-                    if looked != nil {
-                        Text("Look").tag(WorkPaneTab.Kind.look)
-                    }
-                    if holdsPane {
-                        Text("Pane").tag(WorkPaneTab.Kind.pane)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .font(ShellType.label)
-                .labelsHidden()
+                ), label: "Work")
                 .controlSize(.small)
-                .fixedSize()
                 .frame(minHeight: NativeAgentShellLayout.columnHeaderMinHeight)
-                .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+                .padding(.horizontal, Self.inset.leading)
                 .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
                 .padding(.bottom, NativeAgentSpacing.xs)
 
                 if state.hasInvalidSavedSelection {
                     Text("I couldn't read the saved Work pane selection. Tab and Make choices you pick now last until the app quits.")
                         .font(ShellType.label)
-                        .foregroundStyle(NativeAgentShell.secondary)
-                        .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+                        .foregroundStyle(ShellInk.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, Self.inset.leading)
+                        .padding(.bottom, NativeAgentSpacing.xs)
                 }
 
                 Group {
@@ -310,9 +359,9 @@ struct WorkPane: View {
             guard !quietOffscreenRead, chatPageIsVisible, geometry.size.width.isFinite, geometry.size.width > 0 else { return nil }
             return Double(geometry.size.width)
         } action: { measured in
-            state.setMountedWidth(measured, for: mountID)
+            state.setMountedWidth(measured, for: mountID, appModel: appModel)
         }
-        .onDisappear { state.setMountedWidth(nil, for: mountID) }
+        .onDisappear { state.setMountedWidth(nil, for: mountID, appModel: appModel) }
         .onChange(of: sessionId, initial: true) { _, now in
             if !quietOffscreenRead { state.follow(now) }
         }
@@ -321,6 +370,19 @@ struct WorkPane: View {
         .accessibilityLabel("Work pane")
         .accessibilityIdentifier("chat.work-pane")
         .modifier(FaceObservation(demand: .key(.senseView)))
+    }
+
+    private func tabs(looked: Bool) -> [ShellTab<WorkPaneTab.Kind>] {
+        let state = WorkPaneState.shared
+        var tabs: [ShellTab<WorkPaneTab.Kind>] = [
+            ShellTab(key: .steps, title: "Steps"),
+            ShellTab(key: .screen, title: "Screen"),
+            ShellTab(key: .make, title: "Make"),
+        ]
+        if sense?.html != nil || state.tab == .sense { tabs.append(ShellTab(key: .sense, title: "Sense")) }
+        if looked { tabs.append(ShellTab(key: .look, title: "Look")) }
+        if holdsPane { tabs.append(ShellTab(key: .pane, title: "Pane")) }
+        return tabs
     }
 
     private func seam(width: Double) -> some View {
@@ -354,28 +416,42 @@ struct WorkPane: View {
 
 
 struct WorkPaneSteps: View {
+    private enum Shown: Equatable { case reading, idle(String), working }
+
     let sessionId: String
+    @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: NativeAgentSpacing.section) {
-                WorkPaneStepsLine(sessionId: sessionId)
-                WorkPaneStepRows(sessionId: sessionId)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-            .padding(.top, NativeAgentSpacing.xs)
-            .padding(.bottom, NativeAgentShellLayout.roomGutter)
+        let shown = appModel.turnPart("stepsShown", for: sessionId) { turn -> Shown in
+            guard let turn else { return .reading }
+            let active = turn.isRunning || turn.phase == .waitingOnPerson || !turn.steps.isEmpty
+            return active ? .working : .idle(WorkPaneFace.stepsLine(turn))
         }
-        .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
+        switch shown {
+        case .reading:
+            ShellLoadingState(text: WorkPaneFace.stepsLine(nil))
+                .padding(WorkPane.inset)
+        case .idle(let line):
+            NativeEmptyState(title: "No steps yet", detail: line, inset: WorkPane.inset.leading)
+        case .working:
+            ScrollView {
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.lg) {
+                    WorkPaneStepsLine(sessionId: sessionId)
+                    WorkPaneStepRows(sessionId: sessionId)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(WorkPane.inset)
+            }
+            .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
+        }
     }
 }
 
 private struct WorkPaneStepsLine: View {
     private struct LineState: Equatable {
         let text: String
-        let isActive: Bool
+        let isRunning: Bool
     }
 
     let sessionId: String
@@ -383,14 +459,12 @@ private struct WorkPaneStepsLine: View {
 
     var body: some View {
         let state = appModel.turnPart("stepsLine", for: sessionId) { turn in
-            LineState(
-                text: WorkPaneFace.stepsLine(turn),
-                isActive: turn.map { $0.isRunning || $0.phase == .waitingOnPerson || !$0.steps.isEmpty } ?? false
-            )
+            LineState(text: WorkPaneFace.stepsLine(turn), isRunning: turn?.isRunning == true)
         }
         Text(state.text)
-            .font(state.isActive ? ShellType.body : ShellType.label)
-            .foregroundStyle(NativeAgentShell.secondary)
+            .font(ShellType.body)
+            .foregroundStyle(state.isRunning ? ShellInk.text : ShellInk.quiet)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -430,7 +504,9 @@ struct WorkPaneScreen: View {
                             )
                             .accessibilityLabel("What I am looking at: \(preview.caption)")
                     } else if let failure = preview.imageError {
-                        Text(failure).font(ShellType.caption).foregroundStyle(NativeAgentShell.secondary)
+                        Text(failure).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
                     } else if let readText = preview.readText {
                         FaceDocumentContent(text: readText, format: "code")
                             .accessibilityLabel("What I read: \(readText)")
@@ -438,13 +514,12 @@ struct WorkPaneScreen: View {
                     FaceView(face: WorkPaneFace.screen(preview), door: ReadOnlyFaceDoor(),
                              session: session, retaining: false)
                 }
-                .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-                .padding(.bottom, NativeAgentShellLayout.roomGutter)
+                .padding(WorkPane.inset)
             }
             .scrollIndicators(.never)
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
         } else {
-            NativeEmptyState(title: "Nothing on screen yet", detail: "When I drive the Mac or the browser, what I see shows here.")
+            NativeEmptyState(title: "Nothing on screen yet", detail: "When I drive the Mac or the browser, what I see shows here.", inset: WorkPane.inset.leading)
         }
     }
 }
@@ -452,7 +527,8 @@ struct WorkPaneScreen: View {
 
 struct WorkPaneHeaderButton: View {
     @Environment(AppModel.self) private var appModel
-    @Environment(\.chatPageIsVisible) private var chatPageIsVisible
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @AppStorage(WorkPaneSnapshot.Preferences.openKey) private var isOpen = false
 
     private struct PillState: Equatable {
@@ -472,8 +548,8 @@ struct WorkPaneHeaderButton: View {
             PillState(isWorking: $0?.isWorking == true, workPill: $0?.workPill)
         }
         let working = !isOpen && pill.isWorking
-        Button { WorkPaneState.shared.userToggle(appModel: appModel) } label: {
-            HStack(spacing: 6) {
+        Button { WorkPaneState.shared.userToggle(appModel: appModel, byPerson: NativePersonInput.currentActivation) } label: {
+            HStack(spacing: NativeAgentSpacing.xs) {
                 if working {
                     PulsingDot(color: NativeAgentShell.secondary, size: 6, animates: chatPageIsVisible)
                     Text(pill.workPill ?? "Working")
@@ -482,12 +558,13 @@ struct WorkPaneHeaderButton: View {
                 }
             }
             .font(ShellType.label)
-            .foregroundStyle(isOpen ? NativeAgentShell.text : NativeAgentShell.secondary)
+            .foregroundStyle(isOpen ? ShellInk.text : ShellInk.quiet)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 10)
-            .padding(.vertical, 2)
+            .padding(.horizontal, NativeAgentSpacing.md)
+            .frame(minHeight: NativeAgentShellLayout.controlHeight)
             .houseSurface(in: Capsule(), interactive: true, opaqueFill: NativeAgentShell.room)
+            .animation(NativeAgentMotion.spring, value: working)
         }
         .buttonStyle(.plain)
         .help(isOpen ? "Hide the Work pane (⌥⌘0)" : "Show the Work pane (⌥⌘0)")
@@ -499,6 +576,8 @@ struct WorkPaneHeaderButton: View {
 
 
 struct WorkPaneAutoOpen: View {
+    @Environment(\.chatStage) private var chatStage
+    private var chatPageIsVisible: Bool { chatStage.shown }
     @Environment(AppModel.self) private var appModel
     @State private var lastMake: String?? = .none
     private var makeSignal: String?? {
@@ -514,7 +593,7 @@ struct WorkPaneAutoOpen: View {
         }
         let sessionId = appModel.activeChatSessionId
         let showing = appModel.turnPart("autoOpenScreen", for: sessionId) {
-            $0?.preview?.isShowable == true ? $0?.activeTurnID : nil
+            $0?.preview?.isShowable == true && $0?.isRunning == true && $0?.turnID == $0?.activeTurnID ? $0?.activeTurnID : nil
         }
         Color.clear
             .frame(width: 0, height: 0)
@@ -523,9 +602,20 @@ struct WorkPaneAutoOpen: View {
                 if active?.isEmpty == true { WorkPaneState.shared.closeIfIdle() }
             }
             .onChange(of: showing) { _, turnID in
-                guard let turnID else { return }
-                WorkPaneState.shared.autoOpen(turnID: turnID, running: activeTurnIDs?.values.map { $0 } ?? [])
+                let work = WorkPaneState.shared
+                work.endPreviewChoice()
+                guard chatPageIsVisible, let turnID else { return }
+                work.autoOpen(session: sessionId, turnID: turnID, appModel: appModel)
             }
+            .onChange(of: chatPageIsVisible) { _, visible in
+                if !visible { WorkPaneState.shared.endPreviewChoice() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { notice in
+                guard let window = notice.object as? NSWindow, window === ShotgunController.mainWindow(),
+                      !window.occlusionState.contains(.visible) else { return }
+                WorkPaneState.shared.endPreviewChoice()
+            }
+            .onDisappear { WorkPaneState.shared.endPreviewChoice() }
             .modifier(FaceObservation(demand: .key(.makeShelf)))
             .onChange(of: makeSignal, initial: true) { _, signal in
                 guard let newest = signal else { return }
@@ -556,7 +646,7 @@ struct ShellViewCommands: Commands {
                 .keyboardShortcut("0", modifiers: .command)
             } else { Button("Reading the sidebar preference…") {}.disabled(true) }
             Button(workPaneOpen ? "Hide Work pane" : "Show Work pane") {
-                WorkPaneState.shared.userToggle(appModel: appModel)
+                WorkPaneState.shared.userToggle(appModel: appModel, byPerson: NativePersonInput.currentActivation)
             }
             .keyboardShortcut("0", modifiers: [.command, .option])
             .disabled(viewMode != SimpleViewMode.advanced)

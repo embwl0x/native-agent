@@ -48,8 +48,8 @@ extension AppDelegate {
         NativeAgentShortcuts.updateAppShortcutParameters()
         approvalNotificationTask = Task { await NativeAgentApprovalNotifications.observe() }
         await AppRelaunch.shared.configure(
-            scheduleTerminate: { graceSeconds in
-                DispatchQueue.main.asyncAfter(deadline: .now() + graceSeconds) {
+            scheduleTerminate: {
+                DispatchQueue.main.async {
                     ModuleLog.app("[restart_app] settlement wait ended — terminating for relaunch")
                     AppDelegate.terminateFromRunLoop()
                 }
@@ -124,7 +124,7 @@ extension AppDelegate {
         NativeAgentEngine.startDeviceSyncAtLaunch(
             forward: { await forwarder.forwardToSwiftRuntime($0, route: $1) },
             registerLoginItem: AppDelegate.registerLoginItemInBackground)
-
+        ModuleLog.app("[launch] body ready, resident startup dispatched")
     }
 
     nonisolated private static func startBridgesAtLaunch() {
@@ -217,6 +217,7 @@ extension AppDelegate {
             ModuleLog.app("[quit] the agent's sleep: %@", slept)
             await NativeAgentEngine.retireResidentWork(after: settlement, shutdownSenses: { await SensesAssembly.shutdown() })
             ModuleLog.app("[quit] resident work retired")
+            do { try MacPersonInput.remember() } catch { ModuleLog.app("[quit] the user's last input not remembered: %@", error.localizedDescription) }
             let main = CFRunLoopGetMain()
             CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) {
                 MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }

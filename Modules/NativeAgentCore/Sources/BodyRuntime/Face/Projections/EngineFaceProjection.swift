@@ -322,6 +322,16 @@ enum EngineFaceProjection {
                     }
                     try requireDisclosure(proposal, surface: surface)
                     text = proposal.content; title = "Rejected memory"
+                } else if PresentationChoice.isMemory(id) {
+                    guard PresentationMemory.permits(surface) else {
+                        throw FaceActRouter.failure("memory_not_disclosed", "This memory is not disclosed to this door.")
+                    }
+                    let storage = try await MemoryStore.resolvedStorage(dataRoot: engine.dataRoot)
+                    guard let choice = try await storage.presentationMemories().first(where: { $0.id == id }) else {
+                        throw FaceActRouter.failure("memory_not_found", "I no longer have that presentation memory.")
+                    }
+                    text = choice.document
+                    title = "What my hands learned"
                 } else {
                     let memories = try await engine.memory.activeMemories(ids: [id])
                     guard let memory = memories.first(where: { $0.id == id }) else {

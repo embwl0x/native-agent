@@ -15,6 +15,7 @@ public struct OrganismResolutionFeltEvent: Sendable, Equatable {
     public let magnitude: Double
     public let occurredAt: Date
     public let semanticScope: OrganismSemanticScope?
+    public let semanticCare: OrganismSemanticCare?
 
     public init(
         kind: Kind,
@@ -22,7 +23,8 @@ public struct OrganismResolutionFeltEvent: Sendable, Equatable {
         sourceOrgan: String,
         magnitude: Double,
         occurredAt: Date,
-        semanticScope: OrganismSemanticScope? = nil
+        semanticScope: OrganismSemanticScope? = nil,
+        semanticCare: OrganismSemanticCare? = nil
     ) {
         self.kind = kind
         self.pathKind = pathKind
@@ -30,6 +32,7 @@ public struct OrganismResolutionFeltEvent: Sendable, Equatable {
         self.magnitude = magnitude
         self.occurredAt = occurredAt
         self.semanticScope = pathKind == .semanticExpectation ? semanticScope : nil
+        self.semanticCare = self.semanticScope == nil ? nil : semanticCare
     }
 }
 
@@ -62,7 +65,7 @@ public enum OrganismResolutionFelt {
                     kind: .relief, pathKind: prior.kind,
                     sourceOrgan: prior.sourceOrgan,
                     magnitude: bracing, occurredAt: now,
-                    semanticScope: prior.semanticScope
+                    semanticScope: prior.semanticScope, semanticCare: prior.semanticCare
                 ))
                 stamp(kind: prior.kind, in: &stamped, at: now)
             case .violated:
@@ -74,7 +77,7 @@ public enum OrganismResolutionFelt {
                     kind: .disappointment, pathKind: prior.kind,
                     sourceOrgan: prior.sourceOrgan,
                     magnitude: expectation - 0.5, occurredAt: now,
-                    semanticScope: prior.semanticScope
+                    semanticScope: prior.semanticScope, semanticCare: prior.semanticCare
                 ))
                 stamp(kind: prior.kind, in: &stamped, at: now)
             default:

@@ -52,10 +52,13 @@ struct CommitMemoryArgs: DoorArgs {
         A correction, instruction or preference names here when it applies: the situations, tasks, destinations or people \
         where it makes a difference, worded as a message or task about them would name them. Up to 8 phrases of at most 120 \
         characters, for correction, instruction, preference, note or an omitted kind; invalid scope is refused. Your own name and \
-        the user's do nothing as a scope. When a message names one, the agreement is brought into that turn without competing on \
-        similarity, a bounded few a turn: one that does not fit is held back and mind.why says why. Without context_topics it \
-        comes to mind only when a message comes close to its own words; saving the same text with context_topics gives it its \
-        occasion. A save returns existing agreements with that same scope; nothing is retired without explicit supersedes or \
+        the user's do nothing as a scope. A correction is brought in when a message names one of its topics or, for a personal topic, \
+        asks a personal question. A preference or instruction is brought in when the message names two of its distinct topics or one \
+        topic of more than one word: a single named word is not enough, so word each topic as specifically as its situation. Either \
+        is brought into that turn without competing on similarity, a bounded few a turn: one that does not fit is held back and \
+        mind.why says why. A message that only comes close to its words lets it compete like any memory. An agreement with no saved \
+        topics comes to mind when a message comes close to its own words. Saving the same text can add occasions up to the \
+        eight-topic cap. A save returns existing agreements with the supplied scope; nothing is retired without explicit supersedes or \
         corrects. Outside its scope it is not brought in automatically; explicit recall still finds it.
         """, maxItems: MemoryCommitArguments.topicLimit, maxItemLength: MemoryCommitArguments.topicCharacterLimit)
     static let doorFields = [

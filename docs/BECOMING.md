@@ -54,7 +54,8 @@ identity. Care provenance still uses the attested source's Trust. A damaged peer
 alias-dependent lines and care writes for speakers whose identity depends on the list. User
 and helper keys are independent of that list.
 For the capsule, `CognitiveSubstrate` selects a trait only when every supporting care is reachable.
-Among those it brings the one nearest the moment, provided its words are nearer the moment than the
-reachable cares are on average, and the first when none is; `mind.self.tendency` records the standing and the choice.
+Among those it brings the one nearest the moment, provided its words stand out for the moment among
+those traits and the reachable cares; when none does, the reading carries no trait, and
+`mind.self.tendency` records the standing and the choice, or that none was chosen.
 It looks up the relationship line separately by normalized speaker identity when that identity
 is available. The Personality face and `mind.inner_state` read the same resident self.

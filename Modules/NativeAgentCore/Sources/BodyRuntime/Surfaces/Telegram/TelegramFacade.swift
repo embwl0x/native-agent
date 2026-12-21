@@ -23,10 +23,8 @@ public final class TelegramFacade {
         return status.toolStatusEnvelope(now: Date())
     }
 
-    public nonisolated func load(manager: BackgroundLoopLifetimes = .shared,
-                                 routingSnapshot: ProviderRoutingSnapshot? = nil) async throws -> TelegramPresentationSnapshot {
-        var snapshot = try await loadStatus(manager: manager,
-                                            routingSnapshot: routingSnapshot)
+    public nonisolated func load(manager: BackgroundLoopLifetimes = .shared) async throws -> TelegramPresentationSnapshot {
+        var snapshot = try await loadStatus(manager: manager)
         let telegramDir = dataRoot.appendingPathComponent("telegram", isDirectory: true)
         let receiptsRead: TelegramDiagnosticFeedRead<TelegramReceipt> = await telegramDiagnosticFeed(
             path: telegramDir.appendingPathComponent("receipts.jsonl"),

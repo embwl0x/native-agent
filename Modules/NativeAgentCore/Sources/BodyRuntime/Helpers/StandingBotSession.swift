@@ -7,7 +7,7 @@ import MindCore
 import MacNerves
 import SenseCore
 import DeskCore
-// Blueprint: | `StandingBotSession.swift` | Helper admission, instructions, replay, tool receipts and reply settlement; a scheduled run's last good observation rides as private working memory, never saved |
+// Blueprint: | `StandingBotSession.swift` | Helper admission, steering-aware notebook access, private observations and reply settlement |
 
 struct StandingBotReplySaveFailure: Error {
     let underlying: any Error
@@ -61,12 +61,12 @@ extension TurnRunner {
                 runId: run, attachments: attachments, source: "bot", mechanicalRow: .botReceipt,
                 messageId: turn.rows.pinnedUserMessageID ?? UUID().uuidString, turn: turn)
         }
-        let (context, windowTokens, replacingUserID) = try await standingBotContext(bot, choice: choice, turn: turn,
+        let (context, windowTokens) = try await standingBotContext(bot, choice: choice, turn: turn,
             run: run, replacing: replacing, input: input, schemas: schemas, codec: codec, privateMemory: work.botOptions.lastObservation)
         let request = try ConversationPrefixSeeding.request(context, codec: codec)
         let seed = request.seed
         let layout = (system: request.system ?? "", segments: request.segments)
-        let requestPlan = try request.plan(runID: run, userMessageID: replacingUserID).encoded
+        try seed.requireReplay()
         let prefix = ConversationPrefixTelemetrySink()
         let work = work.with(\.prefixTelemetry, prefix)
         prefix.set(ConversationPrefixSeeding.telemetry(seed,
@@ -79,8 +79,8 @@ extension TurnRunner {
         modelCall.systemSegments = layout.segments
         modelCall.currentUserIndex = seed.currentUserIndex
         modelCall.sealedMessageCount = SessionHistoryMessages.sealedCount(seed.context)
-        modelCall.requestPlan = requestPlan
         modelCall.conversationRequest = true
+        modelCall.recordsSessionUsage = true
         modelCall.providerRecovery = ProviderRecovery()
         if presentsReply { modelCall.replyPresentation = .helper }
         modelCall.withinTurnReuse = true
@@ -108,7 +108,7 @@ extension TurnRunner {
     private func standingBotContext(
         _ bot: BotDefinition, choice: ProviderTurnChoice, turn: Turn, run: String, replacing: Bool,
         input: TurnAttachmentInput, schemas: [LLMToolSchema], codec: ToolCallCodec, privateMemory: String
-    ) async throws -> (context: TurnContext, windowTokens: Int, replacingUserID: String?) {
+    ) async throws -> (context: TurnContext, windowTokens: Int) {
         let historyRead = history.promptMessagesWithStats(
             transcript: try await history.transcriptBytes(forSessionId: bot.sessionID).bytes
         )
@@ -127,23 +127,24 @@ extension TurnRunner {
             cacheableOnly: false).first
         rows = SessionHistoryTail.select(rows,
             beforeQuestionID: replacing ? replacingUserID : nil, excludingRunID: replacing ? nil : run)
-        let historyBudget = try ContextBudgetPolicy.resolve(turn: turn, dataRoot: dataRoot)
+        let historyBudget = try ContextBudgetPolicy.resolve(turn: turn)
         guard let windowTokens = historyBudget.windowTokens else {
             throw ProviderRoutingError.configurationFailed("The helper model's default window is unavailable.")
         }
         var messages: [LLMMessage] = []
-        var historyRowCharacters: [String: Int] = [:]
+        var historyIdentities = Set<String>()
         var historySnapshot: SessionHistoryTail?
         var contextWindow = "0:"
         if let admitted = await SessionHistoryMessages.admission(
             messages: rows, dataRoot: dataRoot, historyLimit: historyLimit, budget: historyBudget) {
-            let projected = SessionHistoryMessages.project(admitted)
+            let tail = SessionHistoryTail(admitted)
+            let projected = tail.project(from: 0)
             messages = projected.messages
-            historyRowCharacters = projected.rowCharacters
-            historySnapshot = SessionHistoryTail(admitted, rowCharacters: projected.rowCharacters)
+            historyIdentities = projected.historyIdentities
+            historySnapshot = tail
             contextWindow = projected.contextWindow
         }
-        let system = try BotChatContract.instructions(for: bot)
+        let system = try BotChatContract.instructions(for: bot, canLearn: botNotebookWritable(turn: turn, surface: "bot"))
         guard let budget = turn.tokenBudget else { throw BotRunnerError.cannotRun("The helper's token allowance is unavailable.") }
         let runInstructions = try BotChatContract.runInstructions(budget)
         var contactThread = ""
@@ -157,8 +158,8 @@ extension TurnRunner {
                 return (line.role == "assistant" ? agentName : "You") + ": " + String(words.prefix(800))
             }
             if !said.isEmpty {
-                contactThread = "What has passed between you and \(agentName) so far, oldest first. \(agentName) sees only what you send"
-                    + " with agent.message; this run's own reply goes to whoever ran you, not to \(agentName):\n" + said.joined(separator: "\n\n")
+                contactThread = "Your direct messages with \(agentName), oldest first. These are separate from run reports.\n"
+                    + said.joined(separator: "\n\n")
             }
         }
         var context = TurnContext(surface: "bot", personaDocs: [:], personaFingerprint: "", recalled: [],
@@ -170,15 +171,13 @@ extension TurnRunner {
                 tools: nil)
         context.historyContextWindow = contextWindow
         context.privateWorkingMemory = privateMemory
-        context.historyRowCharacters = historyRowCharacters
-        context.historyReplaySpec = SessionReplaySpec(historyLimit: historyLimit,
-            excludedRunID: replacing ? nil : run,
-            replacementUserMessageID: replacing ? replacingUserID : nil)
+        context.historyIdentities = historyIdentities
+        context.historyReplaySpec = SessionReplaySpec(replacementUserMessageID: replacingUserID)
         context.historyReplaySpec?.historySnapshot = historySnapshot
         context.historyReplaySpec?.currentUser = currentUser
         context = try await fitSessionRequest(context, codec: codec, window: windowTokens, sessionId: bot.sessionID,
             surface: "bot", turn: turn)
-        return (context, windowTokens, replacingUserID)
+        return (context, windowTokens)
     }
 
     func dispatchStandingBotCall(_ call: ParsedToolCall, bot: BotDefinition, run: String, imageRound: LocalToolImage.Round,

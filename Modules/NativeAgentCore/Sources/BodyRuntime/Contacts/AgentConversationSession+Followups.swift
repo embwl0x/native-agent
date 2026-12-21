@@ -10,7 +10,7 @@ extension AgentConversationSession {
     static func queue(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, workspace: WorkspaceOperation,
         behind row: AgentConversationRecord, name: String, peer: AgentPeerContact?,
                               args: [String: JSONValue], expectsReply: JSONValue?, scope: String, surface: String, dataRoot: URL,
-                              continuingTurn: Turn?, perform: @escaping Dispatch) throws -> JSONValue? {
+                              continuingTurn: Turn?, resend: UserInitiatedSend.Resend?, perform: @escaping Dispatch) throws -> JSONValue? {
         guard let text = args["text"]?.nonblankString else { return nil }
         let store = AgentConversationStore(dataRoot: dataRoot)
         let transport = peer?.transport
@@ -18,7 +18,7 @@ extension AgentConversationSession {
         arguments["expects_reply"] = expectsReply
         guard let queued = try store.enqueue(id: row.id, scopeSessionID: scope, text: text,
                 byPerson: turn.userInitiatedSend?.matches(args) == true, turn: turn,
-                arguments: arguments, continuingTurn: continuingTurn, peer: peer,
+                arguments: arguments, continuingTurn: continuingTurn, peer: peer, resend: resend,
                 stillInFlight: { try inFlight($0, transport, dataRoot: dataRoot) }) else { return nil }
         let (saved, item) = queued
         let carried = args.filter { ["session_id", "__session_id"].contains($0.key) }
@@ -192,7 +192,8 @@ extension AgentConversationSession {
                 "effects": .string("none"), "exchange": .string(send),
                 "detail": .string("No message of yours to \(name) is held as \(send). Nothing was withdrawn.")])
         }
-        guard let row = rows.first(where: { $0.id == sent.row && $0.agent == agent }), row.scopeSessionID == scope else {
+        guard let row = rows.first(where: { $0.id == sent.row && $0.agent == agent }),
+              sent.byPerson != true || (sent.scope ?? row.scopeSessionID) == scope else {
             throw AgentConversationStore.Failure(
                 message: "The held message's conversation is unavailable in its original chat. Nothing was withdrawn.")
         }
@@ -202,7 +203,7 @@ extension AgentConversationSession {
         }
         guard AgentConversationStore.sameRoute(row.peerRouteFingerprint, peer) else {
             return attention(name, label: row.label,
-                "The contact's connection changed. Start a separate conversation explicitly; this conversation has been preserved.")
+                AgentConversationStore.routeChanged)
         }
         return try await withdraw(send, name: name, row: row.id, store: store)
     }
@@ -217,7 +218,8 @@ extension AgentConversationSession {
             : now.withdrawn != nil ? "It was already withdrawn; nothing waits on its answer."
             : "Your message to \(name) still waits on its answer: \(now.unreadable ?? "it could not be withdrawn"). Repair its record, then withdraw it again."
         return .object(["agent": .string(name), "status": .string(withdrew ? "ok" : now.owed ? "failed" : "no_change"), "stopped": .bool(false),
-            "withdrawn": .bool(withdrew), "exchange": .string(send), "detail": .string(detail)])
+            "withdrawn": .bool(withdrew), "effects": .string(withdrew ? "occurred" : "none"),
+            "exchange": .string(send), "detail": .string(detail)])
     }
 
     static func cancel(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, _ previous: AgentConversationRecord?, name: String,

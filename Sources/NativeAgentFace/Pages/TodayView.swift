@@ -28,11 +28,11 @@ struct TodayView: View {
     @State private var sheet: ActivitySection?
 
     var body: some View {
-        FacePageView(page: "today", isReading: true)
-            .sheet(item: $sheet) { section in
+        FacePageView(page: "today", readsAlways: true)
+            .pageSheet(item: $sheet) { section in
                 PageSheetHost(title: section.sheetTitle, onDone: { sheet = nil }) {
                     switch section {
-                    case .approvals, .inbox: FacePageView(page: "inbox")
+                    case .approvals, .inbox: FacePageView(page: "inbox", approvals: section == .approvals)
                     case .cognitionProposals: CognitionProposalsView()
                     case .memoryProposals: EmptyView()
                     }

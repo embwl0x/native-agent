@@ -6,11 +6,6 @@ public enum LoopRestartOutcome: Sendable, Equatable {
     case unknown(loopId: String)
     case unavailable(loopId: String, reason: String)
 
-    public var didRestart: Bool {
-        if case .restarted = self { return true }
-        return false
-    }
-
     public var loopId: String {
         switch self {
         case .restarted(let id), .requiresRelaunch(let id), .unknown(let id), .unavailable(let id, _):

@@ -5,7 +5,7 @@ import PersistenceCore
 import SenseCore
 import DeskCore
 import Synchronization
-// Blueprint: | `Turn+Contracts.swift` | `Turn` holds admission, execution, sinks and sticky message-decision call evidence; `TurnRows` owns rows |
+// Blueprint: | `Turn+Contracts.swift` | Turn admission, execution, sinks, message-decision evidence, rows and one live trust read per steering decision |
 
 package final class MessageDecisionCalls: Sendable {
     private let otherCallStarted = Atomic(false)
@@ -34,6 +34,9 @@ private enum SettingEvidencePart: TurnPart {
     static let unset: (@Sendable (String, JSONValue, JSONValue, String) async -> Bool?)? = nil
 }
 private enum PersonsAskPart: TurnPart { static let unset: (@Sendable () async -> String?)? = nil }
+private enum AttributionPart: TurnPart {
+    static let unset: (id: String, value: MessageAttribution)? = nil
+}
 private enum OriginPart: TurnPart { static let unset: ChatMessageOrigin? = nil }
 private enum RowsPart: TurnPart { static let unset = TurnRows() }
 private enum RuntimePart: TurnPart { static let unset: ChatTurnRuntimeContext.Active? = nil }
@@ -87,6 +90,13 @@ extension Turn {
         get { self[PersonsAskPart.self] }
         set { self[PersonsAskPart.self] = newValue }
     }
+    package var messageAttribution: MessageAttribution? {
+        get {
+            guard let entry = self[AttributionPart.self], entry.id == id else { return nil }
+            return entry.value
+        }
+        set { self[AttributionPart.self] = newValue.map { (id, $0) } }
+    }
     public var origin: ChatMessageOrigin? {
         get { self[OriginPart.self] }
         set { self[OriginPart.self] = newValue }
@@ -137,15 +147,26 @@ extension Turn {
         return stamp.filter { !named || !PeerDataTaint.standsForUnnamedPeer($0) }.sorted()
     }
     public var untrustedSteering: Bool {
-        guard !steeringStamp().isEmpty else { return false }
-        if peerSteering?.hasUntrustedSteering(dataRoot: dataRoot) == true { return true }
-        let carried = (origin?.peerSources ?? []) + (origin?.elevatedPeerSources ?? [])
-        let read = PeerDataTaint.readTrust(dataRoot, carried)
-        if carried.contains(where: { !read.ownerTrusts($0) }) { return true }
+        hasUntrustedSteering(requiringTrustedCaller: false)
+    }
+    package func hasUntrustedSteering(requiringTrustedCaller: Bool) -> Bool {
+        steeringDecision(requiringTrustedCaller: requiringTrustedCaller, stamp: []).untrusted
+    }
+    package var steeringAuthority: (trusted: [String], untrusted: Bool) {
+        steeringDecision(requiringTrustedCaller: false, stamp: steeringStamp())
+    }
+    private func steeringDecision(requiringTrustedCaller: Bool, stamp: [String]) -> (trusted: [String], untrusted: Bool) {
+        let sources = (peerSteering?.checkpointSources ?? []) + (origin?.peerSources ?? []) + (origin?.elevatedPeerSources ?? [])
         let surfaces = [origin?.surface, envelope?.surface].compactMap { $0 }
-        let agentCaller = [origin?.agent, envelope?.agent].contains { $0 != nil && $0 != "self" }
+        let checkCaller = requiringTrustedCaller || [origin?.agent, envelope?.agent].contains { $0 != nil && $0 != "self" }
             || originPrincipal.hasPrefix("agent:") || surfaces.contains { PeerTurnEffectPolicy.isPeerBridge(surface: $0) }
-        return agentCaller && !PeerDataTaint.trustedTurn(self)
+        guard checkCaller || !sources.isEmpty || !stamp.isEmpty else { return ([], false) }
+        let candidates = checkCaller ? PeerDataTaint.trustedTurnCandidates(self) : []
+        lazy var read = PeerDataTaint.readTrust(dataRoot, sources + candidates + stamp)
+        let trusted = stamp.isEmpty ? [] : stamp.filter(read.ownerTrusts)
+        let untrusted = sources.contains { !read.ownerTrusts($0) }
+            || (checkCaller && !PeerDataTaint.trustedCaller(candidates, trust: { read }))
+        return (trusted, untrusted)
     }
     public var notices: (@Sendable (String, String) async -> Void)? {
         get { self[NoticesPart.self] }

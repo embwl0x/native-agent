@@ -18,6 +18,7 @@ extension TurnRunner {
         turn: Turn
     ) async throws {
         let report = failure.flatMap { ProviderFailure.report($0) }
+        let unsent = (failure as? TurnEngineError)?.beforeWork
         let canDraft = report?.cause == .refused && report?.work == .nothingRan
             && outcomeContext?.providerId?.isEmpty == false
             && outcomeContext?.modelId.isEmpty == false
@@ -33,7 +34,7 @@ extension TurnRunner {
                     ? recovery
                     : "outcome unknown — inspect before retry. Some steps may have run.")
         } else {
-            content = report?.userDescription ?? "The reply could not be completed."
+            content = report?.userDescription ?? unsent ?? "The reply could not be completed."
         }
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
             return
@@ -58,7 +59,8 @@ extension TurnRunner {
             responseOutcomeStatus: "failed",
             providerRefusal: report?.cause == .refused,
             providerRefusalDraft: canDraft,
-            failureWork: (report?.work ?? .outcomeUnknown).rawValue,
+            failureWork: report?.work.rawValue
+                ?? (unsent == nil ? ProviderFailure.WorkState.outcomeUnknown.rawValue : ChatTurnFailure.notSentWork),
             mechanicalRow: .systemRow,
          turn: turn)
     }

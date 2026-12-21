@@ -8,8 +8,9 @@ import NativeAgentCore
 public enum OrganJudge {
     static let noteLimit = 200
 
-    public static func beat(_ organ: String, _ outcome: OrganPulse.Outcome, note: String, yield: Int? = nil, cadence: TimeInterval? = nil) {
-        OrganPulse.record(organ, outcome, note: String(note.prefix(noteLimit)), yield: yield, cadence: cadence)
+    public static func beat(_ organ: String, _ outcome: OrganPulse.Outcome, note: String, yield: Int? = nil,
+                            cadence: TimeInterval? = nil, progress: OrganPulse.Progress? = nil) {
+        OrganPulse.record(organ, outcome, note: String(note.prefix(noteLimit)), yield: yield, cadence: cadence, progress: progress)
     }
 
     public static func beatOff(_ organ: String, because reason: String) {
@@ -53,7 +54,7 @@ extension NativeCognitionRuntime {
 
     func beat(_ verb: MindClockVerb, _ result: MindClockResult) {
         guard !result.waits, let outcome = result.pulseOutcome else { return }
-        OrganJudge.beat(verb.organ, outcome, note: result.why, yield: result.yield)
+        OrganJudge.beat(verb.organ, outcome, note: result.why, yield: result.yield, progress: result.progress)
     }
 
     func clockOffReason(explicit: Bool) -> String? {

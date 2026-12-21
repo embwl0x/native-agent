@@ -9,7 +9,7 @@ public final class PersonAct: Sendable {
         case card(id: String)
         case word(quote: String)
     }
-    public enum Form: Hashable, Sendable { case call, folded, step(Int) }
+    public enum Form: Hashable, Sendable { case call, folded, body, step(Int) }
     public let by: By
     public let tool: String
     public let input: [String: JSONValue]
@@ -27,6 +27,12 @@ public final class PersonAct: Sendable {
 
     public static func sameAppCall(_ one: [String: JSONValue], _ other: [String: JSONValue]) -> Bool {
         action(one) == action(other) && (one["args"] ?? .object([:])) == (other["args"] ?? .object([:])) && one["actions"] == other["actions"]
+    }
+
+    public func admitsBody(tool: String, input: [String: JSONValue]) -> Bool {
+        guard case .card = by, tool == self.tool, tool != "app",
+              input.filter({ !$0.key.hasPrefix("__") }) == self.input.filter({ !$0.key.hasPrefix("__") }) else { return false }
+        return spend(.body)
     }
 
     public func isSpent(_ form: Form) -> Bool {

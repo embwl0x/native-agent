@@ -115,9 +115,21 @@ final class MobileTranscriptTextView: UITextView {
     }
 
     override func copy(_ sender: Any?) {
+        guard let controller, controller.hasPendingDocumentCommand else { copySelection(); return }
+        controller.withWholeDocument { [weak self] in self?.copySelection() }
+    }
+
+    private func copySelection() {
         guard let text = controller?.text(for: [selectedRange], markdown: false) else { return }
         UIPasteboard.general.string = text
     }
+
+    override func selectAll(_ sender: Any?) {
+        guard let controller else { super.selectAll(sender); return }
+        controller.withWholeDocument { [weak self] in self?.selectEverything() }
+    }
+
+    private func selectEverything() { super.selectAll(nil) }
 
     override func scrollRectToVisible(_ rect: CGRect, animated: Bool) {
         let before = contentOffset.y

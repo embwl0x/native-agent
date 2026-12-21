@@ -146,7 +146,7 @@ private struct SettingsDockCard: View {
             AppIconDragSource(bodyBundleURL: bodyBundleURL).frame(width: 52, height: 52)
             Text(line)
                 .font(ShellType.label)
-                .foregroundStyle(NativeAgentShell.text)
+                .foregroundStyle(ShellInk.text)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Close") { close() }

@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `AppActions+CanvasCraft.swift` | The canvas craft guide pane.show's guide carries: motion and drift, paint, curves, groups, the stretch line, text that fits its box or runs as a paragraph, an image item, the kit (its pieces, its list, progress, tile and hero blocks, numbers, freshness, loading), chart stacks, sectors and cells, and what makes a drawing and a chart look finished |
+// Blueprint: | `AppActions+CanvasCraft.swift` | The canvas craft guide pane.show's guide carries: motion and drift, paint, curves, groups, the stretch line, text that fits its box or runs as a paragraph, an image item, the kit (its pieces, its list, progress, tile and hero blocks, numbers, freshness, loading), chart stacks, sectors and cells, chart references, callouts, x ranges, uncertainty bands, picked inks, a highlighted series, small multiples and a linked cursor, the canvas's family colour words, and what makes a drawing and a chart look finished |
 
 extension AppActions {
     static let canvasCraft = """
@@ -63,12 +63,26 @@ extension AppActions {
         the section's leading edge in a wider one; a kit piece's x and y are canvas units; nothing read \
         smaller than 11, and words the user must read in primary or secondary, never tertiary; the number leads and its label is a \
         caption; the primary ink for the data (accent draws in it too: the house accent means only that I wait on the user), \
-        good, warn and bad only for state; spacing from kit.space on one left edge; glow only on \
+        good, warn and bad only for state; the family's own words draw a canvas in the same inks as the charts beside it: grid, \
+        rule and track for the faint lines, calm and attention beside bad for state, series1 to series12 for the palette's \
+        hues in order; spacing from kit.space on one left edge; glow only on \
         the one lit thing; mono for every number that changes; an id on everything that changes; a width on every text that could \
-        run long. A chart block takes grid? (false drops its faint gridlines), legend? (shown by default for several series, a sector or a cell grid), \
-        ticks?:{x?,y?} (about how many marks, 2 to 12; a numeric x spans the data and labels its last x) and marks: up to 6 references, {y,label?,tone?} a dashed line across, \
-        {from,to,label?,tone?} a band, {x,label?,tone?} a line up (a label sits on its own chip above a line across at its leading end, so no line crosses it), tone secondary (default), accent, good, warn or bad; one series \
-        draws in the primary ink, several (and a ring's parts) each in its own hue, none a status colour. Several bar or area series stack; stack:'grouped' sets bars side by side, stack:'normalized' draws \
+        run long. A chart block takes grid? (false drops its faint gridlines), legend? (true always shows the key beneath, false never; \
+        left out, several lines are named at their own ends and the key comes when any name would not fit), \
+        ticks?:{x?,y?} (2 to 12: a numeric x draws at most that many labels, and at most one per 56 points of width, its last x \
+        among them; a labelled x and the y ask for about that many) and marks: up to 6 references, {y,label?,tone?} a dashed line across, {from,to,label?,tone?} a band across, \
+        {x,label?,tone?} a line up, {span:[x1,x2],label?,tone?} a shaded x range (a period, an outage), {at:[x,y],label,tone?} a \
+        callout: a dot at that point with its words (a label sits on its own chip, so no line crosses it), tone secondary \
+        (default), accent, good, warn or bad. A point may be [x,y,low,high]: low to high is its uncertainty, drawn as a faint \
+        band of the series' ink around its line or points, broken where a point has none (or bind:{x?,y,low,high}, a row whose \
+        low lies above its high drawing none and named among the misses); not on bars, sectors, cells or stacked areas. One \
+        series draws in the primary ink, several (and a ring's parts) each in its own hue, none a status colour; a series' \
+        ink:1-12 picks its place in that palette (never a hex; not on a sector or cell chart), highlight:'<series name>' keeps \
+        that one in its hue and steps every other back to grey, each keeping its dash; multiples:true draws each series of a \
+        line or point chart as its own small chart, all on one y and x scale, each with the chart's lines, bands and ranges (no \
+        callout, ticks or legend; a bar or area chart takes none, since an older phone would stack them); link:'<word>' shares \
+        the pointer: it rests on the nearest x the chart holds, and every chart in the face naming the same link shows its \
+        values at that same x, or says it has none there. Several bar or area series stack; stack:'grouped' sets bars side by side, stack:'normalized' draws \
         shares of 100% (stack needs several series). mark:'sector' is parts of a whole: one series of up to 12 [label,value] \
         points, a ring with its total in the middle (y names it); mark:'cell' is a heat grid: each series a row named on the leading edge, each point a square cell \
         at its own x, shaded by its y from quiet to full in one hue; neither takes \

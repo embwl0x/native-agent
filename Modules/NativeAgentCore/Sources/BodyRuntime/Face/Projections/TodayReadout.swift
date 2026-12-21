@@ -59,7 +59,7 @@ public actor TodayReadout {
         self.engine = engine
         pending.insert(.all)
         let root = engine.dataRoot
-        let changes = await ForPerson.at(root).changes()
+        let changes = await ForPerson.at(root).changes(inboxOnly: true, emitInitial: false)
         inboxTask = Task { [weak self] in
             for await _ in changes {
                 guard !Task.isCancelled else { return }
@@ -119,7 +119,7 @@ public actor TodayReadout {
             (.feed(.trials), ["abilities/state.json"]),
             (.feed(.schedule), ["trust/policy.json", "mind/rhythm.json", "cognition/user_turn.json",
                                 "experiences/experiences.sqlite", "experiences/experiences.sqlite-wal"]),
-            (.feed(.dream), ["trust/policy.json", "dream_diary/"]),
+            (.feed(.dream), ["trust/policy.json", "memory/memory.sqlite", "memory/memory.sqlite-wal"]),
             (.feed(.intentions), ["desk/desk_ops.jsonl", "desk/desk_ops_base.json"]),
             (.index, ["chat/sessions.json"]),
             (.contacts, ["agents/peers.json"])

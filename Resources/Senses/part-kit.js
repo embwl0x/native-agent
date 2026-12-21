@@ -1,15 +1,39 @@
 (function install(roots, call, settings) {
     const {optionKeys, requestKeys, files, workspace, dataRoot, home, measurementSystem} = settings;
     function invoke(kind, id, args) {
-        const out = call("app_call", kind, id, JSON.stringify(args));
+        const sent = JSON.stringify(args);
+        const out = call("app_call", kind, id, sent);
         if (!out.ok) throw appError(id, out);
-        return out.value;
+        const value = out.value;
+        if (out.form && value !== null && typeof value === "object") {
+            const form = out.form;
+            const answer = out.form_value_in_result ? value.result : value;
+            form.value = form.covers === null ? answer : answer[form.covers];
+            Object.defineProperty(value, "form", {value: form});
+            if (form.next !== null) {
+                const action = out.more_action;
+                const given = JSON.parse(sent);
+                const options = given.length === 2 && given[0] !== null && typeof given[0] === "object" && !Array.isArray(given[0])
+                    ? given[1] : {};
+                const continuation = JSON.stringify([form.next, options]);
+                Object.defineProperty(value, "more", {value: () => invoke("action", action, JSON.parse(continuation))});
+            }
+        }
+        if (out.again && value !== null && typeof value === "object") {
+            const held = Array.isArray(value.calls) ? value : value.result;
+            for (const made of held && Array.isArray(held.calls) ? held.calls : []) {
+                if (made === null || typeof made !== "object" || typeof made.action !== "string") continue;
+                Object.defineProperty(made, "again", {value: changes => invoke("action", made.action, [Object.assign({}, made.args, changes)])});
+            }
+        }
+        return value;
     }
     function appError(id, out) {
         const e = new Error(out.detail);
         return Object.assign(e, {name: "AppError", reason: out.reason, code: out.failure_code || out.reason,
             action: id, stopped: out.stopped, scriptLine: out.line, callNumber: out.n, receipt: out.receipt,
-            try_instead: out.try_instead, effects: out.effects === undefined ? "none" : out.effects, call: out.call || id});
+            try_instead: out.try_instead, effects: out.effects === undefined ? "none" : out.effects, call: out.call || id},
+            out.answer === undefined ? {} : {answer: out.answer});
     }
     function door(id, args = {}) {
         if (id.startsWith("files.") && args.root !== undefined) {
@@ -81,6 +105,14 @@
         call: (id, ...given) => invoke("action", id, given),
         read: (...given) => invoke("read", "", given),
         find: words => invoke("find", "", [words]),
+        past: (action, n) => {
+            const answer = invoke("action", settings.pastAction, [{action: String(action), limit: n === undefined ? 1 : n}]);
+            const held = Array.isArray(answer.calls) ? answer : answer.result;
+            const calls = held && Array.isArray(held.calls) ? held.calls : [];
+            if (n !== undefined || calls.length) return n === undefined ? calls[0] : calls;
+            throw appError(settings.pastAction, {reason: "none_kept", stopped: false, effects: "none", line: call("source_line", null),
+                detail: ("No landed call of " + String(action) + " is kept as a value. " + ((held && held.why) || "")).trim()});
+        },
         log: (...parts) => call("script_log", parts.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" "))
     });
     if (settings.strict) Object.assign(verbs, {
@@ -736,12 +768,56 @@
         Object.defineProperty(globalThis, "verbs", {value: undefined, writable: true, configurable: true});
     }
     if (settings.turn) {
-        Object.defineProperty(globalThis, "turn", {value: Object.freeze(["persona", "pins", "recall", "context", "body"]
+        function roundDigest(calls) {
+          var text = JSON.stringify(calls.map(function (call) { return [call.name, call.input]; }), function (_, value) {
+            if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+            return Object.fromEntries(Object.keys(value).sort().map(function (key) { return [key, value[key]]; }));
+          });
+          var hash = 2166136261;
+          for (var i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+          return (hash >>> 0).toString(16);
+        }
+        Object.defineProperty(globalThis, "turn", {value: Object.freeze(["persona", "pins", "recall", "context", "body", "notebook"]
           .reduce(function (t, name) { t[name] = function () { return invoke("turn", name, []); }; return t; }, {}))});
         Object.defineProperty(globalThis, "run", {value: function (input) {
           if (input.weigh) return typeof weigh === "function" ? {worth: weigh(input.weigh.happening, input.weigh.felt)} : {grown: false};
           if (input.hear) return typeof hear === "function" ? {heard: hear(input.hear.happening, input.hear.felt)} : {grown: false};
-          return step(input.state, input.event); }});
+          var held = input.state && input.state.nerves ? JSON.parse(JSON.stringify(input.state.nerves)) : {};
+          var active = typeof nerves === "object" && nerves;
+          var holds = held.holds, words = input.roundHold;
+          var digest = (active || words) && input.event.type === "model" && input.event.calls.length
+            ? roundDigest(input.event.calls) : null;
+          var out = step(input.state, input.event);
+          if (!out || !out.state || !Array.isArray(out.do)) return out && typeof out === "object" ? Object.assign({}, out, {roundHold: undefined}) : out;
+          if (!active && !holds && !words) return Object.assign({}, out, {roundHold: undefined});
+          var seen = held.seen || {}, say = held.say || [], set = {}, before = [];
+          Object.keys(active || {}).forEach(function (name) {
+            if (typeof nerves[name] !== "function") return;
+            var felt;
+            try {
+              felt = JSON.parse(JSON.stringify(nerves[name](seen[name] === undefined ? null : seen[name], input.event) || {}));
+            } catch (fault) {
+              throw new Error("Your nerve " + name + " threw on a " + input.event.type + " event: " + String(fault && fault.message || fault).slice(0, 300));
+            }
+            if (felt.seen !== undefined) seen[name] = felt.seen;
+            if (felt.notebook && typeof felt.notebook === "object") Object.assign(set, felt.notebook);
+            if (typeof felt.note === "string" && felt.note) say.push(felt.note);
+            if (typeof felt.before === "string" && felt.before.trim()) before.push(felt.before);
+          });
+          var todo = out.do.slice();
+          if (digest && (!holds || !holds.includes(digest))) {
+            if (words === undefined && before.length) words = before.join("\n\n");
+            if (words) holds = (holds || []).concat(digest).slice(-32);
+          }
+          var call = todo.findIndex(function (effect) { return effect && effect.effect === "model.call"; });
+          if (say.length && call >= 0) {
+            todo[call] = Object.assign({}, todo[call], {note: (todo[call].note ? [todo[call].note] : []).concat(say).join("\n\n")});
+            say = [];
+          }
+          if (Object.keys(set).length) todo.unshift({effect: "notebook", set: set});
+          var nerveState = {seen: seen, say: say};
+          if (holds) nerveState.holds = holds;
+          return Object.assign({}, out, {state: Object.assign({}, out.state, {nerves: nerveState}), do: todo, roundHold: words || undefined}); }});
     }
     let update;
     if (settings.input !== undefined) {

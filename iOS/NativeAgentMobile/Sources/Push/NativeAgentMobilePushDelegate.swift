@@ -12,7 +12,9 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
         NSLog("[NativeAgentMobile] APNS token registered suffix=%@", String(token.suffix(8)))
         Task { @MainActor in
             guard let apnsEnvironment = await Task.detached(operation: { NativeAgentAPNSEnvironmentResolver.current() }).value else {
-                iCloudSyncEngine.shared.syncError = "The signed APNS environment could not be read. Install the current signed iPhone app."
+                iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
+                    "I couldn't set up direct wakes from your Mac on this iPhone. Install the current signed NativeAgent to set them up.",
+                    cause: "The signed APNS environment could not be read. Install the current signed iPhone app.")
                 return
             }
             let environment = apnsEnvironment.rawValue
@@ -48,7 +50,9 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
                 try await Task.detached { try NativeAgentPushTokenSyncCache().markSynced(fingerprint) }.value
                 NSLog("[NativeAgentMobile] APNS token synced to Mac")
             } catch {
-                iCloudSyncEngine.shared.syncError = "APNS token sync: \(error.localizedDescription)"
+                iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
+                    "I couldn't finish setting up direct wakes from your Mac. Diagnostics on this iPhone has the cause.",
+                    cause: "APNS token sync: \(error.localizedDescription)")
                 NSLog("[NativeAgentMobile] APNS token sync failed: %@", error.localizedDescription)
             }
         }
@@ -60,7 +64,11 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
     ) {
         NSLog("[NativeAgentMobile] APNS registration failed: %@", error.localizedDescription)
         let detail = error.localizedDescription
-        Task { @MainActor in iCloudSyncEngine.shared.syncError = "APNS registration failed: \(detail)" }
+        Task { @MainActor in
+            iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
+                "This iPhone couldn't register for direct wakes from your Mac. Diagnostics on this iPhone has the cause.",
+                cause: "APNS registration failed: \(detail)")
+        }
     }
 
     func application(

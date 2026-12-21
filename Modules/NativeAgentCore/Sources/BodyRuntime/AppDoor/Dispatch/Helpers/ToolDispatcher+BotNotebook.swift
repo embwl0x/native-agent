@@ -2,7 +2,7 @@ import Foundation
 import MindCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolDispatcher+BotNotebook.swift` | A helper at work keeps its own notes; the agent writes or clears a helper's; a steered turn writes none |
+// Blueprint: | `ToolDispatcher+BotNotebook.swift` | Determine notebook writing access for helper instructions and check it again when writing |
 
 extension ToolDispatcher {
     func standingBotLearn(turn: Turn, surface: String, args: BotLearnArgs, definitions: BotDefinitionStore,
@@ -42,9 +42,13 @@ func botNotebookEdit(_ settings: BotSettingsFields, turn: Turn, surface: String)
     return .keep(note, run: turn.run, conversation: turn.session)
 }
 
-func botNotebookUnsteered(turn: Turn, surface: String) throws {
+func botNotebookWritable(turn: Turn, surface: String) -> Bool {
     let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-    guard steer.sources.isEmpty, steer.elevated.isEmpty else {
+    return steer.sources.isEmpty && steer.elevated.isEmpty
+}
+
+func botNotebookUnsteered(turn: Turn, surface: String) throws {
+    guard botNotebookWritable(turn: turn, surface: surface) else {
         throw ToolFailureError("""
             Nothing was kept: this turn carries another agent's steering, and a helper's notebook keeps only what came from work no other \
             agent steered. Try again from a conversation no other agent is steering.

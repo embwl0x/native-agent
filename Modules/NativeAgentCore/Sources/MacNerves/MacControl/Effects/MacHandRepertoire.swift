@@ -7,7 +7,7 @@ import ApplicationServices
 import AppKit
 import Carbon
 
-// Blueprint: | `MacHandRepertoire.swift` | `MacHandRepertoire`: Bounded gestures with interpolated drags, balanced holds and residual releases |
+// Blueprint: | `MacHandRepertoire.swift` | `MacHandRepertoire`: Bounded gestures, the pointer's minimum-jerk reach and drags, balanced holds and residual releases; a chord presses its modifier keys around its key, as a person does |
 
 
 public enum MacHandStep: Sendable, Equatable {
@@ -54,6 +54,35 @@ public enum MacHandRepertoire {
 
     public static func move(to point: CGPoint, button: MacMouseButton = .left) -> [MacHandStep] {
         [.mouse(MacMouseEvent(phase: .move, button: button, x: point.x, y: point.y))]
+    }
+
+    public static func reach(from start: CGPoint, to end: CGPoint) -> (points: [CGPoint], interval: Duration) {
+        let dx = Double(end.x - start.x), dy = Double(end.y - start.y)
+        let distance = (dx * dx + dy * dy).squareRoot()
+        let milliseconds = reachMilliseconds(distance)
+        guard milliseconds > 0 else { return ([], .zero) }
+        let count = min(32, Int((Double(milliseconds) / 8).rounded(.up)))
+        let bow = (dx >= 0 ? -0.03 : 0.03) * distance
+        let points = (1..<count).map { index in
+            let along = minimumJerk(Double(index) / Double(count))
+            let lift = bow * sin(Double.pi * along)
+            return CGPoint(x: Double(start.x) + dx * along - dy / distance * lift,
+                           y: Double(start.y) + dy * along + dx / distance * lift)
+        }
+        return (points + [end], .microseconds(milliseconds * 1_000 / count))
+    }
+
+    public static func reachMilliseconds(from start: CGPoint, to end: CGPoint) -> Int {
+        reachMilliseconds(hypot(Double(end.x - start.x), Double(end.y - start.y)))
+    }
+
+    private static func reachMilliseconds(_ distance: Double) -> Int {
+        guard distance >= 6 else { return 0 }
+        return Int(min(260, max(70, 70 + 55 * log2(1 + distance / 60))).rounded())
+    }
+
+    private static func minimumJerk(_ t: Double) -> Double {
+        t * t * t * (10 - 15 * t + 6 * t * t)
     }
 
     public static func hover(at point: CGPoint, dwellMs: Int) -> [MacHandStep] {
@@ -137,7 +166,7 @@ public enum MacHandRepertoire {
                 let delay = travel * (moveIndex + 1) / moveCount - travel * moveIndex / moveCount
                 if delay > 0 { plan.append(.wait(.milliseconds(delay))) }
                 moveIndex += 1
-                let progress = Double(step) / Double(perSegment)
+                let progress = minimumJerk(Double(step) / Double(perSegment))
                 plan.append(.mouse(MacMouseEvent(
                     phase: .drag,
                     button: button,
@@ -173,10 +202,10 @@ public enum MacHandRepertoire {
     }
 
     public static func chord(_ chord: MacKeyChord) -> [MacHandStep] {
-        [
-            .key(MacKeyEvent(keyCode: chord.keyCode, down: true, modifiers: chord.modifiers)),
-            .key(MacKeyEvent(keyCode: chord.keyCode, down: false, modifiers: chord.modifiers)),
-        ]
+        hold(modifiers: chord.modifiers, whileDoing: [
+            .key(MacKeyEvent(keyCode: chord.keyCode, down: true, modifiers: [])),
+            .key(MacKeyEvent(keyCode: chord.keyCode, down: false, modifiers: [])),
+        ])
     }
 
     public static func hold(

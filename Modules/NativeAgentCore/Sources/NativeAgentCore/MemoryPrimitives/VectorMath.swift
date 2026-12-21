@@ -1,7 +1,7 @@
 import Accelerate
 import Foundation
 
-// Blueprint: | `VectorMath.swift` | `requireUsable`, `cosine`, `standout`, `chanceBar`: vector gates and attention thresholds |
+// Blueprint: | `VectorMath.swift` | Vector gates and attention thresholds. `CosineQuery` prepares one query for comparisons across a set of candidates |
 
 public enum VectorMath {
     public struct UnusableVector: Error, LocalizedError {
@@ -18,15 +18,33 @@ public enum VectorMath {
         }
     }
 
+    package struct CosineQuery: Sendable {
+        private let values: [Double]
+        private let norm: Double
+
+        package init(_ vector: [Float]?) {
+            guard let vector, !vector.isEmpty else {
+                values = []
+                norm = 0
+                return
+            }
+            values = vDSP.floatToDouble(vector)
+            norm = vDSP.sumOfSquares(values).squareRoot()
+        }
+
+        package func score(_ candidate: [Float]?) -> Double {
+            guard norm > 0, norm.isFinite, let candidate, candidate.count == values.count else { return 0 }
+            let right = vDSP.floatToDouble(candidate)
+            let squared = vDSP.sumOfSquares(right)
+            guard squared > 0, squared.isFinite else { return 0 }
+            let value = vDSP.dot(values, right) / (norm * squared.squareRoot())
+            return value.isFinite ? value : 0
+        }
+    }
+
     public static func cosine(_ a: [Float]?, _ b: [Float]?) -> Double {
-        guard let a, let b, !a.isEmpty, a.count == b.count else { return 0 }
-        let left = vDSP.floatToDouble(a)
-        let right = vDSP.floatToDouble(b)
-        let normA = vDSP.sumOfSquares(left)
-        let normB = vDSP.sumOfSquares(right)
-        guard normA > 0, normB > 0 else { return 0 }
-        let value = vDSP.dot(left, right) / (normA.squareRoot() * normB.squareRoot())
-        return value.isFinite ? value : 0
+        guard let a, let b, a.count == b.count else { return 0 }
+        return CosineQuery(a).score(b)
     }
 
     public static func standout(_ values: [Double]) -> [Double?] {

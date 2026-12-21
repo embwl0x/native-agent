@@ -38,7 +38,7 @@ enum OrganismProspectiveAffect {
         read.missShadow = violationShadow(ledger, at: now)
         for p in ledger.predictions.values where p.status == .pending && carriesFeeling(p.kind) {
             read.hasPending = true
-            let contribution = predictionBracingContribution(p, ledger: ledger, at: now)
+            let contribution = predictionBracingContribution(p, ledger: ledger, at: now, readingReplyWindow: true)
             read.bracing += contribution.bracing
             read.lookingForward += contribution.lookingForward
             let horizon = horizonContribution(p, at: now)
@@ -82,20 +82,27 @@ enum OrganismProspectiveAffect {
     static func predictionBracingContribution(
         _ p: OrganismPrediction,
         ledger: OrganismPredictionLedger,
-        at now: Date
+        at now: Date,
+        readingReplyWindow: Bool = false
     ) -> (bracing: Double, lookingForward: Double) {
         guard p.horizon == nil else { return (0, 0) }
         let untilDue = p.dueAt.timeIntervalSince(now)
         let nearness = untilDue <= 0
             ? 1.0
             : max(0, 1 - untilDue / anticipationWindow)
-        guard nearness > 0 else { return (0, 0) }
         let pathConfidence = pathConfidence(for: p.kind, in: ledger.bodyConfidence)
         let expectation = 0.5 * pathConfidence + 0.5 * p.confidence
         if expectation < 0.5 {
             return (nearness * (0.5 - expectation) * 2 * (0.6 + 0.4 * p.uncertainty), 0)
         }
-        return (0, nearness * (expectation - 0.5) * 2 * 0.6)
+        let anticipation: Double
+        if readingReplyWindow, p.kind == .semanticExpectation, p.semanticScope?.isUsable == true {
+            let age = now.timeIntervalSince(p.createdAt)
+            anticipation = (0...CognitiveSubstrate.pendingCompletionMaxAge).contains(age) ? 1 : 0
+        } else {
+            anticipation = nearness
+        }
+        return (0, anticipation * (expectation - 0.5) * 2 * 0.6)
     }
 
     static func violationShadow(_ ledger: OrganismPredictionLedger, at now: Date) -> Double {

@@ -11,25 +11,4 @@ extension SimpleViewMode {
         }
         return simple
     }
-
-    public static func resolved(_ raw: String) -> String {
-        current
-    }
-
-    public static var readFailure: String? {
-        do { _ = try checkedCurrent(); return nil }
-        catch { return error.localizedDescription }
-    }
-
-    public static var current: String {
-        do { return try checkedCurrent() }
-        catch { return "unavailable" }
-    }
-
-    public static var isShowing: Bool { current == simple }
-
-    public static func settle(_ defaults: UserDefaults = .standard) {
-        guard defaults.object(forKey: key) == nil else { return }
-        defaults.set(simple, forKey: key)
-    }
 }

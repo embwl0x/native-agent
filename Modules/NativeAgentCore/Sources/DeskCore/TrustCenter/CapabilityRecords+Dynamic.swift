@@ -83,27 +83,11 @@ public func capabilityRecordsFull(
     var records: [[String: JSONValue]] = []
 
     for fs in featureSurfaceRecords(nowISO: nowISO) {
-        if case .object(let record) = fs.contextLookupJSON() { records.append(record) }
-    }
-
-    let skills = try InstalledSkillInventory.entries(dataRoot: dataRoot)
-    for skill in skills {
-        var rec: [String: JSONValue] = [:]
-        let sid = skill.id
-        rec["id"] = .string("skill:\(sid)")
-        rec["sourceId"] = .string(sid)
-        rec["name"] = .string(promptSafeCapabilityText(skill.name))
-        rec["kind"] = .string("skill")
-        rec["status"] = skill.status.map(JSONValue.string) ?? .null
-        rec["description"] = .string(promptSafeCapabilityText(skill.description))
-        rec["triggers"] = .array(skill.triggers.map(JSONValue.string))
-        rec["permissions"] = .array([])
-        rec["riskClass"] = .string("routine")
-        rec["autoload"] = .bool(false)
-        rec["useCount"] = skill.useCount.map { .int(Int64($0)) } ?? .null
-        rec["lastUsedAt"] = skill.lastUsedAt.map(JSONValue.string) ?? .null
-        rec["updatedAt"] = skill.updatedAt.map(JSONValue.string) ?? .null
-        records.append(rec)
+        if case .object(var record) = fs.contextLookupJSON() {
+            record["userTitle"] = .string(fs.userTitle)
+            record["userLine"] = .string(fs.userLine)
+            records.append(record)
+        }
     }
 
     let tools = try await listTools(dataRoot: dataRoot)
@@ -145,6 +129,8 @@ public func capabilityRecordsFull(
         }
         rec["status"] = .string(status)
         rec["description"] = action.description.map { .string(promptSafeCapabilityText($0, limit: 500)) } ?? .null
+        rec["userTitle"] = .string(action.userTitle)
+        rec["userLine"] = .string(action.userLine)
         rec["triggers"] = .array(([action.id, action.connectorId] + [action.category].compactMap { $0 }).map(JSONValue.string))
         rec["permissions"] = action.risk.isEmpty ? .null : .array([.string(action.risk)])
         rec["riskClass"] = action.risk.isEmpty ? .null : .string(action.risk)

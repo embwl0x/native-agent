@@ -1,6 +1,7 @@
 import CoreFoundation
 import Foundation
 import Synchronization
+import os
 import Dispatch
 import NativeAgentCore
 import ApplicationServices
@@ -33,8 +34,9 @@ extension SystemMacAXActSource {
             guard context.driver?.allowsEmission(context: context) == true else { return nil }
             do { try SystemMacAXElementSource.ensureRenderer(element, refresh: true, context: context) }
             catch { setRaiseDiagnostic(error.localizedDescription); return nil }
-            guard context.driver?.allowsEmission(context: context) == true else { return nil }
+            guard context.driver?.allowsForeground(context: context) == true else { return nil }
             return performAXAction(element, action: kAXRaiseAction, pid: window.identity.pid)
+                .map { recordMutationStatus($0, pid: window.identity.pid, turn: nil, context: context) }
         }
         guard let raiseStatus else { return .invalidTarget }
 
@@ -42,7 +44,7 @@ extension SystemMacAXActSource {
         if activation.status != .unverified { return activation }
         if context.restoring != nil, raiseStatus != .success {
             return MacAXActOutcome(status: .unverified, emissionAttempted: true,
-                cause: "App activation was requested. AXRaise returned error \(raiseStatus.rawValue) for the prior window.",
+                cause: (activation.cause ?? "App activation was requested.") + " AXRaise returned error \(raiseStatus.rawValue) for the prior window.",
                 nativeCode: Int(raiseStatus.rawValue))
         }
 
@@ -86,7 +88,7 @@ extension SystemMacAXActSource {
                                     context: MacOperationContext) async -> MacAXActOutcome {
         if signals != nil, isFrontAndFocused(app: app, window: window, context: context) { return .performed }
         let refusal: MacAXActOutcome? = MacAXExecutionLane.sync {
-            guard context.driver?.allowsEmission(context: context) == true else {
+            guard context.driver?.allowsForeground(context: context, afterRaise: window != nil) == true else {
                 return MacAXActOutcome(status: .failed, emissionAttempted: window != nil,
                     cause: "Driver authority ended before the activation request was made.")
             }
@@ -107,26 +109,40 @@ extension SystemMacAXActSource {
             guard let url = app.bundleURL else {
                 return MacAXActOutcome(status: .failed, emissionAttempted: false, cause: "The app has no bundle for the workspace to bring forward.")
             }
-            let (completion, report) = AsyncStream<MacAXActOutcome>.makeStream()
+            let completion = ContinuationOnce<MacAXActOutcome?>()
+            let budget = context.restoring == nil ? nil : context.waitBudget.capped(seconds: 3)
+            let submitted = OSAllocatedUnfairLock(initialState: false)
             DispatchQueue.main.async {
+                guard completion.isPending else { return }
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = true
                 configuration.addsToRecentItems = false
-                guard context.driver?.allowsEmission(context: context) == true else {
-                    report.yield(.init(status: .failed, emissionAttempted: true, cause: "Driver authority ended before Workspace activation."))
-                    report.finish()
+                guard context.driver?.allowsForeground(context: context, afterRaise: true) == true else {
+                    completion.resume(.init(status: .failed, emissionAttempted: true, cause: "Driver authority ended before Workspace activation."))
                     return
                 }
-                NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
-                    if let error { report.yield(.init(status: .failed, emissionAttempted: true, cause: error.localizedDescription)) }
-                    report.finish()
+                if let budget {
+                    guard submitted.withLock({ sent in
+                        sent = completion.isPending && !budget.expired
+                        return sent
+                    }) else { return }
+                }
+                NSWorkspace.shared.openApplication(at: url, configuration: configuration) { opened, error in
+                    if let opened, error == nil { context.driver?.noteDelivered(to: opened.processIdentifier) }
+                    completion.resume(error.map { .init(status: .failed, emissionAttempted: true, cause: $0.localizedDescription) })
                 }
             }
-            if context.restoring != nil {
-                for await failure in completion {
-                    setRaiseDiagnostic(failure.cause)
-                    return failure
+            if let budget {
+                let reply = await completion.wait(budget: budget, cancellingWith: .init(status: .unverified, emissionAttempted: true,
+                    cause: "Workspace did not answer the restore request for \(url.lastPathComponent) before the wait ended."))
+                if let reply, reply.status == .failed { setRaiseDiagnostic(reply.cause); return reply }
+                guard submitted.withLock({ $0 }) else {
+                    let cause = "AXRaise was attempted. The restore wait ended before requesting activation of \(url.lastPathComponent)."
+                    setRaiseDiagnostic(cause)
+                    return MacAXActOutcome(status: .failed, emissionAttempted: true, cause: cause)
                 }
+                if let reply { setRaiseDiagnostic(reply.cause); return reply }
+                return MacAXActOutcome(status: .unverified, emissionAttempted: true)
             }
         }
         if let signals, awaitFrontAndFocused(app: app, window: window, signals: signals, context: context) { return .performed }
@@ -188,10 +204,12 @@ extension SystemMacAXActSource {
 
     private func awaitFrontAndFocused(app: NSRunningApplication, window: MacAXWindowRef?, signals: MacWindowActivationSignals,
                                       context: MacOperationContext) -> Bool {
-        while !Task.isCancelled, !context.expired {
+        let budget = context.waitBudget.capped(seconds: 3)
+        while !Task.isCancelled, !budget.expired {
             if isFrontAndFocused(app: app, window: window, context: context) { return true }
             let moving = Self.spaceTransitionCovers(window)
-            if signals.wake.wait(timeout: DispatchTime.now() + (moving ? 1.0 : 0.3)) == .timedOut, !moving { break }
+            let remaining = max(0, budget.wallDate?.timeIntervalSinceNow ?? 0)
+            if signals.wake.wait(timeout: .now() + min(remaining, moving ? 1.0 : 0.3)) == .timedOut, !moving { break }
         }
         return !Task.isCancelled && !context.expired && isFrontAndFocused(app: app, window: window, context: context)
     }

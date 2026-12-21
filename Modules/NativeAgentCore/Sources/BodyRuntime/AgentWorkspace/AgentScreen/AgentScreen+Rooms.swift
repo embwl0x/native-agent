@@ -37,7 +37,7 @@ extension AgentScreen {
             return await chatRoom(workspace: workspace, id, title: title, dataRoot: dataRoot, person: person, scope: scope, issue: issue, value: value,
                 now: now)
         case .area("ongoing"):
-            return await deskRoom(workspace: workspace, dataRoot: dataRoot, person: person, now: now)
+            return await ongoing(workspace: workspace.preview(), dataRoot: dataRoot, scope: scope)
         case .area("computer"):
             return await macRoom(bodyField: workspace.bodyField, dataRoot: dataRoot, person: person, now: now)
         case .area("helpers"):

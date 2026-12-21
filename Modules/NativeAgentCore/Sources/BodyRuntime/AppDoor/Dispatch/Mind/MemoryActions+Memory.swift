@@ -45,7 +45,8 @@ extension MemoryActions {
                     Save a fact, decision or preference for later recall. Put the current decision first with its qualifications, then incident \
                     history. For a changed operating agreement, recall existing rules and name replaced ids in supersedes. A preference, \
                     instruction or correction names in context_topics when it applies, so it is brought in when that situation recurs (a bounded \
-                    few a turn); it grants no authority. Without context_topics it comes to mind only when a message comes close to its own words. \
+                    few a turn; a preference or instruction needs two distinct named topics or a named topic of several words, and a message \
+                    close to its words only lets it compete); it grants no authority. An agreement with no saved topics comes to mind when a message comes close to its own words. \
                     An agreement that replaces others with the same disclosure takes their context_topics, and any replacement their plan date, unless it names its own. text is the thing itself: omit metadata preambles, but keep dates that are part of the fact or \
                     decision. Save one telling with provenance and provenance_by, or use roots to keep each peer's contribution separately. \
                     Saving the same words in the same disclosure scope with matching validity adds provenance, including for explicitly dated past facts. \
@@ -83,9 +84,9 @@ extension MemoryActions {
             ),
             ActionDescriptor(ForgetMemoryArgs.self, name: "forget_memory",
                 run: { context, input in
-                    try await context.client.impl_forget_memory(input: input)
+                    try await context.client.impl_forget_memory(input: input, surface: context.surface)
                 }, toolClass: .write, capabilities: [.memoryWrite, .toolCall],
-                description: "Forget a memory and its case or spacing variants. Hide matching proposals from review and history, and refuse restaging."
+                description: "Forget a memory and its case or spacing variants. Hide matching proposals and refuse restaging. For a learned presentation, clear its evidence and behavior together."
             ),
         ]
     }()

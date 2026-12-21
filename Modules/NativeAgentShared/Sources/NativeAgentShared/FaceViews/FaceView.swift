@@ -1,7 +1,7 @@
 import SwiftUI
 import Accessibility
 import Foundation
-// Blueprint: | `FaceView.swift` | Shared page renderer, adaptive sections, the face's columns and folded runs on the door's one section gap (across and down alike as seen), and keyboard row navigation; a line with no title above it is a small caption |
+// Blueprint: | `FaceView.swift` | Shared page renderer, adaptive sections, the face's columns and folded runs on the door's one section gap (across and down alike as seen), the face's one shared chart cursor (`FaceChartLinks`) handed to its charts, its sections drawn once per posted value (`FaceDrawing`, by equal sections; a paged collection drawn from what the session holds), the page's drawing (its drawn sections and its controls' widths, a control's width let go when its row no longer holds one) held by the page's sessions across visits so a page shown again reuses what it drew, the width its sessions last measured (`FaceColumn`) the one a page starts from, columns measured once per width, and keyboard row navigation over the rows drawn (a tool strip's hidden rows skipped; where the scroll that holds the page reveals a row by its item (`faceScroll`), a move or a moved selection to a row not built yet asks it to reveal the row and holds the focus in the session until the row is built); the page's own title and line on the door's page type, a line with no title above it in the door's detail type; in a list it is the list's own rows, its title, filter and sections handed to the list with nothing around them (no scroll reader, no stack), so the list lays out and scrolls each row |
 
 public struct FaceView: View {
     public let face: PartFace
@@ -17,9 +17,13 @@ public struct FaceView: View {
     private let retainedSession: FacePageSession?
     private var session: FacePageSession { retainedSession ?? localSession }
     @State private var viewer = UUID()
+    @State private var chartLinks = FaceChartLinks()
     @FocusState private var focus: FaceFocus?
+    @State private var stripHidden: Set<FaceItemID> = []
     @Environment(\.faceListWidth) private var listWidth
+    @Environment(\.faceScroll) private var scroll
     private var inList: Bool { listWidth != nil }
+    private var drawing: FaceDrawing { session.drawing }
     @Environment(\.faceHoldsDocuments) private var holdsDocuments
     @Environment(\.faceStyle) private var style
 
@@ -57,12 +61,16 @@ public struct FaceView: View {
 
     static func drawnID(_ section: PartFace.Section, scope: String) -> String { scope + ":" + section.id }
 
+    static func shown(_ section: PartFace.Section, as source: PartFace.Section, scope: String) -> PartFace.Section? {
+        var drawn = section.drawn(on: door)
+        drawn.id = drawnID(source, scope: scope)
+        return drawn.block != nil || !drawn.rows.isEmpty || drawn.more != nil || drawn.footer?.isEmpty == false ? drawn : nil
+    }
+
     private func shown(_ sections: [PartFace.Section], scope: String) -> [PartFace.Section] {
-        sections.map { section in
-            var drawn = session.collections.section(section).drawn(on: Self.door)
-            drawn.id = Self.drawnID(section, scope: scope)
-            return drawn
-        }.filter { $0.block != nil || !$0.rows.isEmpty || $0.more != nil || $0.footer?.isEmpty == false }
+        zip(sections, drawing.drawn(sections, scope: scope)).compactMap { section, drawn in
+            section.more == nil ? drawn : Self.shown(session.collections.section(section), as: section, scope: scope)
+        }
     }
 
     private var sections: [PartFace.Section] {
@@ -106,7 +114,7 @@ public struct FaceView: View {
         sections.flatMap { section in
             if section.block != nil { return [FaceItemID]() }
             if section.folded == true && !session[open: .section(section.id)] { return [FaceItemID]() }
-            return session.visibleRows(filtered(section)).map { FaceItemID(section: section.id, row: $0.row.id) }
+            return session.visibleRows(filtered(section)).map { FaceItemID(section: section.id, row: $0.row.id) }.filter { !stripHidden.contains($0) }
         }
     }
 
@@ -130,9 +138,13 @@ public struct FaceView: View {
 
     public var body: some View {
         #if os(macOS)
-        ScrollViewReader { reader in
-            pageContent.onChange(of: focus) { _, next in
-                if let item = next?.item { reader.scrollTo(item) }
+        if inList { pageContent }
+        else {
+            ScrollViewReader { reader in
+                pageContent.onChange(of: focus) { _, next in
+                    guard let item = next?.item else { return }
+                    if let scroll { scroll(item) } else { reader.scrollTo(item) }
+                }
             }
         }
         #else
@@ -160,10 +172,12 @@ public struct FaceView: View {
                 VStack(alignment: .leading, spacing: style.stackGap) {
                     contents(levers: shownLevers, keyed: shownKeyed, face: shownFace, sources: sources)
                 }
-                    .modifier(FaceWidth())
+                    .modifier(FaceWidth(held: session))
                     .modifier(FaceDialogs())
             }
         }
+        .environment(chartLinks)
+        .onPreferenceChange(FaceStripHidden.self) { stripHidden = $0 }
         .onChange(of: currentVisibleRows) { old, _ in reconcile(old: old) }
         .onAppear {
             session.attach(viewer)
@@ -189,6 +203,7 @@ public struct FaceView: View {
             }
         }
         .onChange(of: focus) { _, next in
+            if next != nil { session.awaitedFocus = nil }
             if inline { session.inlineFocused = next != nil }
             if let item = next?.item { session.selection = item }
         }
@@ -197,7 +212,7 @@ public struct FaceView: View {
         .background {
             if !inline && filters {
                 Button("") { session.showsFilter = true; focus = .filter }
-                    .keyboardShortcut("f", modifiers: .command).hidden().accessibilityHidden(true)
+                    .keyboardShortcut("f", modifiers: .command).hidden().accessibilityHidden(true).faceInput()
             }
         }
         #endif
@@ -217,19 +232,18 @@ public struct FaceView: View {
         if face.title?.isEmpty == false || face.line?.isEmpty == false {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
                 if let title = face.title, !title.isEmpty {
-                    Text(title).font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Text(title).font(style.pageTitle).accessibilityAddTraits(.isHeader)
                 }
                 if let line = face.line, !line.isEmpty {
-                    Text(line).font(face.title?.isEmpty == false ? Font.title3 : Font.callout).foregroundStyle(.secondary)
+                    Text(line).font(face.title?.isEmpty == false ? style.pageLine : style.detail).foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(FaceListEdge())
         }
         if filters && !searchableOwnsFilter && (session.showsFilter || sectionFilter != nil) {
-            TextField(sectionFilter ?? "Filter", text: Binding(get: { session.filter }, set: { session.filter = $0 }))
-                .textFieldStyle(.roundedBorder).focused($focus, equals: .filter)
-                .accessibilityLabel(Text("Filter"))
+            FaceFieldInput.line("Filter", placeholder: sectionFilter ?? "Filter", text: Binding(get: { session.filter }, set: { session.filter = $0 }))
+                .focused($focus, equals: .filter)
                 .onKeyPress(.escape) { session.showsFilter = false; session.filter = ""; return .handled }
                 .modifier(FaceListEdge())
         }
@@ -273,7 +287,17 @@ public struct FaceView: View {
         guard !rows.isEmpty else { return }
         let index = rows.firstIndex(of: item)
         let next = index.map { min(max($0 + direction, 0), rows.count - 1) } ?? 0
-        if let item = rows.dropFirst(next).first { focus = .row(item) }
+        guard let item = rows.dropFirst(next).first else { return }
+        show(item)
+    }
+
+    private func show(_ item: FaceItemID?) {
+        if let item, let scroll, !inList, !session.mounts(item) {
+            session.awaitedFocus = item
+            scroll(item)
+        } else {
+            focus = item.map(FaceFocus.row)
+        }
     }
 
     private func reconcile(old: [FaceItemID]) {
@@ -283,7 +307,7 @@ public struct FaceView: View {
         let index = old.firstIndex(of: selected) ?? 0
         let next = old.dropFirst(index + 1).first { new.contains($0) } ?? new.first
         session.selection = next
-        if focus?.item == selected { focus = next.map(FaceFocus.row) }
+        if focus?.item == selected { show(next) }
         if let next, let title = sections.first(where: { $0.id == next.section })?.allRows.first(where: { $0.id == next.row })?.title {
             AccessibilityNotification.Announcement(title).post()
         }
@@ -295,6 +319,20 @@ extension EnvironmentValues {
     @Entry var faceInlineTextSelection = false
 }
 #endif
+
+public struct FaceScroll: Equatable {
+    private let to: @MainActor (FaceItemID) -> Void
+
+    public init(_ to: @escaping @MainActor (FaceItemID) -> Void) { self.to = to }
+
+    @MainActor func callAsFunction(_ item: FaceItemID) { to(item) }
+
+    public static func == (lhs: FaceScroll, rhs: FaceScroll) -> Bool { true }
+}
+
+public extension EnvironmentValues {
+    @Entry var faceScroll: FaceScroll? = nil
+}
 
 enum FaceTime {
     static func short(_ iso: String) -> String? {
@@ -336,24 +374,38 @@ struct FaceColumns: Layout {
     static let readable: CGFloat = 260
     static let narrowest: CGFloat = 220
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct Cache {
+        var width: CGFloat?
+        var frames: [CGRect] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         guard let width = proposal.width, width.isFinite else {
             let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
             if let columns, columns > 1 {
                 let whole = (sizes.map(\.width).max() ?? 0) * CGFloat(columns) + spacing * CGFloat(columns - 1)
-                return CGSize(width: whole, height: frames(whole, subviews).map(\.maxY).max() ?? 0)
+                return CGSize(width: whole, height: frames(whole, subviews, &cache).map(\.maxY).max() ?? 0)
             }
             let gaps = (lineSpacing ?? spacing) * CGFloat(max(0, sizes.count - 1))
             return CGSize(width: sizes.map(\.width).max() ?? 0, height: sizes.map(\.height).reduce(0, +) + gaps)
         }
-        return CGSize(width: width, height: frames(width, subviews).map(\.maxY).max() ?? 0)
+        return CGSize(width: width, height: frames(width, subviews, &cache).map(\.maxY).max() ?? 0)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (view, frame) in zip(subviews, frames(bounds.width, subviews)) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        for (view, frame) in zip(subviews, frames(bounds.width, subviews, &cache)) {
             view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), anchor: .topLeading,
                        proposal: ProposedViewSize(width: frame.width, height: frame.height))
         }
+    }
+
+    private func frames(_ width: CGFloat, _ subviews: Subviews, _ cache: inout Cache) -> [CGRect] {
+        if cache.width == width { return cache.frames }
+        let measured = frames(width, subviews)
+        cache = Cache(width: width, frames: measured)
+        return measured
     }
 
     private func frames(_ width: CGFloat, _ subviews: Subviews) -> [CGRect] {
@@ -385,6 +437,42 @@ struct FaceColumns: Layout {
     }
 }
 
+@MainActor final class FaceColumn {
+    var width: CGFloat = 0
+}
+
+@MainActor final class FaceDrawing {
+    let column: FaceColumn
+    var controlWidths: [String: CGFloat] = [:]
+    private var held: [String: (sections: [PartFace.Section], drawn: [PartFace.Section?])] = [:]
+
+    init(column: FaceColumn = FaceColumn()) { self.column = column }
+
+    static func measures(_ row: PartFace.Row) -> Bool { row.control != nil || row.group.contains { $0.control != nil } }
+
+    func drawn(_ sections: [PartFace.Section], scope: String) -> [PartFace.Section?] {
+        if let held = held[scope], held.sections == sections { return held.drawn }
+        let drawn = sections.map { $0.more == nil ? FaceView.shown($0, as: $0, scope: scope) : nil }
+        held[scope] = (sections, drawn)
+        keepWidths(of: zip(sections, drawn), scope: scope)
+        return drawn
+    }
+
+    private func keepWidths(of sections: Zip2Sequence<[PartFace.Section], [PartFace.Section?]>, scope: String) {
+        var measured: Set<String> = []
+        var paged: [String] = []
+        for (source, shown) in sections {
+            if source.more != nil { paged.append(FaceView.drawnID(source, scope: scope) + "\u{0}") }
+            for row in shown?.allRows ?? [] where Self.measures(row) {
+                measured.insert(FaceItemID(section: FaceView.drawnID(source, scope: scope), row: row.id).stateKey)
+            }
+        }
+        controlWidths = controlWidths.filter { key, _ in
+            !key.hasPrefix(scope + ":") || measured.contains(key) || paged.contains { key.hasPrefix($0) }
+        }
+    }
+}
+
 struct FaceListEdge: ViewModifier {
     @Environment(\.faceListWidth) private var listWidth
     @Environment(\.faceListColumnWidth) private var listColumnWidth
@@ -394,6 +482,7 @@ struct FaceListEdge: ViewModifier {
         if listWidth != nil, let columnWidth = listColumnWidth {
             content
                 .padding(.horizontal, NativeAgentSpacing.pageInset)
+                .padding(.vertical, NativeAgentSpacing.xs)
                 .frame(maxWidth: columnWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 .listRowInsets(EdgeInsets())

@@ -106,7 +106,8 @@ extension ConnectorReadiness {
 
     nonisolated private func accountFaceRow(_ connector: ConnectorRecord, connection: ConnectorFaceState) -> PartFace.Row {
         var detail = connector.connectionDescription
-        if connector.canToggle { detail = connection.statusText + "\n" + detail }
+        if connector.canToggle || !connector.enabled { detail = connection.statusSentence + "\n" + detail }
+        else if let said = connection.statusDetail { detail = said + "\n" + detail }
         if let status = connector.runtimeStatus, !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             detail += "\nLive connection: " + ConnectorFaceState.plainStatus(status)
                 + (connector.runtimeDetail.map { " · " + $0 } ?? "")
@@ -127,8 +128,7 @@ extension ConnectorReadiness {
         let tone: PartFace.Tone = connection.readFailed ? .failed : connector.enabled && connection.readiness == .live ? .live
             : connection.needsAttention ? .attention : .quiet
         return .init(id: connector.id, title: connector.name, detail: detail,
-            value: connector.canToggle ? nil
-                : connection.statusText + " · " + (connector.enabled ? "On" : "Off"), symbol: "link", tone: tone,
+            value: connector.canToggle ? nil : connector.enabled ? connection.statusText : "Off", symbol: "link", tone: tone,
             actions: actions.isEmpty ? nil : actions, control: connector.canToggle ? toggle : nil)
     }
 

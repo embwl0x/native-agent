@@ -1,10 +1,9 @@
 import NativeAgentShared
 import AppKit
 import Observation
-import QuartzCore
 import SwiftUI
 
-// Blueprint: | `ShotgunPointer.swift` | `AgentPointerOverlay`: noninteractive pointer and fades; excluded from agent captures |
+// Blueprint: | `ShotgunPointer.swift` | `AgentPointerOverlay`: noninteractive pointer placed where the hand's events are, and fades; excluded from agent captures |
 
 @MainActor
 final class AgentPointerOverlay {
@@ -20,16 +19,14 @@ final class AgentPointerOverlay {
         let origin = NSPoint(x: point.x - 2, y: primaryHeight - point.y - Self.size.height + 2)
         model.name = name
         if pressed { model.press = UUID() }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if panel.isVisible, panel.alphaValue > 0.01, !reduceMotion {
+        panel.setFrameOrigin(origin)
+        if panel.isVisible, panel.alphaValue > 0.01 {
+            guard panel.alphaValue < 1 else { return }
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = NativeAgentMotion.pointerMoveDuration
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().setFrameOrigin(origin)
+                context.duration = NativeAgentMotion.quickDuration
                 panel.animator().alphaValue = 1
             }
         } else {
-            panel.setFrameOrigin(origin)
             panel.alphaValue = 1
             panel.orderFrontRegardless()
         }

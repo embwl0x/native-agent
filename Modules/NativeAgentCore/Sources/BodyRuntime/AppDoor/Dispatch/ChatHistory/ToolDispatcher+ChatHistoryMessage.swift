@@ -24,7 +24,8 @@ extension ToolDispatcher {
         return session
     }
 
-    func impl_read_chat_message(input: ReadChatMessageArgs, invokedAs: String, turn: Turn) async throws -> JSONValue {
+    func impl_read_chat_message(input: ReadChatMessageArgs, invokedAs: String, turn: Turn,
+                                searchHits: SessionHistoryReader.SearchHits? = nil) async throws -> JSONValue {
         let messageId = input.messageID
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !messageId.isEmpty else {
@@ -76,8 +77,19 @@ extension ToolDispatcher {
         var noSuchSession = false
         var malformedRowCount = 0
         var invalidShapeRowCount = 0
+        func accept(_ session: String, _ index: Int, _ message: HistoryChatMessage, _ stats: SessionHistoryReadStats) {
+            if found == nil {
+                found = (session, index, message, stats)
+            } else if found?.sessionId != session, !alsoIn.contains(session) {
+                alsoIn.append(session)
+            }
+        }
         let index = ChatHistoryIndex.shared(dataRoot: dataRoot)
         for (sessionId, file) in files {
+            if let hit = searchHits?.message(messageId, session: sessionId, file: file, reader: reader) {
+                accept(sessionId, hit.index, hit.message, hit.stats)
+                continue
+            }
             guard let rows = try? index.rows(at: file, receipts: false) else {
                 if FileManager.default.fileExists(atPath: file.path) { unreadableSessionCount += 1 }
                 else if scopedSession == nil || archive.files[sessionId]?.contains(file) == true { missingSessions.insert(sessionId) }
@@ -104,16 +116,8 @@ extension ToolDispatcher {
             malformedRowCount += read.stats.malformedRowCount
             invalidShapeRowCount += read.stats.invalidShapeRowCount
             let messages = read.messages
-            guard let index = messages.firstIndex(where: { message in
-                guard case .object(let row)? = message.extras,
-                      case .string(let id)? = row["id"] else { return false }
-                return id == messageId
-            }) else { continue }
-            if found == nil {
-                found = (sessionId, index, messages[index], read.stats)
-            } else if found?.sessionId != sessionId, !alsoIn.contains(sessionId) {
-                alsoIn.append(sessionId)
-            }
+            guard let index = messages.firstIndex(where: { $0.savedMessageID == messageId }) else { continue }
+            accept(sessionId, index, messages[index], read.stats)
         }
         let complete = !listingFailed && unreadableSessionCount == 0
             && missingSessions.isEmpty && malformedRowCount == 0 && invalidShapeRowCount == 0
@@ -176,15 +180,19 @@ extension ToolDispatcher {
             "has_more": .bool(end < characters.count),
             "text": .string(page),
         ]
-        if found.message.role.lowercased() == "user",
-           case .object(let row)? = found.message.extras,
-           let label = ChatTranscriptEvidenceRendering.recordedOriginLabel(row, role: "user",
-               names: ChatTranscriptEvidenceRendering.contactNames(dataRoot: dataRoot)),
-           case .object(let metadata)? = row["metadata"], let origin = metadata["origin"] {
-            response["origin"] = origin
-            response["authorship"] = .string(label)
-        }
         if case .object(let row)? = found.message.extras {
+            lazy var names = ChatTranscriptEvidenceRendering.contactNames(dataRoot: dataRoot)
+            let metadata = JSONValue.objectOrEmpty(row["metadata"])
+            if found.message.role.lowercased() == "user",
+               let label = ChatTranscriptEvidenceRendering.recordedOriginLabel(row, role: "user", names: names),
+               let origin = metadata["origin"] {
+                response["origin"] = origin
+                response["authorship"] = .string(label)
+            }
+            if let attribution = MessageAttribution.recorded(in: metadata) {
+                response["attribution"] = try JSONValue.fromEncodable(attribution)
+                ChatTranscriptEvidenceRendering.resolveAttributionNames(in: &response, names: names)
+            }
             if found.message.role.lowercased() == "assistant" {
                 response["based_on"] = ConversationReader.basedOn(row["metadata"]?.objectValue, dataRoot: dataRoot)
             }

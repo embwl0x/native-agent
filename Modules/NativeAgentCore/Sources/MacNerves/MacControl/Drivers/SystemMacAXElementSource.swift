@@ -240,7 +240,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         return false
     }
     public func frontmostApp() -> MacAXAppInfo? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let app = MacKeyFront.app() else { return nil }
         return MacAXAppInfo(
             name: app.localizedName ?? app.bundleIdentifier ?? "unknown",
             bundleIdentifier: app.bundleIdentifier,
@@ -249,7 +249,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         )
     }
     public func frontmostWindowRoot(context: MacOperationContext) -> MacAXElementRef? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let app = MacKeyFront.app() else { return nil }
         return windowRoot(pid: app.processIdentifier, context: context)
     }
     public func runningApps() -> [MacAXAppInfo] {
@@ -323,6 +323,18 @@ public final class SystemMacAXElementSource: MacAXElementSource {
             return mint(first)
         }
         return nil
+    }
+    public func windowRoot(pid: Int32, titled title: String, context: MacOperationContext) -> MacAXElementRef? {
+        guard !PersonOnlyWindows.isOwnProcess(pid), NSRunningApplication(processIdentifier: pid) != nil else { return nil }
+        let wanted = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else { return nil }
+        let matches = MacAXWindowInventory.read(pid: pid, context: context).map(prepareForRead).filter { window in
+            Self.isWindow(window, context: context)
+                && MacAXAttributeRead.copyBool(window, kAXMinimizedAttribute, context: context) != true
+                && MacAXAttributeRead.copyString(window, kAXTitleAttribute, context: context)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(wanted) == .orderedSame
+        }
+        return matches.count == 1 ? mint(matches[0]) : nil
     }
     public func windowRoots(pid: Int32, context: MacOperationContext) -> [MacAXWindowHandle] {
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return [] }

@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `AgentPeerContact.swift` | Saved contact identity, routes, Trust switches and connection evidence. |
+// Blueprint: | `AgentPeerContact.swift` | Saved contact identity, routes, session capabilities, Trust switches and connection evidence |
 
 public struct AgentPeerContact: Codable, Sendable, Equatable {
     var appBundleIDs: [String] {
@@ -21,6 +21,17 @@ public struct AgentPeerContact: Codable, Sendable, Equatable {
 
     func recipeID(recipes: AgentRecipeStore.Snapshot) -> String? {
         transport == .a2a ? id : AgentPeerStore.hostRowID(endpoint, recipes: recipes)
+    }
+
+    func sessionCapabilities(host: AgentHostRow?) -> [String] {
+        guard transport == .mcpHost, ability == nil, let host else { return [] }
+        if host.isCodexBridge {
+            return ["message", "codex.sessions", "codex.read", "agent.job", "agent.read", "agent.cancel", "codex.queue", "codex.stop"]
+        }
+        if host.isClaudeCodeLine {
+            return ["message", "claude.sessions", "claude.read", "claude.send", "agent.job", "agent.read", "agent.cancel"]
+        }
+        return []
     }
 
     func stampVersions(_ proof: inout AgentRoundTripProof, recipe: AgentRecipeStore.Recipe?) throws {

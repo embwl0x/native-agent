@@ -2,11 +2,12 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `MacInjectionArgRedaction.swift` | Detect and replace secret injection arguments |
+// Blueprint: | `MacInjectionArgRedaction.swift` | Detect and replace secret injection arguments; a Mac act's expectation (after, a step's until) is redacted like its typed text |
 
 public enum MacInjectionArgRedaction {
-    private static let actSecretKeys = ["text"]
-    private static let actStepSecretKeys = actSecretKeys + ["value"]
+    private static let actSecretKeys = ["text", "value", "after"]
+    private static let actStepSecretKeys = actSecretKeys + ["until"]
+    private static let structuredSecretKeys: Set<String> = ["fields", "after"]
 
     static let secretKeysByTool: [String: [String]] = [
         "keystroke": ["text"],
@@ -172,7 +173,7 @@ public enum MacInjectionArgRedaction {
     }
 
     private static func secret(_ key: String, in input: [String: JSONValue]) -> String? {
-        if key == "fields", let fields = input[key], fields != .null {
+        if structuredSecretKeys.contains(key), let fields = input[key], fields != .null {
             return try? fields.serialize(pretty: false)
         }
         guard case .string(let value)? = input[key] else { return nil }
@@ -183,7 +184,7 @@ public enum MacInjectionArgRedaction {
         var out = input
         for key in keys {
             let secret = secret(key, in: input)
-            guard secret != nil || (key == "fields" && input[key] != nil && input[key] != .null) else { continue }
+            guard secret != nil || (structuredSecretKeys.contains(key) && input[key] != nil && input[key] != .null) else { continue }
             out.removeValue(forKey: key)
             if let secret {
                 out["\(key)_character_count"] = .int(Int64(secret.count))
@@ -255,7 +256,7 @@ public enum MacInjectionArgRedaction {
         var out = input
         for key in keys {
             guard let secret = secrets[key] else { continue }
-            if key == "fields" {
+            if structuredSecretKeys.contains(key) {
                 guard let fields = try? JSONValue.parse(Data(secret.utf8)) else { continue }
                 out[key] = fields
             } else {

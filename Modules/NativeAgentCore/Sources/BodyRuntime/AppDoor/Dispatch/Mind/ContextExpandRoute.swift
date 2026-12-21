@@ -61,7 +61,7 @@ enum ContextExpandRoute {
             throw ToolFailureError("context.expand is unavailable in the action catalog.",
                 effects: .none, code: "action_catalog_unavailable")
         }
-        let schema = try AppActions.discovery(action).objectValue?["args_schema"]
+        let schema = try action.arguments.projection(action).schema
         let bound = AppActions.boundArguments(action, args, schema: schema).args
         collect(bound["atom_id"])
         collect(AppToolExecutor.normalizedBoundArguments(action, bound, schema: schema, recordShims: false)["atom_id"])

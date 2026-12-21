@@ -15,6 +15,7 @@ public extension ProviderRouter {
              ("openai_oauth_direct", "oauth"?), ("anthropic_oauth_direct", "oauth"?), ("xai_oauth_direct", "oauth"?):
             return .oauth
         case ("openai", nil), ("anthropic", nil), ("moonshot", nil), ("kimi-code", nil), ("openrouter", nil),
+             ("deepseek", nil), ("deepseek", "api_key"?),
              ("meta", nil), ("meta", "api_key"?), ("google", nil), ("google", "api_key"?), ("amazon_bedrock", nil), ("amazon_bedrock", "api_key"?),
              ("openai", "api_key"?), ("anthropic", "api_key"?), ("moonshot", "api_key"?), ("kimi-code", "api_key"?), ("openrouter", "api_key"?):
             return .apiKey
@@ -55,6 +56,9 @@ public extension ProviderRouter {
         func refused(_ code: Int, _ body: Data, model: String?, ms: String) -> NativeAgentShared.ProviderTestResult {
             let detail = String(ProviderFailure.wireDetail(body).replacingOccurrences(of: apiKey, with: "[redacted]").prefix(600))
             let evidence = "HTTP \(code) after \(ms)ms" + (detail.isEmpty ? "" : ": " + detail)
+            if id == "deepseek", code == 402 {
+                return failed(.quotaExceeded(retryAfter: nil), model: model, evidence: evidence, meaning: "Insufficient DeepSeek balance.")
+            }
             guard code == 403 else { return failed(ProviderFailure.http(status: code, detail: detail), model: model, evidence: evidence) }
             let worded = ProviderFailure.wire(detail, fallback: .refused)
             return worded == .refused
@@ -129,7 +133,7 @@ public extension ProviderRouter {
         let modelsEndpoint: URL? = switch id {
         case "moonshot": MoonshotModelCatalog.endpoint
         case "meta": URL(string: "https://api.meta.ai/v1/models")
-        case "google": FirstPartyModelDiscovery.endpoint("google")
+        case "google", "deepseek": FirstPartyModelDiscovery.endpoint(id)
         case "anthropic": URL(string: "https://api.anthropic.com/v1/models")
         case "openrouter": URL(string: "https://openrouter.ai/api/v1/key")
         case "openai": URL(string: "https://api.openai.com/v1/models")

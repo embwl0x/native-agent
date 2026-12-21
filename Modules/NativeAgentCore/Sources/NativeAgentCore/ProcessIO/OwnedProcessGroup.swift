@@ -155,7 +155,7 @@ public final class OwnedProcessGroup: Sendable {
 
     public func closeExitedGroup() -> Bool {
         guard send(SIGKILL), verifyStoppedGroup() else { return false }
-        do { try recordLeaderExit() }
+        do { try recordLeaderExit(groupStopped: true) }
         catch {
             recordFailure(error.localizedDescription)
             return false
@@ -264,12 +264,13 @@ public final class OwnedProcessGroup: Sendable {
         try recordLeaderExit()
     }
 
-    private func recordLeaderExit() throws {
+    private func recordLeaderExit(groupStopped: Bool = false) throws {
         try state.withLock { state in
             guard state.exitStatus == nil else { return }
             var info = siginfo_t()
             var observed: Int32
-            repeat { observed = waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT | WNOHANG) }
+            let options = WEXITED | WNOWAIT | (groupStopped ? 0 : WNOHANG)
+            repeat { observed = waitid(P_PID, id_t(pid), &info, options) }
             while observed == -1 && errno == EINTR
             guard observed == 0 else {
                 let cause = NSError(domain: NSPOSIXErrorDomain, code: Int(errno)).localizedDescription

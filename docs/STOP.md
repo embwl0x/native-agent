@@ -86,9 +86,10 @@ before retiring owners. `PartWakeCoordinator` and `NativeCognitionRuntime` settl
 Browser IPC closes admission when Quit begins, cancels its work and joins admitted operations
 through settlement even when their connections have already closed.
 During startup, `ApplicationLifetime` closes preparation admission and cancels
-pending preparation. Quit closes the renderer so a pending window open can
-finish, then joins preparation before acknowledging termination. A backup
-restore admitted before cancellation settles before preparation ends.
+pending preparation. A backup restore admitted before cancellation settles before
+preparation ends. Quit cancels the initial window request, closes the renderer
+through the Face process owner and joins the initial window task. It joins pending
+preparation before acknowledging termination.
 
 An interrupted effect stays unknown when its owner lacks an outcome. [Experience](EXPERIENCE.md)
 owns the durable distinction between outcome and delivery.
@@ -104,7 +105,9 @@ owed. `MindStream` settles a stopped reader's confirmed thought deliveries and a
 confirmed act already used them. Unread joined thoughts keep their own admission. The stopped
 run cannot reopen for execution.
 On restart, the agent reads its saved calls and matching results in order. The restart
-observation names its landed actions. See [Turn resilience](TURN_RESILIENCE.md#9-process-continuation).
+observation names landed actions and shows the newest interrupted calls first. It distinguishes
+missing receipts from recorded outcomes and settlement, including inside a script.
+See [Turn resilience](TURN_RESILIENCE.md#9-process-continuation).
 
 The [arrival boundary](ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn) owns proposal withdrawal
 and generation cuts. Both preserve running-call evidence. A

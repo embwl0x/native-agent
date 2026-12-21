@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ConversationHistory.swift` | Exchange pairing and transcript provenance |
+// Blueprint: | `ConversationHistory.swift` | Exchange pairing and transcript provenance; a row is unsteered only when it records no untrusted source and answers no one, the one rule for what may feed the agent's self (its history's lineage and its dreams) |
 
 public enum ConversationHistory {
     public static func pairExchanges(_ rows: [(conversation: String, run: String?, role: String, eligible: Bool)])
@@ -168,6 +168,10 @@ public enum ConversationHistory {
         guard let actual = continuityBinding(role: role, metadata: metadata),
               let expected = continuityBinding(participant: participant, source: source, scope: scope) else { return false }
         return actual == expected
+    }
+
+    package static func unsteered(_ metadata: [String: JSONValue]?) -> Bool {
+        metadata?["untrusted_sources"] == .array([]) && metadata?["answerFor"] == nil
     }
 
     package static func continuityBinding(role: String, metadata: [String: JSONValue]?) -> JSONValue? {

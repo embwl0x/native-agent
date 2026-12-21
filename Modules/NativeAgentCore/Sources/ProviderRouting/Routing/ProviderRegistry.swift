@@ -60,6 +60,9 @@ public struct ProviderRegistry: Sendable {
         ProviderProfile("google", GoogleTransport.self, connectable: true) {
             GoogleTransport(dataRootOverride: $0.credentials, telemetryDataRootOverride: $0.telemetry).transport
         },
+        ProviderProfile("deepseek", DeepSeekTransport.self, connectable: true) {
+            DeepSeekTransport(dataRootOverride: $0.credentials, telemetryDataRootOverride: $0.telemetry).transport
+        },
         ProviderProfile("openrouter", OpenRouterTransport.self, connectable: true) {
             OpenRouterTransport(dataRootOverride: $0.credentials).transport
         },

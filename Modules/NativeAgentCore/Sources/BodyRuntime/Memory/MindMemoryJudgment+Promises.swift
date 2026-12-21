@@ -6,7 +6,7 @@ import PersistenceCore
 // Blueprint: | `MindMemoryJudgment+Promises.swift` | Group promises against checked open Desk items |
 
 extension MindMemoryJudgment {
-    public func capturePromises(_ promises: [MemoryManagerPromise], reply: String,
+    public func capturePromises(_ promises: [MemoryManagerPromise],
                                 open: [DeskItem], closed: [JSONValue], complaint: String?, admitted: ModelAdmission, call: LLMCall) async throws
         -> [MemoryManagerPromiseCapture] {
         guard !promises.isEmpty else { return [] }
@@ -15,17 +15,12 @@ extension MindMemoryJudgment {
             var row: [String: JSONValue] = ["id": .int(Int64(index)), "words": .string(promise.words),
                                             "when": .string(promise.when), "source": .string(promise.source)]
             if promise.prove == true { row["prove"] = .bool(true) }
+            if case .existing(let id, _)? = promise.binding { row["changed_target"] = .string(id) }
             return .object(row)
         }
-        let keptConditions = Dictionary(open.compactMap { item -> (String, String)? in
-            guard let step = item.step, !step.when.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let condition = MyQueue.When(step.when, card: step.card) else { return nil }
-            let words = condition.card.map { condition.stored + " " + $0 } ?? condition.stored
-            guard MyQueue.When(words) == condition else { return nil }
-            return (item.handle, words)
-        }, uniquingKeysWith: { first, _ in first })
+        let keptConditions = Self.keptConditions(open)
         var evidence: [String: JSONValue] = ["candidates": .array(candidates),
-            "open": .array(Self.deskRows(open, keptConditions: keptConditions)), "reply": .string(reply)]
+            "open": .array(Self.deskRows(open, keptConditions: keptConditions))]
         if !closed.isEmpty { evidence["closed_by_this_turn"] = .array(closed) }
         if let complaint { evidence["previous_rejection"] = .string(complaint) }
         let input = try JSONValue.object(evidence).serialize(pretty: false)
@@ -62,8 +57,15 @@ extension MindMemoryJudgment {
                     continue
                 }
                 let members = ids.map { promises[$0] }
+                if members.contains(where: {
+                    if case .existing(let id, _)? = $0.binding { return id != deskTarget }
+                    return false
+                }) {
+                    reject("A reviewed item changed. Keep its exact id or ignore the superseded commitment.")
+                    continue
+                }
                 guard let words = group["words"] as? String, !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let source = group["source"] as? String, members.contains(where: { $0.source == source }), reply.contains(source),
+                      let source = group["source"] as? String, members.contains(where: { $0.source == source }),
                       let namedWhen = group["when"] as? String else { throw invalid("Kept groups need words, when and exact candidate evidence.") }
                 let when: String
                 if namedWhen == "keep" {
@@ -83,9 +85,12 @@ extension MindMemoryJudgment {
                     if !result.contains(source) { result.append(source) }
                 }.joined(separator: "\n")
                 let prove = when == "own_turn" && members.allSatisfy { $0.prove == true }
-                captures.append(.keep(MemoryManagerPromise(words: words.trimmingCharacters(in: .whitespacesAndNewlines), when: when, source: evidence,
-                                                           prove: prove),
-                                      target: deskTarget, candidates: ids))
+                var promise = MemoryManagerPromise(words: words.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                   when: when, source: evidence, prove: prove)
+                if let item = open.first(where: { $0.handle == deskTarget }) {
+                    promise.binding = .existing(id: item.handle, updatedAt: item.updatedAt)
+                }
+                captures.append(.keep(promise, target: deskTarget, candidates: ids))
             }
             guard covered == Set(promises.indices) else { throw invalid("The judgment left candidates unclassified.") }
             return captures

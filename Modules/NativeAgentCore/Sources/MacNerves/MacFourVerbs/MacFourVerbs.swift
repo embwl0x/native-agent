@@ -14,6 +14,7 @@ public struct MacFourVerbs: Sendable {
     let effectObserverSource: any MacAXEffectObserverSource
     let appActivationSource: any MacAppActivationObserverSource
     package var sawWindow: (@Sendable (String, String?, [String]) -> Void)?
+    package var browserTab: (@Sendable (Int32) async -> (url: String?, observedAt: Date?)?)?
 
     public init(
         host: any MacControlClient,

@@ -95,7 +95,14 @@ extension MacControl {
         started: Date,
         context: MacOperationContext
     ) async -> MacControlResult {
-        let view = await handleView(body, context: context)
+        let view: MacControlResult
+        if let observe = context.attentionSight {
+            let id = await observe(context.with(\.attentionSight, nil))
+            view = MacControlResult(ok: id != nil, action: "view", output: .object(id.map { ["view": .string($0)] } ?? [:]),
+                error: id == nil ? "attention_view_unavailable" : nil, durationMs: 0)
+        } else {
+            view = await handleView(body, context: context)
+        }
         guard case .object(var output) = view.output,
               case .string(let viewId)? = output["view"] else {
             var failure = view.output.objectValue ?? [:]

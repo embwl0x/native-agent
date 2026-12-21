@@ -27,13 +27,14 @@ public enum SenseSandboxProfile {
             }
             return info
         }
-        var ancestor = candidate
+        var ancestor = candidate.path
         while true {
             var info = stat()
-            if stat(ancestor.path, &info) == 0,
+            if stat(ancestor, &info) == 0,
                identities.contains(where: { $0.st_dev == info.st_dev && $0.st_ino == info.st_ino }) { return true }
-            let parent = ancestor.deletingLastPathComponent()
-            if parent.path == ancestor.path { return false }
+            if ancestor == "/" { return false }
+            let parent = (ancestor as NSString).deletingLastPathComponent
+            if parent == ancestor || parent.isEmpty { return false }
             ancestor = parent
         }
     }

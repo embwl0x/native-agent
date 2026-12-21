@@ -1,12 +1,13 @@
 import SwiftUI
 import Foundation
 import NativeAgentShared
-// Blueprint: | `DiagnosticsView.swift` | Mac diagnostics face and phone push, verification, refusal and connection evidence |
+// Blueprint: | `DiagnosticsView.swift` | Mac diagnostics face and phone push, verification, refusal and connection evidence, and the developer cause behind the notices that record one (direct wake setup, the Mac announcement, an incomplete alert record, sharing from other apps, an unfinished pairing, the Mac pairing key's last failed read) |
 
 
 struct DiagnosticsView: View {
     private let sync = iCloudSyncEngine.shared
     private let cloudReplies = iCloudBridge.shared
+    private let causes = PhoneNoticeCauses.shared
     @Environment(PairedMacClient.self) private var bridgeClient
     @Environment(PairingStore.self) private var pairingStore
     @State private var pushReceipts: PushReceiptLedger.Reading?
@@ -65,6 +66,14 @@ struct DiagnosticsView: View {
                 .init(id: record.id, title: record.kind, detail: record.reason,
                     value: "Sender: \(record.sender) · Pairing version: \(record.pairingVersion) · \(record.id)",
                     at: record.timestamp.ISO8601Format())
+            }))
+        }
+        let keyRead = cloudReplies.macPairingKey?.failure.map {
+            [PartFace.Row(id: "pairing-key-read", title: "I couldn’t read your Mac’s current pairing key.", detail: $0)]
+        } ?? []
+        if !causes.entries.isEmpty || !keyRead.isEmpty {
+            sections.append(.init(id: "notice-causes", title: "Causes behind recent notices", rows: keyRead + causes.entries.map { entry in
+                PartFace.Row(id: entry.id.uuidString, title: entry.notice, detail: entry.cause, at: entry.at.ISO8601Format())
             }))
         }
         var rows: [PartFace.Row] = [.init(id: "state", title: "State", value: AliveConnection.line(bridgeClient.connection)),

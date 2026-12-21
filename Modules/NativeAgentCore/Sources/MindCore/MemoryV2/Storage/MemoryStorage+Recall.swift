@@ -74,13 +74,6 @@ extension MemoryStorage {
         let embeddingEpoch: String?
     }
 
-    public func recallJudgmentGeneration() async throws -> String {
-        let generation = try await dbPool.read { db in
-            try Self.recallJudgmentGeneration(in: db)
-        }
-        return "\(path.path):\(generation)"
-    }
-
     private static func recallJudgmentGeneration(in db: Database) throws -> Int64 {
         guard let value = try Int64.fetchOne(db, sql:
             "SELECT value FROM memory_metadata WHERE key = 'recall_generation'") else {

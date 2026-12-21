@@ -230,6 +230,7 @@ public enum InlineInteractionRegistry {
         "kimi-code": "Kimi Code",
         "meta": "Meta",
         "google": "Google Gemini",
+        "deepseek": "DeepSeek",
     ]
 
 

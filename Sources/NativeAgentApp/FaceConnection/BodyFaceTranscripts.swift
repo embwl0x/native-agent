@@ -10,16 +10,29 @@ import SenseCore
 @MainActor
 final class BodyFaceTranscripts {
     private let engine: NativeAgentEngine
+    private struct PrintState: Equatable, Sendable {
+        let version: UInt64
+        let rowLimit: Int?
+        let liveID: String?
+        let busy: Bool
+        let title: String?
+        let exchanges: [OtherRoomExchange]
+        let otherRoomFailures: [String]
+    }
+
     private struct Reader {
         let lifetime = UUID()
         let request: TranscriptReaderRequest
+        var rowLimit: Int?
+        var firstMessageID: String?
         var appliedScript: UUID?
-        var printed: (version: UInt64, exchanges: [OtherRoomExchange], otherRoomFailures: [String], title: String?, busy: Bool)?
+        var printed: PrintState?
         var task: Task<Void, Never>?
     }
     private var readers: [UUID: Reader] = [:]
     private var stores: [String: Task<Void, Never>] = [:]
-    private var observations: [UUID: Task<Void, Never>] = [:]
+    private var subscribers: [UUID: String] = [:]
+    private var observations: [String: Task<Void, Never>] = [:]
     private var conversationReads: [String: LatestRead] = [:]
     private var pendingConversations: [String: ConversationFace] = [:]
     private var conversationDelivery: Task<Void, Never>?
@@ -44,6 +57,7 @@ final class BodyFaceTranscripts {
         let watched = observations
         let saved = stores
         readers.removeAll()
+        subscribers.removeAll()
         observations.removeAll()
         stores.removeAll()
         retention?.cancel()
@@ -51,7 +65,7 @@ final class BodyFaceTranscripts {
         for task in watched.values { task.cancel() }
         for task in saved.values { task.cancel() }
         for (id, reader) in held {
-            engine.transcripts.releaseComplete(reader: id, for: reader.request.session)
+            engine.transcripts.releaseRows(reader: id, for: reader.request.session)
             await reader.task?.value
             await engine.transcripts.press.remove(reader: id)
         }
@@ -74,22 +88,25 @@ final class BodyFaceTranscripts {
                 throw BodyFaceServices.failure("invalid_transcript_reader", "Open the transcript with a unique reader and valid layout geometry.")
             }
             try Task.checkCancellation()
-            let reader = Reader(request: request)
+            let limit = Self.contact(request) == nil ? engine.transcripts.openingRowLimit(for: request) : nil
+            let reader = Reader(request: request, rowLimit: limit, firstMessageID: request.openingMessageID)
             readers[id] = reader
+            let reply: FaceActReply
             do {
                 await press.openReader(request.geometry, render: TranscriptRenderer.prepare)
                 try Task.checkCancellation()
                 guard readers[id]?.lifetime == reader.lifetime else { throw FaceWireError.disconnected }
                 engine.contactThreads.start()
-                if Self.contact(request) == nil { try await readOpeningTranscript(request.session, minimumRows: request.openingParagraphCount) }
+                reply = try await readOpeningTranscript(reader)
                 try Task.checkCancellation()
                 guard readers[id]?.lifetime == reader.lifetime else { throw FaceWireError.disconnected }
                 await update(id)
                 guard readers[id]?.lifetime == reader.lifetime else { throw FaceWireError.disconnected }
-                if Self.contact(request) == nil, engine.transcripts.displayedTranscript(for: request.session).messages.contains(where: {
-                    !$0.inlineCards.isEmpty || $0.metadata?.isPendingApproval == true
-                }) { _ = await engine.pages.refresh(page: "inbox") }
                 if Self.contact(request) == nil {
+                    let displayed = engine.transcripts.displayedTranscript(for: request.session)
+                    if displayed.messages.contains(where: {
+                        !$0.inlineCards.isEmpty || $0.metadata?.isPendingApproval == true || $0.metadata?.interactionMirror != nil
+                    }) { _ = await engine.pages.refresh(page: "inbox") }
                     await publishConversation(request.session, transcript: engine.transcripts.displayedTranscript(for: request.session))
                 }
                 try Task.checkCancellation()
@@ -98,7 +115,7 @@ final class BodyFaceTranscripts {
                 if readers[id]?.lifetime == reader.lifetime {
                     if Task.isCancelled {
                         readers.removeValue(forKey: id)
-                        engine.transcripts.releaseComplete(reader: id, for: request.session)
+                        engine.transcripts.releaseRows(reader: id, for: request.session)
                         await press.remove(reader: id)
                         await keepActive()
                     } else {
@@ -108,7 +125,7 @@ final class BodyFaceTranscripts {
                 throw error
             }
             readers[id]?.task = Task { [weak self] in await self?.watch(id) }
-            return .acknowledged
+            return reply
         case .resizeTranscriptReader(let geometry):
             guard readers[geometry.reader] != nil, Self.valid(geometry) else {
                 throw BodyFaceServices.failure("transcript_reader_missing", "The transcript reader is closed or its layout is invalid.")
@@ -117,7 +134,7 @@ final class BodyFaceTranscripts {
             return .acknowledged
         case .releaseTranscriptReader(let id):
             let reader = readers.removeValue(forKey: id)
-            if let session = reader?.request.session { engine.transcripts.releaseComplete(reader: id, for: session) }
+            if let session = reader?.request.session { engine.transcripts.releaseRows(reader: id, for: session) }
             reader?.task?.cancel()
             await reader?.task?.value
             await press.remove(reader: id)
@@ -126,14 +143,20 @@ final class BodyFaceTranscripts {
         case .transcriptReceipt(let id, let receipt):
             guard readers[id] != nil else { throw BodyFaceServices.failure("transcript_reader_missing", "The transcript reader is closed.") }
             switch receipt {
-            case .complete:
-                guard let reader = readers[id] else { throw FaceWireError.disconnected }
-                if Self.contact(reader.request) == nil {
-                    engine.transcripts.holdComplete(reader: id, for: reader.request.session)
-                    _ = try await engine.transcripts.refreshMessages(sessionId: reader.request.session)
-                }
+            case .earlier(let forCommand):
+                guard let reader = readers[id], let limit = reader.rowLimit else { throw FaceWireError.disconnected }
+                let session = reader.request.session
+                let transcripts = engine.transcripts
+                let rows = transcripts.displayedTranscript(for: session).messages
+                let start = reader.firstMessageID.flatMap { first in rows.lastIndex { $0.id == first } } ?? rows.endIndex
+                let held = max(limit, rows.count - start)
+                let step = forCommand ? held : transcripts.openingRowLimit(for: reader.request)
+                let next = held + min(Int.max - held, step)
+                transcripts.holdRows(reader: id, for: session, count: next, through: reader.firstMessageID)
+                _ = try await transcripts.refreshDisplayedMessages(sessionId: session)
                 try Task.checkCancellation()
                 guard readers[id]?.lifetime == reader.lifetime else { throw FaceWireError.disconnected }
+                readers[id]?.rowLimit = next
                 await update(id)
             case .applied(let script):
                 guard await press.applied(reader: id, script: script) else {
@@ -185,14 +208,19 @@ final class BodyFaceTranscripts {
             guard NativeAgentChatSessionID.normalizedPathComponent(session) == session else {
                 throw BodyFaceServices.failure("invalid_conversation", "Choose a conversation before observing its transcript.")
             }
-            guard observations[id] == nil else { throw BodyFaceServices.failure("observation_exists", "This observation is already open.") }
+            guard subscribers[id] == nil else { throw BodyFaceServices.failure("observation_exists", "This observation is already open.") }
             try Task.checkCancellation()
-            observations[id] = Task { [weak self] in await self?.observeConversation(session) }
+            subscribers[id] = session
+            if observations[session] == nil {
+                observations[session] = Task { [weak self] in await self?.observeConversation(session) }
+            }
             return .observation(id: id)
-        case .unobserve(let id) where observations[id] != nil:
-            let task = observations.removeValue(forKey: id)
-            task?.cancel()
-            await task?.value
+        case .unobserve(let id):
+            guard let session = subscribers.removeValue(forKey: id) else { return nil }
+            if !subscribers.values.contains(session), let task = observations.removeValue(forKey: session) {
+                task.cancel()
+                await task.value
+            }
             return .acknowledged
         default: return nil
         }
@@ -209,16 +237,36 @@ final class BodyFaceTranscripts {
         return id.isEmpty ? nil : id
     }
 
-    private func readOpeningTranscript(_ session: String, minimumRows: Int) async throws {
+    private func readOpeningTranscript(_ reader: Reader) async throws -> FaceActReply {
+        let request = reader.request
+        guard Self.contact(request) == nil else { return .acknowledged }
+        let session = request.session
+        let minimumRows = request.openingParagraphCount
         defer { if !Task.isCancelled { watchStore(session) } }
         let unwatched = stores[session] == nil
         var changed = false
         if unwatched { changed = await engine.agents.refreshDotSession(session) }
-        let displayed = engine.transcripts.displayedTranscript(for: session)
-        if unwatched || changed || displayed.readStatus != .current || (!displayed.isComplete && displayed.messages.count < minimumRows) {
-            _ = try await engine.transcripts.refreshDisplayedMessages(sessionId: session, cached: !changed, minimumRows: minimumRows)
+        let id = request.geometry.reader
+        guard readers[id]?.lifetime == reader.lifetime else { throw FaceWireError.disconnected }
+        if let limit = reader.rowLimit {
+            engine.transcripts.holdRows(reader: id, for: session, count: limit, through: reader.firstMessageID, preceding: limit)
         }
+        let status = engine.transcripts.transcriptReadStatus(for: session)
+        _ = try await engine.transcripts.refreshDisplayedMessages(sessionId: session, cached: !changed,
+            minimumRows: minimumRows, deferMirrors: unwatched && request.presentation == "conversation"
+                && status == .loading && session == engine.selectedConversationID)
         try Task.checkCancellation()
+        guard let anchor = reader.firstMessageID, let limit = reader.rowLimit,
+              readers[id]?.lifetime == reader.lifetime else { return .acknowledged }
+        let opening = engine.transcripts.displayedTranscript(for: session)
+        guard opening.readStatus == .current else { return .acknowledged }
+        guard let position = opening.messages.lastIndex(where: { $0.id == anchor }) else {
+            readers[id]?.firstMessageID = nil
+            engine.transcripts.holdRows(reader: id, for: session, count: limit, through: nil)
+            return .result(.object(["missingOpeningMessageID": .string(anchor)]))
+        }
+        readers[id]?.rowLimit = max(limit, opening.messages.count - max(0, position - limit))
+        return .acknowledged
     }
 
     private func watchStore(_ session: String) {
@@ -226,7 +274,7 @@ final class BodyFaceTranscripts {
         stores[session] = Task { [weak self, engine] in
             await engine.transcripts.watchChanges(sessionID: session) {
                 guard let self, self.stores[session] != nil else { return }
-                do { _ = try await engine.transcripts.refreshDisplayedMessages(sessionId: session, cached: false) }
+                do { _ = try await engine.transcripts.refreshDisplayedMessages(sessionId: session) }
                 catch { await self.publishCurrentConversation(session) }
             }
         }
@@ -260,6 +308,7 @@ final class BodyFaceTranscripts {
                 _ = engine.transcripts.sessionIndexError
                 _ = engine.transcripts.hasLoadedSessionIndex
             } else {
+                _ = engine.transcripts.firstConversationReceiptTitle
                 _ = engine.transcripts.structureVersion(for: session)
                 let live = engine.turns.streamingBubbleID(for: session)
                 if let live { _ = engine.transcripts.streamingTailBox(forMessage: live).content }
@@ -271,16 +320,6 @@ final class BodyFaceTranscripts {
         }
         for await _ in changes {
             guard !Task.isCancelled else { return }
-            if contact == nil, let printed = readers[id]?.printed, let liveID = engine.turns.streamingBubbleID(for: session),
-               await engine.transcripts.readFirstConversationReceiptTitle() == printed.title,
-               engine.transcripts.structureVersion(for: session) == printed.version,
-               engine.turns.busySessions.contains(session) == printed.busy,
-               engine.transcripts.transcriptReadStatus(for: session) == .current,
-               engine.contactThreads.otherRooms == printed.exchanges,
-               engine.contactThreads.otherRoomFailures == printed.otherRoomFailures,
-               engine.turns.streamingBubbleID(for: session) == liveID,
-               let text = engine.transcripts.streamingTailBox(forMessage: liveID).content,
-               await engine.transcripts.press.live(reader: id, rowID: liveID, text: text) { continue }
             await update(id)
         }
     }
@@ -315,23 +354,79 @@ final class BodyFaceTranscripts {
             await updateContact(id, reader: reader, contact: contact)
             return
         }
-        let title = await engine.transcripts.readFirstConversationReceiptTitle()
-        guard !Task.isCancelled, readers[id]?.lifetime == reader.lifetime else { return }
-        guard case .current = engine.transcripts.transcriptReadStatus(for: request.session) else {
-            readers[id]?.printed = nil
-            await publishCurrentConversation(request.session)
+        let transcripts = engine.transcripts
+        let session = request.session
+        var checkedTitle = false
+        while !Task.isCancelled, let current = readers[id], current.lifetime == reader.lifetime {
+            guard transcripts.transcriptReadStatus(for: session) == .current else {
+                readers[id]?.printed = nil
+                await publishCurrentConversation(session)
+                return
+            }
+            let state = printState(current)
+            if state == current.printed {
+                guard let liveID = state.liveID else { return }
+                if let text = transcripts.streamingTailBox(forMessage: liveID).content,
+                   await transcripts.press.live(reader: id, rowID: liveID, text: text) { return }
+            }
+            if !checkedTitle, state.title == nil {
+                checkedTitle = true
+                _ = await transcripts.readFirstConversationReceiptTitle()
+                continue
+            }
+            var groups: MessageGrouper.GroupedTranscript?
+            let source = transcripts.displayedTranscript(for: session)
+            if source.isComplete, source.messages.count <= (state.rowLimit ?? 0), request.presentation != "shotgun" {
+                await transcripts.prepareGroups(for: session)
+                let prepared = transcripts.groups(for: session)
+                guard prepared.structureVersion == state.version else { continue }
+                groups = prepared
+            }
+            guard let held = readers[id], held.lifetime == reader.lifetime, !Task.isCancelled else { return }
+            guard state == printState(held), transcripts.transcriptReadStatus(for: session) == .current else { continue }
+            if state == held.printed, state.liveID == nil { return }
+            let displayed = transcripts.displayedTranscript(for: session)
+            let live = state.liveID.flatMap { transcripts.streamingTailBox(forMessage: $0).content }
+            let (input, first) = await Self.prepare(request, state: state, displayed: displayed, live: live,
+                firstMessageID: held.firstMessageID, groups: groups, wanted: { [weak self] folds in
+                    Task { @MainActor [weak self] in
+                        await transcripts.prepareToolHeadlines(folds)
+                        await self?.words(reader: id, messages: transcripts.displayedTranscript(for: session).messages)
+                    }
+                })
+            guard let latest = readers[id], latest.lifetime == reader.lifetime, !Task.isCancelled else { return }
+            guard state == printState(latest), transcripts.transcriptReadStatus(for: session) == .current else { continue }
+            if state == latest.printed, state.liveID == nil { return }
+            if let liveID = state.liveID, live != transcripts.streamingTailBox(forMessage: liveID).content { continue }
+            if let limit = state.rowLimit {
+                readers[id]?.firstMessageID = first
+                transcripts.holdRows(reader: id, for: session, count: limit, through: first)
+            }
+            readers[id]?.printed = state
+            await transcripts.press.update(reader: id, input: input)
             return
         }
-        let version = engine.transcripts.structureVersion(for: request.session)
-        let exchanges = engine.contactThreads.otherRooms
-        let otherRoomFailures = engine.contactThreads.otherRoomFailures
-        let liveID = engine.turns.streamingBubbleID(for: request.session)
-        let live = liveID.flatMap { engine.transcripts.streamingTailBox(forMessage: $0).content }
-        let displayed = engine.transcripts.displayedTranscript(for: request.session)
-        var messages = displayed.messages
-        let all = messages
-        let busy = engine.turns.busySessions.contains(request.session)
-        let queued = busy && all.contains { $0.metadata?.awaitingConsumption == true }
+    }
+
+    private func printState(_ reader: Reader) -> PrintState {
+        let session = reader.request.session
+        return PrintState(version: engine.transcripts.structureVersion(for: session), rowLimit: reader.rowLimit,
+            liveID: engine.turns.streamingBubbleID(for: session), busy: engine.turns.busySessions.contains(session),
+            title: engine.transcripts.firstConversationReceiptTitle,
+            exchanges: engine.contactThreads.otherRooms.filter { $0.sessionID != session },
+            otherRoomFailures: engine.contactThreads.otherRoomFailures)
+    }
+
+    @concurrent private static func prepare(_ request: TranscriptReaderRequest, state: PrintState, displayed: TranscriptReadout,
+        live: String?, firstMessageID: String?, groups: MessageGrouper.GroupedTranscript?,
+        wanted: @escaping @Sendable ([[ChatMessage]]) -> Void)
+        async -> (TranscriptPressInput<ChatMessage>, String?) {
+        let title = state.title
+        let otherRoomFailures = state.otherRoomFailures
+        let all = displayed.messages
+        var messages = all
+        var hasEarlierMessages = !displayed.isComplete
+        let queued = state.busy && all.contains { $0.metadata?.awaitingConsumption == true }
         let stopped = all.reduce(into: Set<String>()) { runs, message in
             guard message.role == "assistant", let run = message.runId else { return }
             if message.macChatCancelled { runs.insert(run) } else { runs.remove(run) }
@@ -344,9 +439,14 @@ final class BodyFaceTranscripts {
             }.map(\.id)
             let selected = Set(said).union(decisions)
             messages = messages.filter { selected.contains($0.id) }
+        } else if let limit = state.rowLimit {
+            let start = TranscriptGrouping.windowStart(all, limit: limit, anchors: [firstMessageID, state.liveID])
+            if start > 0 {
+                messages = Array(all[start...])
+                hasEarlierMessages = true
+            }
         }
-        let groups = MessageGrouper.projection(for: messages)
-        let transcripts = engine.transcripts
+        let selectedGroups = groups ?? MessageGrouper.projection(for: messages)
         let cards = TranscriptReadout(messages: messages).cardsByRow.mapValues { $0.map(\.model.id) }
         var trailing = ChatTurnFailure.read(all) == nil ? [] : [TranscriptBlock(id: TranscriptBlockID.trouble, messageID: TranscriptBlockID.trouble,
             role: "system", kind: .attachment(.trouble), source: "", lead: .message, foldGroup: nil)]
@@ -356,8 +456,8 @@ final class BodyFaceTranscripts {
             trailing.append(TranscriptBlock(id: id, messageID: id, role: "system",
                 kind: .reply(runs: [.init(text: detail)], ink: .quiet), source: detail, lead: .message, foldGroup: nil))
         }
-        let input = TranscriptPressInput(session: request.session, presentation: request.presentation, groups: Array(groups),
-            exchanges: exchanges.filter { $0.sessionID != request.session }, cards: cards,
+        let input = TranscriptPressInput(session: request.session, presentation: request.presentation, groups: Array(selectedGroups),
+            exchanges: state.exchanges, cards: cards,
             faceEpoch: (title ?? "") + (queued ? "|queued|" : "|") + stopped.sorted().joined(separator: ","), face: { message in
                 var face = TranscriptRowFace.read(message, receiptTitle: title)
                 guard face.seat == .right else { return face }
@@ -365,16 +465,9 @@ final class BodyFaceTranscripts {
                 else if let run = message.runId, stopped.contains(run) { face.line = "Stopped partway" }
                 return face
             },
-            wanted: { [weak self] rows in
-                Task { @MainActor in
-                    await transcripts.prepareToolFold(rows)
-                    await self?.words(reader: id, messages: transcripts.displayedTranscript(for: request.session).messages)
-                }
-            }, door: TranscriptDoor(trailing: trailing), liveID: liveID, liveText: live,
-            openingParagraphs: request.openingParagraphCount, hasEarlierMessages: !displayed.isComplete)
-        guard !Task.isCancelled, readers[id]?.lifetime == reader.lifetime else { return }
-        readers[id]?.printed = (version, exchanges, otherRoomFailures, title, busy)
-        await transcripts.press.update(reader: id, input: input)
+            wanted: wanted, door: TranscriptDoor(trailing: trailing), liveID: state.liveID, liveText: live,
+            openingParagraphs: request.openingParagraphCount, hasEarlierMessages: hasEarlierMessages, pageRows: state.rowLimit)
+        return (input, request.presentation == "shotgun" ? nil : messages.first?.id)
     }
 
     private func updateContact(_ id: UUID, reader: Reader, contact: String) async {
@@ -394,7 +487,8 @@ final class BodyFaceTranscripts {
     }
 
     private func words(reader: UUID, messages: [ChatMessage]) async {
-        let values = await engine.transcripts.presentation.words(messages.flatMap { ["headline:" + $0.id, "detail:" + $0.id] })
+        let keys = messages.lazy.filter { $0.role == "tool" }.flatMap { ["headline:" + $0.id, "detail:" + $0.id] }
+        let values = await engine.transcripts.presentation.words(Array(keys))
         guard readers[reader] != nil else { return }
         await engine.transcripts.press.words(reader: reader, values: values)
     }
@@ -436,9 +530,14 @@ final class BodyFaceTranscripts {
     }
 
     private func readConversation(_ session: String, transcript: TranscriptReadout) async throws -> ConversationFace {
-        let messages = transcript.messages
         let contact = conversationContact(session)
         let snapshot = await engine.pages.snapshots["inbox"]
+        return try await Self.conversation(session, transcript: transcript, contactName: contact?.name, snapshot: snapshot)
+    }
+
+    @concurrent private static func conversation(_ session: String, transcript: TranscriptReadout,
+        contactName: String?, snapshot: PartFaceSnapshot?) async throws -> ConversationFace {
+        let messages = transcript.messages
         let inbox = Dictionary((snapshot?.drawnFace?.sections.flatMap(\.rows) ?? []).map { ($0.id, $0) },
                                uniquingKeysWith: { first, _ in first })
         var attachments: [FaceResolvedAttachment] = []
@@ -475,7 +574,8 @@ final class BodyFaceTranscripts {
                     failure: row == nil ? .init(code: "approval_presentation_unavailable", message: "This approval could not be read from Inbox.",
                         cause: snapshot?.error?.message, effects: .none) : nil))
             }
-            if TranscriptRowFace.read(message, receiptTitle: nil).seat == .envelope {
+            if ChatShellConversationRow.isBridgeRouted(message.metadata?.origin),
+               TranscriptRowFace.read(message, receiptTitle: nil).seat == .envelope {
                 attachments.append(.init(id: TranscriptBlockID.words(message.id, 0), message: message.id, kind: "envelope", title: "Message",
                     text: message.content, resource: nil, card: nil, failure: nil))
             }
@@ -498,7 +598,7 @@ final class BodyFaceTranscripts {
         }
         var face = ConversationFace(session: session, state: .ready, actions: actions, attachments: attachments,
             waitingForPerson: waiting ? true : (transcript.isComplete ? false : nil), visibleReply: target)
-        face.contactName = contact?.name
+        face.contactName = contactName
         return face
     }
 
@@ -542,7 +642,14 @@ final class BodyFaceTranscripts {
             throw BodyFaceServices.failure("attachment_path_missing", "The saved attachment has no file path.")
         }
         let file = URL(fileURLWithPath: path)
-        return .init(id: UUID(), name: attachment.name ?? file.lastPathComponent,
-            bookmark: try file.bookmarkData(), writable: false)
+        let bookmark = try file.bookmarkData()
+        let id: UUID
+        if case let .present(device, inode, size, seconds, nanos, changed, changeNanos)? = SnapshotTailOpLog.fileStamp(file) {
+            let identity = "\(device):\(inode):\(size):\(seconds):\(nanos):\(changed):\(changeNanos)"
+            id = StableHash.sha256UUID(utf8: "nativeagent.attachment:\(identity):" + bookmark.base64EncodedString())
+        } else {
+            id = UUID()
+        }
+        return .init(id: id, name: attachment.name ?? file.lastPathComponent, bookmark: bookmark, writable: false)
     }
 }

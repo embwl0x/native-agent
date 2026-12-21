@@ -10,8 +10,12 @@ extension ExperienceStore {
 
     func attentionBatches(on route: String, openOnly: Bool = false) throws -> [Attention.BatchState] {
         try database().read { db in
-            try Self.attentionBatchIDs(on: route, openOnly: openOnly, in: db).map { id in
-                try Self.requireAttentionBatch(id, on: route, in: db)
+            let ids = try Self.attentionBatchIDs(on: route, openOnly: openOnly, in: db)
+            guard !ids.isEmpty else { return [] }
+            let records = try Self.attentionRecords(ids, in: db)
+            return try ids.map { id in
+                guard let state = try Self.attentionBatch(id, on: route, records: records) else { throw LawError.unknown(id) }
+                return state
             }
         }
     }
@@ -183,7 +187,8 @@ extension ExperienceStore {
     private static func attentionBatchIDs(on route: String, openOnly: Bool, in db: Database) throws -> [String] {
         if let orphan = try Int64.fetchOne(db, sql: """
             SELECT receipt.seq FROM detail AS receipt
-            LEFT JOIN detail AS batch ON receipt.once = receipt.kind || ':' || batch.once AND batch.source = receipt.source
+            LEFT JOIN detail AS batch ON batch.once = substr(receipt.once, length(receipt.kind) + 2)
+                AND receipt.once = receipt.kind || ':' || batch.once AND batch.source = receipt.source
                 AND batch.subject = receipt.subject AND batch.kind = ?
             WHERE receipt.source = ? AND receipt.subject = ? AND receipt.kind IN (?, ?, ?) AND batch.seq IS NULL LIMIT 1
             """, arguments: [Attention.batchKind, Attention.detailSource, route, Attention.batchClaimKind,
@@ -213,9 +218,29 @@ extension ExperienceStore {
     }
 
     private static func attentionBatch(_ id: String, on route: String, in db: Database) throws -> Attention.BatchState? {
-        func read<Value: Decodable>(_ type: Value.Type, kind: String, key: String) throws -> Value? {
-            guard let row = try Row.fetchOne(db, sql: "SELECT \(detailColumns) FROM detail WHERE once = ?", arguments: [key]) else { return nil }
+        try attentionBatch(id, on: route, records: attentionRecords([id], in: db))
+    }
+
+    private static func attentionRecords(_ ids: [String], in db: Database) throws -> [String: Detail] {
+        let keys = ids.flatMap { id in
+            [id, attentionKey(Attention.batchClaimKind, id), attentionKey(Attention.batchEndKind, id),
+                attentionKey(Attention.batchVerdictKind, id)]
+        }
+        let rows = try Row.fetchCursor(db, sql: "SELECT \(detailColumns) FROM detail WHERE once IN (SELECT value FROM json_each(?))",
+            arguments: [String(decoding: try JSONEncoder().encode(keys), as: UTF8.self)])
+        var records: [String: Detail] = [:]
+        while let row = try rows.next() {
             let detail = Detail(row: row)
+            guard let key = detail.once, records.updateValue(detail, forKey: key) == nil else {
+                throw Attention.RecordError.malformedDetail(detail.seq, "Ambiguous attention key")
+            }
+        }
+        return records
+    }
+
+    private static func attentionBatch(_ id: String, on route: String, records: [String: Detail]) throws -> Attention.BatchState? {
+        func read<Value: Decodable>(_ type: Value.Type, kind: String, key: String) throws -> Value? {
+            guard let detail = records[key], detail.once?.utf8.elementsEqual(key.utf8) == true else { return nil }
             guard detail.source == Attention.detailSource, detail.kind == kind, detail.subject == route else { throw LawError.reused(key) }
             do { return try decoder.decode(type, from: detail.row) }
             catch { throw Attention.RecordError.malformedDetail(detail.seq, error.localizedDescription) }

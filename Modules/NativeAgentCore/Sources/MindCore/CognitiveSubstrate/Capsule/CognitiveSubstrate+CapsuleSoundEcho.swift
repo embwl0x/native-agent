@@ -67,6 +67,7 @@ extension CognitiveSubstrate {
     struct SoundEchoSelection: Sendable, Equatable {
         var line: String?
         var wornSignature: String?
+        var sourceNodeIds: Set<UUID> = []
         var rutLine: String? = nil
         var rutFedAgain: Bool = false
 
@@ -197,13 +198,13 @@ extension CognitiveSubstrate {
                     "CognitiveSubstrate+CapsuleSoundEcho.swift:soundEchoSelection")]), turn: turn)
             }
         }
-        let fragged: [(fragment: String, tokens: Set<String>)] = ranked.compactMap { node in
+        let fragged: [(nodeId: UUID, fragment: String, tokens: Set<String>)] = ranked.compactMap { node in
             guard let f = soundEchoFragment(node.summary, maxCharacters: dyn.soundEchoFragmentMaxCharacters) else { return nil }
             if ruts.contains(where: { Self.containsRutPhrase(f, $0.phrase) }) {
                 dampedFragments = true
                 return nil
             }
-            return (f, Self.distinctiveEchoTokens(f))
+            return (node.id, f, Self.distinctiveEchoTokens(f))
         }
         guard !fragged.isEmpty else {
             return quiet()
@@ -215,11 +216,14 @@ extension CognitiveSubstrate {
         let wornFragmentTokens = Set(tokenCounts.filter { $0.value >= dyn.wornEchoThreshold }.keys)
 
         var fragments: [String] = []
+        var sourceNodeIds = Set<UUID>()
+        let previousNodeIds = read.capsulePresentationState.lastSoundEchoNodeIds
         var seen = Set<String>()
         var usedTokens = Set<String>()
         func pick() {
             for entry in fragged {
                 guard fragments.count < dyn.soundEchoCount else { return }
+                guard !previousNodeIds.contains(entry.nodeId) else { continue }
                 if !entry.tokens.isDisjoint(with: wornFragmentTokens) {
                     dampedFragments = true
                     continue
@@ -230,6 +234,7 @@ extension CognitiveSubstrate {
                 }
                 if seen.insert(entry.fragment.lowercased()).inserted {
                     fragments.append("\u{201C}\(entry.fragment)\u{201D}")
+                    sourceNodeIds.insert(entry.nodeId)
                     usedTokens.formUnion(entry.tokens)
                 }
             }
@@ -242,6 +247,7 @@ extension CognitiveSubstrate {
         return SoundEchoSelection(
             line: line,
             wornSignature: rutSignature,
+            sourceNodeIds: sourceNodeIds,
             rutLine: rutLine,
             rutFedAgain: rutFedAgain
         )
@@ -254,8 +260,6 @@ extension CognitiveSubstrate {
         }
         var kind: Kind
         var phrase: String
-        var count: Int
-        var window: Int
         var inNewest = false
         var signature: String { "\(kind.name):\(phrase)" }
     }
@@ -326,7 +330,6 @@ extension CognitiveSubstrate {
             .compactMap { entry in
                 VerbalRut.Kind(rawValue: entry.key.kind).map {
                     VerbalRut(kind: $0, phrase: entry.key.phrase,
-                              count: entry.value, window: replies.count,
                               inNewest: newestForms.contains(entry.key))
                 }
             }
@@ -336,33 +339,19 @@ extension CognitiveSubstrate {
         ruts.isEmpty ? nil : ruts.map(\.signature).sorted().joined(separator: "|")
     }
 
+    package static let verbalRutLineEnding = "repeatedly among replies still vivid to you"
+
     func verbalRutLine(_ ruts: [VerbalRut]) -> String? {
-        guard let first = ruts.first else { return nil }
-        guard ruts.count > 1 else { return verbalRutLine(first) }
-        func form(_ rut: VerbalRut) -> String {
+        guard !ruts.isEmpty else { return nil }
+        let named = ruts.map { rut in
             let phrase = rut.phrase.prefix(1).uppercased() + rut.phrase.dropFirst()
             switch rut.kind {
             case .address: return "\u{201C}, \(rut.phrase).\u{201D}"
             case .opener: return "\u{201C}\(phrase)\u{2026}\u{201D}"
             case .closer: return "\u{201C}\u{2026}\(rut.phrase)\u{201D}"
             }
-        }
-        let named = ruts.map { "\(form($0)) (\($0.count))" }.joined(separator: " and ")
-        let verb = ruts.allSatisfy { $0.kind == .address } ? "have closed lines" : "keep coming back"
-        return "- Sound: \(named) \(verb) in your last \(first.window) replies — let the moment pick the words"
-    }
-
-    func verbalRutLine(_ rut: VerbalRut) -> String {
-        let tally = "\(rut.count) of your last \(rut.window) replies"
-        let phrase = rut.phrase.prefix(1).uppercased() + rut.phrase.dropFirst()
-        switch rut.kind {
-        case .address:
-            return "- Sound: \u{201C}, \(rut.phrase).\u{201D} has closed a line in \(tally) — let the moment pick the word"
-        case .opener:
-            return "- Sound: you've opened \(tally) with \u{201C}\(phrase)\u{201D} — let the moment pick the words"
-        case .closer:
-            return "- Sound: you've closed \(tally) with \u{201C}\(phrase)\u{201D} — let the moment pick the words"
-        }
+        }.joined(separator: " and ")
+        return "- Sound: You've used \(named) \(Self.verbalRutLineEnding)"
     }
 
     static func trailingVocative(_ sentence: String) -> String? {
@@ -511,6 +500,8 @@ extension CognitiveSubstrate {
         let fragment = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard fragment.count >= 15 else { return nil }
         guard fragment.count <= maxCharacters else { return nil }
+        guard fragment.filter({ $0 == "\u{201C}" }).count == fragment.filter({ $0 == "\u{201D}" }).count,
+              fragment.filter({ $0 == "\"" }).count % 2 == 0 else { return nil }
         return fragment
     }
 

@@ -30,6 +30,19 @@ extension NotificationCenter {
 }
 
 public enum EventDeadlinePhysiology {
+    private static func observeStores(paths: Set<URL>, stores: Set<StoreChange.Store>,
+                                      receive: @escaping @Sendable (StoreChange.Store?) async -> Void) -> Task<Void, Never>? {
+        guard !paths.isEmpty || !stores.isEmpty else { return nil }
+        let changes = StoreChangeBus.shared.changes()
+        return Task {
+            for await change in changes {
+                guard !Task.isCancelled else { return }
+                if stores.contains(change.store) { await receive(change.store) }
+                else if !paths.isEmpty, paths.contains(change.path.standardizedFileURL) { await receive(nil) }
+            }
+        }
+    }
+
     public static func storeAndFileEvents(
         paths: [URL],
         stores: Set<StoreChange.Store> = [],
@@ -45,26 +58,16 @@ public enum EventDeadlinePhysiology {
             if let loopId, PhysiologySelfWriteRegistry.shared.isSelfWriteEcho(loopId: loopId) { return }
             continuation.yield(())
         }
-        let watcher = FileChangeWatcher(paths: Array(normalized)) { _ in
-            deliver()
-        }
-        let changes = StoreChangeBus.shared.changes()
-        let busTask = Task {
-            for await change in changes {
-                guard !Task.isCancelled else { return }
-                if stores.contains(change.store) || normalized.contains(change.path.standardizedFileURL) {
-                    deliver()
-                }
-            }
-        }
+        let watcher = normalized.isEmpty ? nil : FileChangeWatcher(paths: Array(normalized)) { _ in deliver() }
+        let busTask = observeStores(paths: normalized, stores: stores) { _ in deliver() }
         let notificationTokens = ObservationNotifications(
             center: .default, names: notifications
         ) { [continuation = pair.continuation] in
             continuation.yield(())
         }
         pair.continuation.onTermination = { _ in
-            watcher.cancel()
-            busTask.cancel()
+            watcher?.cancel()
+            busTask?.cancel()
             notificationTokens.cancel()
         }
         return pair.stream
@@ -127,13 +130,9 @@ public enum EventDeadlinePhysiology {
         let normalized = Set(paths.map(\.standardizedFileURL))
         let pair = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let files = ReadFiles(paths: normalized, directoryFiles: directoryFiles, fileReading: fileReading, changed: pair.continuation)
-        let changes = StoreChangeBus.shared.changes()
-        let bus = Task {
-            for await change in changes {
-                guard !Task.isCancelled else { return }
-                if stores.contains(change.store) { pair.continuation.yield("store:" + change.store.rawValue) }
-                else if normalized.contains(change.path.standardizedFileURL) { await files.receive() }
-            }
+        let bus = observeStores(paths: normalized, stores: stores) { store in
+            if let store { pair.continuation.yield("store:" + store.rawValue) }
+            else { await files.receive() }
         }
         let tokens = notifications.map { name in
             ObservationNotifications(center: .default, names: [name]) {
@@ -143,13 +142,13 @@ public enum EventDeadlinePhysiology {
         }
         notificationsArmed()
         pair.continuation.onTermination = { _ in
-            bus.cancel()
+            bus?.cancel()
             tokens.forEach { $0.cancel() }
             Task { await files.cancel() }
         }
         await files.start()
         return ReadEvents(stream: pair.stream, cancel: {
-            bus.cancel()
+            bus?.cancel()
             tokens.forEach { $0.cancel() }
             await files.cancel()
             pair.continuation.finish()
@@ -188,7 +187,7 @@ public enum EventDeadlinePhysiology {
         }
 
         func start() {
-            guard !stopped else { return }
+            guard !stopped, !paths.isEmpty else { return }
             receive(initial: true)
             let stream = events.stream
             eventTask = Task { [weak self] in

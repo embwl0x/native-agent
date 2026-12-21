@@ -58,7 +58,7 @@ extension BrowserActions {
                     with surroundings; without find the whole extracted text is returned (paged when large). full:true with find returns the whole \
                     text instead; in Chrome it starts at the first observed matching element (around applies to HTTP passages only). Includes requested/final \
                     URL, extraction outcome and omissions from the 1 MB response bound (32 MB for a PDF). \
-                    Other binary formats are unsupported. Every successful fetch writes a limited-retention source receipt: source_receipt.path and \
+                    Other binary formats are unsupported. Every successful HTTP fetch writes a limited-retention source receipt (Chrome text is cited by its snapshot ID; the file covers HTTP only): source_receipt.path and \
                     purpose explain the retained text and coverage for inspection/citation without refetching; files.read requires normal \
                     permissions. A missing receipt proves neither an empty source nor a need to refetch. DNS, refused connections and timeouts \
                     return distinct reasons.

@@ -1,9 +1,10 @@
 import CoreGraphics
 import AppKit
+import OSLog
 import Foundation
 import Observation
 import NativeAgentShared
-// Blueprint: | `TranscriptDocumentController+Interactions.swift` | Hit testing, hover, reveal, find and message actions |
+// Blueprint: | `TranscriptDocumentController+Interactions.swift` | Reading line and offset across conversation switches, hit testing, hover, reveal, find and message actions |
 
 extension TranscriptDocumentController {
     private func hit(atViewPoint point: NSPoint) -> (fragment: NSTextLayoutFragment, block: Int)? {
@@ -41,11 +42,15 @@ extension TranscriptDocumentController {
         guard asked.session == sessionID else { return }
         pendingPlace = nil
         if completeDocument, shown.blocks.isEmpty { revealMissing(); return }
-        guard !pendingOpen else { pendingReveal = asked; return }
+        guard !pendingOpen, holdsWhole(asked.message) else { pendingReveal = asked; return }
         pendingReveal = nil
         let positions = shown.blocks.indices.filter { shown.blocks[$0].messageID == asked.message }
         guard let first = positions.first else {
-            if completeDocument { revealMissing() } else { withCompleteDocument { [weak self] in self?.reveal(asked) } }
+            if completeDocument { revealMissing() }
+            else {
+                pendingReveal = asked
+                requestEarlier()
+            }
             return
         }
         let text = storage.string as NSString
@@ -72,39 +77,26 @@ extension TranscriptDocumentController {
 
     func restorePlace() {
         guard let place = pendingPlace, !pendingOpen else { return }
-        guard let position = index[place.block], shown.blocks[position].messageID == place.message,
+        guard let position = index[place.line.id], shown.blocks[position].messageID == place.message,
               shown.blocks[position].foldGroup.map({ folds.openFolds.contains($0) }) != false,
-              !hiddenLive.contains(place.block), let location = location(at: start(position)) else {
-            if placeScript == nil { placeScript = appliedScript } else if placeScript != appliedScript { pendingPlace = nil }
-            return
-        }
-        pendingPlace = nil
+              !hiddenLive.contains(place.line.id), let location = location(at: start(position)) else { return }
         layout.ensureLayout(for: NSTextRange(location: location))
-        guard let frame = layout.textLayoutFragment(for: location)?.layoutFragmentFrame else { return }
-        moving {
-            scroll(toOriginY: frame.minY + textView.textContainerOrigin.y - scrollView.contentInsets.top)
-            layout.textViewportLayoutController.layoutViewport()
-        }
-        following = reachesEnd ?? following
+        guard restore(place.line, at: position) else { return }
+        following = false
+        moving { layout.textViewportLayoutController.layoutViewport() }
+        guard !historyHeightOwed, pageRows != nil || completeDocument else { return }
+        pendingPlace = nil
+        following = reachesEnd ?? false
+        positionLog.debug("restored block=\(position) top=\(self.readingTop) height=\(self.textView.frame.height) following=\(self.following)")
         if following { landAtEnd() }
         didMove()
     }
 
     func topPlace() -> TranscriptPlace? {
-        guard let viewport = layout.textViewportLayoutController.viewportRange else { return nil }
-        let originY = textView.textContainerOrigin.y
-        let top = readingTop
-        var place: TranscriptPlace?
-        _ = layout.enumerateTextLayoutFragments(from: viewport.location, options: []) { fragment in
-            guard fragment.layoutFragmentFrame.maxY + originY > top else { return true }
-            let character = self.content.offset(from: self.content.documentRange.location, to: fragment.rangeInElement.location)
-            if let block = self.block(atCharacter: character), self.shown.blocks.indices.contains(block) {
-                let found = self.shown.blocks[block]
-                place = TranscriptPlace(message: found.messageID, block: found.id)
-            }
-            return false
-        }
-        return place
+        guard let line = recordPlace() else { return nil }
+        let message = shown.blocks[line.block].messageID
+        let first = shown.blocks[...line.block].last { $0.role == "user" || $0.role == "assistant" }
+        return TranscriptPlace(message: message, line: line, openingMessageID: first?.messageID ?? message)
     }
 
     func revealMissing() {
@@ -126,7 +118,7 @@ extension TranscriptDocumentController {
 
     func find(_ action: NSTextFinder.Action) {
         withCompleteDocument { [weak self] in
-            guard let self else { return }
+            guard let self, self.pageVisible else { return }
             if action == .showFindInterface { self.textView.window?.makeFirstResponder(self.textView) }
             self.textView.findInCompleteDocument(action)
         }
@@ -135,25 +127,31 @@ extension TranscriptDocumentController {
     func withCompleteDocument(_ action: @escaping @MainActor () -> Void) {
         if completeDocument { action(); return }
         completeActions.append(action)
-        requestCompleteDocument()
+        model.waitingForCompleteDocument = true
+        requestEarlier()
     }
 
     var hasPendingDocumentCommand: Bool { !completeActions.isEmpty }
 
-    func requestCompleteDocument() {
-        if !completeDocument {
-            completeRequested = true
-            model.waitingForCompleteDocument = true
-        }
-        guard !completeHeld else { return }
-        completeHeld = true
-        send(.transcriptReceipt(reader: readerID, receipt: .complete))
+    func requestEarlier() {
+        guard !quiet, !completeDocument, let pageRows, requestedPage == nil, model.pressIssue == nil else { return }
+        requestedPage = pageRows
+        let command = hasPendingDocumentCommand || pendingReveal != nil
+        model.waitingForCompleteDocument = command
+        send(.transcriptReceipt(reader: readerID, receipt: .earlier(forCommand: command)))
     }
 
+    func cancelHistoryCommands() {
+        requestedPage = nil
+        openingActions.removeAll()
+        completeActions.removeAll()
+        pendingReveal = nil
+        model.waitingForCompleteDocument = false
+    }
 
     func hover(atViewPoint point: NSPoint?) {
         guard !model.barHovered else { return }
-        if let point, let reach = hoverReach, model.hover != nil, reach.contains(point.y) { return }
+        if let point, let reach = hoverReach, model.hover != nil, reach.contains(point.y), !meetsTurnLine(reach) { return }
         guard let point, let hit = hit(atViewPoint: point) else {
             setHover(nil, code: nil)
             return
@@ -164,7 +162,10 @@ extension TranscriptDocumentController {
         if let fragment = hit.fragment as? TranscriptCodeFragment {
             let y = fragment.layoutFragmentFrame.minY + origin.y + fragment.topGap + fragment.headerHeight / 2
             let x = origin.x + containerWidth - TranscriptMetrics.gutter - TranscriptMetrics.codePadH
-            code = TranscriptCodeCopy(blockID: block.id, anchor: hostPoint(NSPoint(x: x, y: y)))
+            let half = NativeAgentShellLayout.controlHeight / 2
+            if !meetsTurnLine((y - half)...(y + half)) {
+                code = TranscriptCodeCopy(blockID: block.id, anchor: hostPoint(NSPoint(x: x, y: y)))
+            }
         }
         guard let message = actionable(block) else {
             setHover(nil, code: code)
@@ -183,6 +184,10 @@ extension TranscriptDocumentController {
         var seatsRight = false
         if case .user = shown.blocks[hit.block].kind { seatsRight = true }
         let bottom = fragment.layoutFragmentFrame.maxY + origin.y
+        guard !meetsTurnLine(bottom...(bottom + NativeAgentShellLayout.hoverBarStrip)) else {
+            setHover(nil, code: code)
+            return
+        }
         let x = origin.x + (seatsRight ? containerWidth - TranscriptMetrics.gutter : TranscriptMetrics.gutter)
         let anchor = hostPoint(NSPoint(x: x, y: bottom + 2))
         setHover(TranscriptHover(message: message, canRetry: canRegenerate(message), seatsRight: seatsRight, anchor: anchor), code: code)
@@ -216,7 +221,7 @@ extension TranscriptDocumentController {
         } == true
     }
 
-    private func holdsWhole(_ id: String) -> Bool { completeDocument || shown.blocks.first?.messageID != id }
+    private func holdsWhole(_ id: String) -> Bool { completeDocument || pageRows != nil || shown.blocks.first?.messageID != id }
 
     private func messageText(_ id: String, markdown: Bool) -> String? {
         let positions = shown.blocks.indices.filter { shown.blocks[$0].messageID == id }
@@ -224,20 +229,20 @@ extension TranscriptDocumentController {
     }
 
     func copyMessage(_ id: String) {
-        guard holdsWhole(id) else { withCompleteDocument { [weak self] in self?.copyMessage(id) }; return }
+        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.copyMessage(id) }; return }
         guard let text = messageText(id, markdown: false) else { showToast("No visible message text to copy."); return }
         showToast(MacClipboard.copy(text) ? "Copied" : MacClipboard.copyFailure)
     }
 
     func copyMarkdown(_ id: String) {
-        guard holdsWhole(id) else { withCompleteDocument { [weak self] in self?.copyMarkdown(id) }; return }
+        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.copyMarkdown(id) }; return }
         guard let text = messageText(id, markdown: true) else { showToast("No visible message text to copy."); return }
         showToast(MacClipboard.copy(text) ? "Copied as Markdown" : MacClipboard.copyFailure)
     }
 
     func copyCode(_ blockID: String) {
         guard let position = index[blockID], case .code(_, let text) = shown.blocks[position].kind else { return }
-        if !MacClipboard.copy(text.replacingOccurrences(of: "\u{2028}", with: "\n")) { showToast(MacClipboard.copyFailure) }
+        showToast(MacClipboard.copy(text.replacingOccurrences(of: "\u{2028}", with: "\n")) ? "Copied" : MacClipboard.copyFailure)
     }
 
     func readAloud(_ id: String) {
@@ -289,7 +294,7 @@ extension TranscriptDocumentController {
     }
 
     func remember(_ id: String) {
-        guard holdsWhole(id) else { withCompleteDocument { [weak self] in self?.remember(id) }; return }
+        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.remember(id) }; return }
         guard let client = appModel?.client, let text = messageText(id, markdown: false) else {
             showToast("No visible message text to remember.")
             return
@@ -305,7 +310,7 @@ extension TranscriptDocumentController {
     }
 
     func revise(_ id: String) {
-        guard holdsWhole(id) else { withCompleteDocument { [weak self] in self?.revise(id) }; return }
+        guard holdsWhole(id) else { openingActions.append { [weak self] in self?.revise(id) }; return }
         guard let text = messageText(id, markdown: true) else { showToast("No visible message text to revise."); return }
         model.revising = TranscriptRevision(session: sessionID, id: id, text: text)
     }

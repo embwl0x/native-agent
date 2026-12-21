@@ -16,8 +16,10 @@ CloudKit container. Keep NativeAgent open on the awake Mac.
    submitting the device request. If the phone remains unsigned, it shows
    the missing-key error and ends the attempt before sending a request.
    Once the Mac records the request, the phone keeps its code and directions
-   on screen and waits for Mac confirmation. **Cancel waiting** ends the wait
-   on the phone.
+   on screen and waits for Mac confirmation. **Stop waiting** ends the wait
+   on the phone. Every live trouble shows as a notice under the action, the
+   most actionable first and the rest folded behind **N more notices**: this
+   iPhone's saved pairing, the last **Check for Mac**, the last **Connect**.
 3. Match both four-character code groups shown on the phone to the request
    on the Mac, then choose **Pair** on the Mac. Wait for the phone to accept
    the Mac's confirmation.

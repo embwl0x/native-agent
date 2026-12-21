@@ -181,10 +181,20 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
             if !card { message.textExtent = rec.resolvedTextExtent(legacyExcerpt: legacyExcerpt) }
             message.toolEvents = rec.toolEvents ?? []
             if roleStr == "assistant" {
-                message.turnID = rec.metadata?.turnTraceId
-                message.failureDetail = rec.metadata?.error
-                message.completionState = rec.metadata?.failureWork != nil || rec.metadata?.error != nil ? "failed"
-                    : rec.metadata?.partial == true || rec.metadata?.cancelled == true ? "incomplete" : rec.metadata?.completionState
+                let meta = rec.metadata
+                message.turnID = meta?.turnTraceId
+                message.failureDetail = meta?.error
+                switch meta?.terminalState {
+                case "failed": message.completionState = "failed"
+                case "stopped": message.completionState = "incomplete"
+                case "waiting", "interrupted":
+                    message.completionState = "incomplete"
+                    message.failureDetail = meta?.error ?? meta?.terminalState
+                case "completed": message.completionState = "completed"
+                default:
+                    message.completionState = meta?.failureWork != nil || meta?.error != nil ? "failed"
+                        : meta?.partial == true || meta?.cancelled == true ? "incomplete" : meta?.completionState
+                }
             }
             return message
         }

@@ -3,20 +3,6 @@ import NativeAgentCore
 import SenseCore
 // Blueprint: | `TelegramTurns.swift` | `TelegramTurns`: retain ownership through receipt and ingress settlement |
 
-public struct TelegramLastUserMessage: Sendable, Equatable {
-    public let chatId: Int
-    public let text: String
-    public let message: TelegramMessage?
-    public let sessionId: String?
-
-    public init(chatId: Int, text: String, message: TelegramMessage? = nil, sessionId: String? = nil) {
-        self.chatId = chatId
-        self.text = text
-        self.message = message
-        self.sessionId = sessionId
-    }
-}
-
 public struct TelegramTurnSnapshot: Sendable, Equatable {
     public let isRunning: Bool
     public let promptPreview: String?
@@ -68,7 +54,6 @@ public actor TelegramTurns {
     private var isShuttingDown = false
     private var queuedTurns: [TelegramDestination: [QueuedTurn]] = [:]
     private var pausedQueueDestinations: Set<TelegramDestination> = []
-    private var lastMessages: [TelegramDestination: TelegramLastUserMessage] = [:]
     private var claimedCallbackIds: Set<String> = []
     private var callbackClaimOrder: [String] = []
     private let callbackClaimLimit = 512
@@ -102,24 +87,6 @@ public actor TelegramTurns {
 
     public func isUpdateProcessing(_ updateId: Int) -> Bool {
         inFlightUpdateIds.contains(updateId)
-    }
-
-    public func recordLastUserMessage(destination: TelegramDestination, text: String, message: TelegramMessage? = nil,
-                                      sessionId: String? = nil, updatingCurrent: Bool = false) {
-        if updatingCurrent, lastMessages[destination]?.message != message
-            || lastMessages[destination]?.sessionId != sessionId { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        lastMessages[destination] = TelegramLastUserMessage(
-            chatId: destination.chatId,
-            text: trimmed,
-            message: message,
-            sessionId: sessionId
-        )
-    }
-
-    public func lastUserMessage(destination: TelegramDestination) -> TelegramLastUserMessage? {
-        lastMessages[destination]
     }
 
     func startTrackedTurn(

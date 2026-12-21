@@ -104,7 +104,7 @@ public struct ToolResult: Sendable {
         remedy = fields["remedy"]
         isOpen = ChatToolOutcome.saysOutcomeOpen(payload)
         isWaitingInteraction = ChatToolOutcome.isWaitingInteraction(payload, verdict: outcome)
-        carriesFailureEvidence = ChatToolOutcome.carriesFailureEvidence(payload)
+        carriesFailureEvidence = outcome.isFailure
     }
 
     public func hasReadEvidence(completeOnly: Bool = false) -> Bool {

@@ -229,6 +229,14 @@ extension ToolDispatcher {
     ) async -> JSONValue {
         let runId = UUID().uuidString
         let started = Date()
+        if let held = ([executable] + args).first(where: { $0.contains("\0") }) {
+            let at = held.distance(from: held.startIndex, to: held.firstIndex(of: "\0") ?? held.startIndex)
+            return ChatToolOutcome.failure(error: ToolFailureError(
+                "The command holds a NUL character at offset \(at); a process argument ends at one, so it cannot be launched whole. Nothing ran.",
+                effects: .none, code: "nul_in_command", status: .refused,
+                instruction: "Send the command without the NUL; for binary bytes write a file and name it.", recovery: .correctArguments),
+                tool: toolName, effects: ToolFailureError.Effects.none)
+        }
         let readWords = ["shell", "bash"].contains(toolName)
             ? sourcePayloadForAudit.flatMap { AuthoredToolEffects.shellReadOnlyWords(["cmd": .string($0)]) } : nil
         let checkedLaunch: BuilderLaunch?

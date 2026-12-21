@@ -6,7 +6,7 @@ import MacNerves
 import DeskCore
 import MindCore
 import PersistenceCore
-// Blueprint: | `NativeAgentEngine+ScheduledWork.swift` | Attention's night (as many dreams as the day needs, one matter for them all) and the clock's part schedules, watches, scans and helpers |
+// Blueprint: | `NativeAgentEngine+ScheduledWork.swift` | Attention's night (as many dreams as the day needs, one matter for them all; each dream written reaches the mind through the record, as the owed happening its publication posts; a dream pass asked for by day runs the same way) and the clock's part schedules, watches, scans and helpers |
 
 extension NativeAgentEngine {
     static let calendarWatchWork = "scheduler:watch:" + ScheduledReads.calendarAction + ":on_change"
@@ -71,14 +71,20 @@ extension NativeAgentEngine {
     }
 
 
-    public static func sleep(dataRoot: URL, attended: Attended? = nil, parent: Turn? = nil) async -> MindStream.NightOutcome {
+    public static func sleep(dataRoot: URL, attended: Attended? = nil) async -> MindStream.NightOutcome {
         guard let stream = live.mind?.stream else { return .failed(cause: "The mind starts when setup finishes; there is no mind to sleep yet.") }
-        return await sleep(dataRoot: dataRoot, attended: attended, parent: parent, on: stream)
+        return await sleep(dataRoot: dataRoot, attended: attended, on: stream)
     }
 
-    static func sleep(dataRoot: URL, attended: Attended? = nil, parent: Turn? = nil, on stream: MindStream) async -> MindStream.NightOutcome {
+    public static func dreamNow(dataRoot: URL) async throws -> [String: Any] {
         let root = dataRoot.standardizedFileURL
-        return await stream.night(attended: attended, request: parent) { parent, beganAt in
+        return try await runDream(dataRoot: root, trigger: .manual,
+            parent: Turn(dataRoot: root, id: Turn.mintID(), session: Attention.stream))
+    }
+
+    static func sleep(dataRoot: URL, attended: Attended? = nil, on stream: MindStream) async -> MindStream.NightOutcome {
+        let root = dataRoot.standardizedFileURL
+        return await stream.night(attended: attended) { parent, beganAt in
             let evidence = await captureNightEvidence(dataRoot: root, at: beganAt)
             await dreamTheNight(dataRoot: root, parent: parent, beganAt: beganAt, evidence: evidence)
             await nightREM(dataRoot: root)
@@ -90,7 +96,7 @@ extension NativeAgentEngine {
         var lowers: [Date] = []
         var upper = max(Date(), beganAt)
         do {
-            let cutoff = try FileBackedDreamDiary(dataRoot: root).readCutoff()
+            let cutoff = try await DreamDiary(dataRoot: root).readCutoff()
             let mark = cutoff?.lastDreamedAt ?? beganAt.addingTimeInterval(-86_400)
             let retentionFloor = beganAt.addingTimeInterval(-14 * 86_400)
             let dreamLower: Date
@@ -140,19 +146,24 @@ extension NativeAgentEngine {
     ) async {
         var dreams: [[String: Any]] = []
         var detail: String?
+        var share = DreamNightShare(id: UUID())
         do {
             var response: [String: Any]
             repeat {
                 response = try await runDream(
-                    dataRoot: root, parent: parent, beganAt: beganAt, surface: false, evidence: evidence
+                    dataRoot: root, parent: parent, beganAt: beganAt, surface: false, evidence: evidence, night: share
                 )
                 dreams.append(response)
+                if share.total == nil { share.total = response["nightTotal"] as? Int }
+                share.covered += response["nightCovered"] as? Int ?? 0
             } while response["status"] as? String != "stopped" && response["remedy"] == nil
                 && response["moreMessagesRemain"] as? Bool == true && response["entriesWritten"] as? Int ?? 0 > 0
             if response["remedy"] == nil, (response["skipReason"] as? String) == "already_running" {
                 detail = "another dream run held the reservation while the night began"
             }
         } catch DreamREMCycleError.cycleDisabled(_, _) {
+        } catch DreamREMCycleError.afterDreaming(let failure, _) {
+            detail = failure
         } catch is CancellationError {
         } catch {
             detail = JSONValue.describe(error)

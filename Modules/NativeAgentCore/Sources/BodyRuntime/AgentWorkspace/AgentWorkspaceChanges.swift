@@ -169,8 +169,8 @@ enum AgentWorkspaceChanges {
                 "supporting_history": selected(history, ["excerpts", "hit_count", "has_more"])
             ])
         case "desk_read":
-            guard row["items"] != nil || row["item"] != nil || row["record"] != nil || row["matches"] != nil else { return nil }
-            return selected(row, ["items", "item", "record", "matches"])
+            guard row["items"] != nil || row["record"] != nil else { return nil }
+            return selected(row, ["items", "record", "children"])
         default: return nil
         }
     }

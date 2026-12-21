@@ -10,13 +10,15 @@ public struct DeskNote: Sendable, Equatable {
     public var author: String?
     public var releaseCondition: String?
     public var carriedOccurrence: String?
+    public var review: DeskReview?
 
-    public init(ts: String, text: String, author: String? = nil, releaseCondition: String? = nil, carriedOccurrence: String? = nil) {
+    public init(ts: String, text: String, author: String? = nil, releaseCondition: String? = nil, carriedOccurrence: String? = nil, review: DeskReview? = nil) {
         self.ts = ts
         self.text = text
         self.author = author
         self.releaseCondition = releaseCondition
         self.carriedOccurrence = carriedOccurrence
+        self.review = review
     }
 
     public func toJSON() -> JSONValue {
@@ -24,6 +26,7 @@ public struct DeskNote: Sendable, Equatable {
         if let author { fields["author"] = .string(author) }
         if let releaseCondition { fields["releaseCondition"] = .string(releaseCondition) }
         if let carriedOccurrence { fields["carriedOccurrence"] = .string(carriedOccurrence) }
+        fields["review"] = review?.json
         return .object(fields)
     }
 
@@ -39,8 +42,10 @@ public struct DeskNote: Sendable, Equatable {
         if let occurrence = obj["carriedOccurrence"]?.stringValue {
             guard obj["author"] == .string("agent"), MyQueueCarried.occurrenceDate(occurrence) != nil else { return nil }
         }
+        let review = obj["review"].flatMap(DeskReview.init(json:))
+        if obj["review"] != nil, review == nil || obj["author"] != .string("agent") { return nil }
         return DeskNote(ts: ts, text: text, author: obj["author"]?.stringValue,
-                        releaseCondition: obj["releaseCondition"]?.stringValue, carriedOccurrence: obj["carriedOccurrence"]?.stringValue)
+                        releaseCondition: obj["releaseCondition"]?.stringValue, carriedOccurrence: obj["carriedOccurrence"]?.stringValue, review: review)
     }
 }
 

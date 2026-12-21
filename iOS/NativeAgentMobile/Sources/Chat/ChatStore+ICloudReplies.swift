@@ -93,17 +93,25 @@ extension ChatStore {
             Self.cleanSessionID(selectedSessionID).map { $0 != incoming } ?? false
         } ?? false
         if elsewhere || (live && liveIsHistory(msg)) {
-            if live, MobileChatTerminal.classify(kind) != nil, let run = msg.correlationID, let record = pendingExchanges[run] {
-                settlePendingReply(run, placeholderId: record.placeholderID)
-                receiveTerminalReply(msg, runID: run, placeholderID: record.placeholderID, sessionID: record.sessionID,
-                                     visibleEffects: false, live: true)
+            if live, MobileChatTerminal.classify(kind) != nil, let run = msg.correlationID {
+                let record = pendingExchanges[run]
+                let tracked = liveTurnBubbles.removeValue(forKey: run)
+                if let tracked { streamingHintsByMessageId.removeValue(forKey: tracked) }
+                if let placeholder = record?.placeholderID ?? tracked {
+                    settlePendingReply(run, placeholderId: placeholder)
+                    receiveTerminalReply(msg, runID: run, placeholderID: placeholder,
+                                         sessionID: record?.sessionID ?? Self.cleanSessionID(msg.sessionID),
+                                         visibleEffects: false, live: true)
+                } else {
+                    markICloudReplyResolved(run)
+                }
             }
             return
         }
         acknowledgePublishedSession(msg.sessionID)
         if live {
             receiveLiveTurn(msg)
-        } else if ["progress", "notice", "tool_use", "tool_result"].contains(kind ?? "") {
+        } else if ["progress", "notice", "tool_use", "tool_result", "writing"].contains(kind ?? "") {
             receiveICloudProgress(msg)
         } else if kind == "text_delta" {
             receiveICloudTextDelta(msg)
@@ -271,7 +279,9 @@ extension ChatStore {
         }
         if kind == "writing" {
             let line = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { return }
+            guard !line.isEmpty, maxDeltaSeqByCorrelation[runId] == nil,
+                  pendingExchanges[runId]?.hasWords != true,
+                  existingBubble.flatMap({ id in messages.first(where: { $0.id == id }) })?.text.isEmpty != false else { return }
             let bubble = existingBubble ?? {
                 let reply = ChatMessage(role: .assistant, text: "", awaitingMacTranscript: true, runId: runId)
                 messages.append(reply)
@@ -302,6 +312,8 @@ extension ChatStore {
         defer { isLoadingHistory = false }
         do {
             _ = try await iCloudSyncEngine.shared.chatHistoryPage(sessionID: session, beforeID: oldest.id)
+        } catch is CancellationError {
+            errorBanner = "Earlier messages did not load: the request ended before the Mac answered. Load them again."
         } catch {
             errorBanner = "Earlier messages did not load: \(error.localizedDescription)"
         }
@@ -313,6 +325,8 @@ extension ChatStore {
         defer { isLoadingHistory = false }
         do {
             _ = try await iCloudSyncEngine.shared.chatHistoryPage(sessionID: session, throughID: id.uuidString, limit: 1)
+        } catch is CancellationError {
+            errorBanner = "The whole message did not load: the request ended before the Mac answered. Try again."
         } catch {
             errorBanner = "The whole message did not load: \(error.localizedDescription)"
         }
@@ -375,6 +389,7 @@ extension ChatStore {
         else { return }
         let clean = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        let speaking = pendingExchanges[correlationID]?.hasWords == true || !messages[idx].text.isEmpty
         let kind = msg.metadata?["kind"]
         if kind == "tool_use" || kind == "tool_result" {
             let seq = Int(msg.metadata?["toolSeq"] ?? "")
@@ -394,10 +409,10 @@ extension ChatStore {
             messages[idx] = bubble
             noteEvidencedActivity(correlationID: correlationID,
                                   activity: activity ?? ToolActivityPresentation.progress(clean))
-            streamingHintsByMessageId[placeholderId] = activity ?? ToolActivityPresentation.title(clean)
+            if !speaking { streamingHintsByMessageId[placeholderId] = activity ?? ToolActivityPresentation.title(clean) }
         } else {
             noteEvidencedActivity(correlationID: correlationID, activity: clean)
-            streamingHintsByMessageId[placeholderId] = clean
+            if !speaking { streamingHintsByMessageId[placeholderId] = clean }
         }
     }
 
@@ -417,11 +432,9 @@ extension ChatStore {
         reply.text = text
         if !live { reply.isStreaming = true }
         if let index { messages[index] = reply } else { messages.append(reply) }
+        streamingHintsByMessageId.removeValue(forKey: reply.id)
         if live { liveTurnBubbles[correlationID] = reply.id }
-        else {
-            onTalkReply?(correlationID, text, false, nil)
-            streamingHintsByMessageId.removeValue(forKey: reply.id)
-        }
+        else { onTalkReply?(correlationID, text, false, nil) }
     }
 
     func streamingHint(for message: ChatMessage) -> String {
@@ -444,15 +457,14 @@ extension ChatStore {
         pendingId: String,
         placeholderId: UUID,
         placeholderText: String,
-        banner: String,
-        awaitingMacTranscript: Bool = false
+        banner: String
     ) {
         pendingICloudPlaceholders.removeValue(forKey: pendingId)
         showsReplyWaitHint = false
         retiredPendingPlaceholders[pendingId] = placeholderId
         streamingHintsByMessageId.removeValue(forKey: placeholderId)
         maxDeltaSeqByCorrelation.removeValue(forKey: pendingId)
-        endPlaceholder(id: placeholderId, lifecycle: placeholderText, state: "failed", awaitingMacTranscript: awaitingMacTranscript)
+        endPlaceholder(id: placeholderId, lifecycle: placeholderText, state: "failed")
         errorBanner = banner
         onTalkReply?(pendingId, "", true, banner)
         releaseLoading(for: placeholderId)

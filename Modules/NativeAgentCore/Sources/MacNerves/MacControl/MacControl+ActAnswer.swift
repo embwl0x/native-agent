@@ -12,6 +12,20 @@ extension MacControl {
         var after: String?
         var press: String?
 
+        func verdict(held: Bool) -> MacActClosedLoop.ActClassification {
+            let named = "the readout \(handle)"
+            let sent = held ? "Nothing was sent because the act's effect was already held, and" : "The input went out, but"
+            guard let after else {
+                return .init(status: "acted_unobserved", reason: "answer_unreadable",
+                    note: "\(sent) \(named), named as where its answer arrives, could not be read back at the same element.")
+            }
+            guard MacActClosedLoop.normalizedLabel(after) != MacActClosedLoop.normalizedLabel(before) else {
+                return .init(status: "acted_unobserved", reason: "answer_unchanged",
+                    note: "\(sent) \(named) did not change. Its reading is in answer.value.")
+            }
+            return .init(status: "acted", note: "The answer arrived: \(named) changed after the act; its new reading is answer.value.")
+        }
+
         var receipt: JSONValue {
             .object([
                 "handle": .string(handle),
@@ -30,7 +44,7 @@ extension MacControl {
                 extra: ["effects": .string("none"), "answer": .string(wanted), "guidance": .string(guidance + " Nothing was acted on.")]))
         }
         guard let recorded = frame.readouts[wanted], recorded.handle == wanted else {
-            return refuse("answer_readout_unknown", "after.target names no readout in that look. Name a readout handle from the same mac.look structured:true.")
+            return refuse("answer_readout_unknown", "after.target names no readout in that look. " + MacFourVerbs.ActAfter.guidance)
         }
         guard let live = identityPercept.readouts.first(where: { $0.handle == wanted && $0.path == recorded.path }),
               live.role == recorded.role, live.handleAmbiguity == nil else {
@@ -55,17 +69,7 @@ extension MacControl {
         answer.press = intrinsic.status
         answer.after = readActAnswer(answer.native, loop: loop, context: context)
         loop.answer = answer
-        let named = "the readout \(answer.handle)"
-        let sent = held ? "Nothing was sent because the act's effect was already held, and" : "The input went out, but"
-        guard let after = answer.after else {
-            return .init(status: "acted_unobserved", reason: "answer_unreadable",
-                note: "\(sent) \(named), named as where its answer arrives, could not be read back at the same element.")
-        }
-        guard MacActClosedLoop.normalizedLabel(after) != MacActClosedLoop.normalizedLabel(answer.before) else {
-            return .init(status: "acted_unobserved", reason: "answer_unchanged",
-                note: "\(sent) \(named) did not change; the answer has not arrived there.")
-        }
-        return .init(status: "acted", note: "The answer arrived: \(named) changed after the act; its new reading is answer.value.")
+        return intrinsic.status == "acted_mismatch" ? intrinsic : answer.verdict(held: held)
     }
 
     private func readActAnswer(_ native: MacAXNativeElementIdentity, loop: MacClosedLoopAct, context: MacOperationContext) -> String? {

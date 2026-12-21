@@ -2,7 +2,7 @@ import NativeAgentShared
 import Foundation
 import PersistenceCore
 
-// Blueprint: | `DeskSequencing.swift` | `DeskSequencing.compute`: blockedness derives from edges without unblocking writes |
+// Blueprint: | `DeskSequencing.swift` | Direct blockers for current work and full dependency plans for readiness |
 
 let deskMaxGraphDepth = 512
 
@@ -16,6 +16,7 @@ public enum DeskSequencing {
         public var blockedByCycle: Bool
         public var doneCount: Int
         public var totalCount: Int
+        public var heldBy: String?
 
         public init(
             handle: String,
@@ -24,7 +25,8 @@ public enum DeskSequencing {
             isReady: Bool = false,
             blockedByCycle: Bool = false,
             doneCount: Int = 0,
-            totalCount: Int = 0
+            totalCount: Int = 0,
+            heldBy: String? = nil
         ) {
             self.handle = handle
             self.effectiveBlockers = effectiveBlockers
@@ -33,6 +35,7 @@ public enum DeskSequencing {
             self.blockedByCycle = blockedByCycle
             self.doneCount = doneCount
             self.totalCount = totalCount
+            self.heldBy = heldBy
         }
     }
 
@@ -73,7 +76,7 @@ public enum DeskSequencing {
     }
 
     public static func isActionableBlocked(_ item: DeskItem, now: Date) -> Bool {
-        item.status == .blocked && !item.requiresOwnerInput && !isDeferred(item, now: now)
+        item.status == .blocked && !item.waitsOnParty && !isDeferred(item, now: now)
     }
 
     public static func parseDeferStamp(_ raw: String) -> Date? {
@@ -85,23 +88,30 @@ public enum DeskSequencing {
     }
 
 
+    package static func directBlockers(of item: DeskItem, lookup: (String) -> DeskItem?,
+                                       label: (DeskItem) -> String = { $0.handle }) -> [String] {
+        item.blockedOn.compactMap { handle in
+            guard handle != item.handle else { return nil }
+            if handle.hasPrefix("exp:") { return handle }
+            guard let dependency = lookup(handle), !dependency.status.isTerminal else { return nil }
+            return label(dependency)
+        }
+    }
+
     public static func compute(_ state: DeskState, now: Date = Date()) -> Plan {
-        let items = state.items
+        compute(items: state.items, now: now)
+    }
+
+    package static func compute(items: [DeskItem], now: Date) -> Plan {
         let children = Dictionary(grouping: items, by: \.parent)
         var byHandle: [String: DeskItem] = [:]
         byHandle.reserveCapacity(items.count)
         for item in items { byHandle[item.handle] = item }
 
-        func blocks(_ handle: String) -> Bool {
-            if handle.hasPrefix("exp:") { return true }
-            guard let item = byHandle[handle] else { return false }
-            return !item.status.isTerminal
-        }
-
         var effectiveBlockers: [String: [String]] = [:]
         var deferred: [String: Bool] = [:]
         for item in items {
-            effectiveBlockers[item.handle] = item.blockedOn.filter { $0 != item.handle && blocks($0) }
+            effectiveBlockers[item.handle] = directBlockers(of: item, lookup: { byHandle[$0] })
             deferred[item.handle] = isDeferred(item, now: now)
         }
 
@@ -125,22 +135,22 @@ public enum DeskSequencing {
             return reached
         }
 
-        func ancestorObstructs(_ handle: String) -> Bool {
+        func obstructingAncestor(_ handle: String) -> String? {
             var seen: Set<String> = [handle]
             var current = byHandle[handle]?.parent
             var depth = 0
             while let cur = current, depth < deskMaxGraphDepth, seen.insert(cur).inserted {
                 depth += 1
-                guard let ancestor = byHandle[cur] else { return false }
-                if ancestor.status == .blocked || ancestor.requiresOwnerInput || ancestor.blockedReason?.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty == false { return true }
-                if deferred[cur] == true { return true }
-                if waitsOutsideSubtree.contains(cur) { return true }
-                if let blockers = effectiveBlockers[cur], !blockers.isEmpty, seen.isDisjoint(with: needed(by: cur)) { return true }
-                if onCycle.contains(cur) { return true }
+                guard let ancestor = byHandle[cur] else { return nil }
+                if ancestor.status == .blocked || ancestor.waitsOnParty || ancestor.blockedReason?.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty == false { return cur }
+                if deferred[cur] == true { return cur }
+                if waitsOutsideSubtree.contains(cur) { return cur }
+                if let blockers = effectiveBlockers[cur], !blockers.isEmpty, seen.isDisjoint(with: needed(by: cur)) { return cur }
+                if onCycle.contains(cur) { return cur }
                 current = ancestor.parent
             }
-            return false
+            return nil
         }
 
         var plans: [String: ItemPlan] = [:]
@@ -155,7 +165,7 @@ public enum DeskSequencing {
                 if blockers.contains(where: { !internalHandles.contains($0) }) { waitsOutsideSubtree.insert(item.handle) }
             }
             let ready = !item.status.isTerminal && item.status != .blocked
-                && !item.requiresOwnerInput
+                && !item.waitsOnParty
                 && item.blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
                 && blockers.isEmpty
                 && !isDef
@@ -171,8 +181,10 @@ public enum DeskSequencing {
             )
         }
 
-        for item in items where plans[item.handle]?.isReady == true && ancestorObstructs(item.handle) {
+        for item in items where plans[item.handle]?.isReady == true {
+            guard let ancestor = obstructingAncestor(item.handle) else { continue }
             plans[item.handle]?.isReady = false
+            plans[item.handle]?.heldBy = ancestor
         }
         return Plan(byHandle: plans, nextUp: nextUp(in: items, plans: plans), children: children)
     }

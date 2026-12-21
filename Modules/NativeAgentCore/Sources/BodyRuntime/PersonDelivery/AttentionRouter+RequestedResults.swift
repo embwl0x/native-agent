@@ -4,9 +4,30 @@ import SenseCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AttentionRouter+RequestedResults.swift` | Result and bot-condition matters; a retry keeps the first body and destination; transcript acknowledgement follows every door's acceptance |
+// Blueprint: | `AttentionRouter+RequestedResults.swift` | Direct and recovered private helper reports share one checked delivery per run. Requested results and person notifications acknowledge after acceptance |
 
 extension AttentionRouter {
+    func deliverBrief(_ id: UUID, from shelf: ShelfStore) async throws {
+        let key = shelf.indexedPath(id)
+        guard postingBriefs.insert(key).inserted else { return }
+        defer { postingBriefs.remove(key) }
+        guard let entry = try shelf.pendingBrief(id), let brief = entry.agentBrief else { return }
+        let owner = "bot:" + entry.botId.uuidString
+        let name = TurnSecretRedactor.redactDisplayText(brief.name).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let status = entry.runtimeStatus.rawValue + (entry.completedWithIncompleteCoverage
+            ? " · coverage incomplete" : entry.conditionMet == nil ? " · uncertain" : "")
+        let evidence = entry.uncertainties + [entry.actualReply]
+        let report = TurnSecretRedactor.redactText(evidence.filter { !$0.isEmpty }.joined(separator: "\n"))
+        let cut = report.count > Happening.showsLimit ? " · excerpt" : ""
+        let read = "bot.reply {\"id\":\"\(entry.id.uuidString)\",\"bot_id\":\"\(entry.botId.uuidString)\"}"
+        var news = Happening(.returned, subject: owner, door: owner,
+            words: "Private helper report from \(name.prefix(60)) · \(status)\(cut) · \(read)",
+            once: "helper-brief:" + entry.id.uuidString, peers: entry.sources, shows: report)
+        news.taskAccess = brief.access
+        try await Attention.postChecked(news, dataRoot: shelf.dataRoot)
+        try shelf.acknowledge(readerId: ShelfStore.conditionNotificationReaderID, entryIds: [id])
+    }
+
     public func retryRequestedResults(dataRoot: URL) async throws {
         guard !resultScanInFlight else { return }
         resultScanInFlight = true
@@ -89,6 +110,10 @@ extension AttentionRouter {
                     }
                 } else {
                     let entry = helpers[index - deliveries.count]
+                    if entry.agentBrief != nil {
+                        try await deliverBrief(entry.id, from: shelf)
+                        continue
+                    }
                     guard let title = entry.conditionNotificationTitle else {
                         throw StandingBotsError.corruptStore("condition notification title unavailable")
                     }

@@ -137,12 +137,12 @@ extension ApprovalChatCards {
         if let filer = runningTelegram(for: dataRoot) {
             _ = await filer.enqueueInteractionSettlement(id: id, sessionID: sessionID, dataRoot: dataRoot)
         }
-        var sessions: Set<String> = [sessionID]
+        var mirrorID: String?
         do {
             if let owed = try await interactionMatter(id, dataRoot: dataRoot)?.owes[Door.conversation("").key],
                let door = Door(address: owed.to), case .conversation(let mirror) = door,
-               NativeAgentChatSessionID.normalizedPathComponent(mirror) == mirror { sessions.insert(mirror) }
+               NativeAgentChatSessionID.normalizedPathComponent(mirror) == mirror { mirrorID = mirror }
         } catch { nativeLog("[approval-chat-card] mirror publication unavailable: %@", error.localizedDescription) }
-        await publishTranscriptChanges(sessionIDs: sessions, dataRoot: dataRoot)
+        await publishTranscriptChanges(sessionID: sessionID, mirrorID: mirrorID, dataRoot: dataRoot)
     }
 }

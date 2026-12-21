@@ -7,7 +7,8 @@ import SenseCore
 import DeskCore
 import ProviderRouting
 import MacNerves
-// Blueprint: | `ToolDispatcher+ContextTrace.swift` | Context and trace; refuse events without a verified session, exact session ID or scope:all. |
+import Synchronization
+// Blueprint: | `ToolDispatcher+ContextTrace.swift` | Shared scope resolution for events, receipts and kept calls, page access checks and validated script selections |
 
 
 extension ToolDispatcher {
@@ -72,21 +73,23 @@ extension ToolDispatcher {
     func impl_recent_trace_summary(turn: Turn, invocation: ChatToolInvocation, input: RecentTraceSummaryArgs) async throws -> JSONValue {
         let call = TraceSummaryCall(turn: turn, invocation: invocation, input: input)
         if let answer = try await traceSummaryFilters(call) { return answer }
-        let currentSession = ChatToolSessionInjection.currentSession(turn: turn)
-        var ownSessionOnly = turn.untrustedSteering
         let snapshot: TurnTraceRecentReader.Snapshot
         do {
-            if ownSessionOnly {
-                snapshot = try await readScopedTraceSnapshot(call, currentSession: currentSession)
+            if !turn.untrustedSteering,
+               let requested = try await readTraceSnapshot(call, sessionID: call.normalizedSessionFilter),
+               !turn.untrustedSteering {
+                snapshot = requested
             } else {
-                let globalSnapshot = try await readTraceSnapshot(call, sessionID: call.normalizedSessionFilter)
-                if turn.untrustedSteering {
-                    ownSessionOnly = true
-                    snapshot = try await readScopedTraceSnapshot(call, currentSession: currentSession)
-                } else {
-                    snapshot = globalSnapshot
+                guard let session = ChatToolSessionInjection.currentSession(turn: turn),
+                      call.normalizedSessionFilter == nil || call.normalizedSessionFilter == session,
+                      let scoped = try await readTraceSnapshot(call, sessionID: session) else {
+                    throw AutonomyGateError.toolDenied(reason: "This trace read requires the calling conversation. Retry there without specifying another session.")
                 }
+                call.currentSession = session
+                snapshot = scoped
             }
+        } catch let error as AutonomyGateError {
+            throw error
         } catch {
             return .object([
                 "status": .string("failed"),
@@ -96,41 +99,58 @@ extension ToolDispatcher {
                 "source": .string("detail"),
             ])
         }
-        call.ownSessionOnly = ownSessionOnly
-        call.currentSession = ownSessionOnly ? currentSession : nil
         call.witnesses = snapshot.events
-        if call.receiptID != nil, let message = snapshot.events.lazy.compactMap({ Self.messageFacts($0)?.id }).first,
-           !ownSessionOnly || currentSession != nil {
-            call.witnesses = try await TurnTraceRecentReader(dataRootOverride: dataRoot).read(
-                now: call.anchorDate ?? call.now, history: true, since: Date.distantPast, kinds: ["tool.dispatch"], message: message,
-                sessionID: ownSessionOnly ? currentSession : nil, includeFirstRetainedAt: false).events
+        if (call.receiptID != nil || call.turnID != nil), !call.receiptView || call.fields.contains("receipt") {
+            let messages = snapshot.events.compactMap { event in Self.messageFacts(event).map { (id: $0.id, at: event.ts) } }
+            if let first = messages.map(\.at).min() {
+                let witnesses = try await TurnTraceRecentReader(dataRootOverride: dataRoot).read(
+                    now: call.now, throughNow: true, history: true, since: first, kinds: ["tool.dispatch"], messages: Set(messages.map(\.id)),
+                    sessionID: call.effectiveSession, includeFirstRetainedAt: false)
+                guard call.ownSessionOnly || !turn.untrustedSteering else {
+                    throw AutonomyGateError.toolDenied(reason: "The trace scope changed while reading message facts.")
+                }
+                call.witnesses = witnesses.events
+                call.incompleteWitnesses = !witnesses.completeSequences
+            }
         }
         try traceSummaryRank(call, snapshot: snapshot)
-        try traceSummaryPage(call)
+        try traceSummaryPage(call, snapshot: snapshot)
         return try traceSummaryResponse(call, snapshot: snapshot)
     }
 
-    private func readScopedTraceSnapshot(_ call: TraceSummaryCall, currentSession: String?) async throws -> TurnTraceRecentReader.Snapshot {
-        guard let currentSession else { return TurnTraceRecentReader.Snapshot(events: []) }
-        if let filter = call.normalizedSessionFilter, filter != currentSession {
-            return TurnTraceRecentReader.Snapshot(events: [])
+    private func readTraceSnapshot(_ call: TraceSummaryCall, sessionID: String?) async throws -> TurnTraceRecentReader.Snapshot? {
+        let reader = TurnTraceRecentReader(dataRootOverride: dataRoot)
+        let onlyDispatches = call.since != nil && (call.nameFilter != nil || call.receiptView)
+            && call.completedTurns == nil && call.receiptID == nil && call.turnID == nil && call.kindFilter == nil
+        call.selection = nil
+        call.scannedCount = nil
+        if onlyDispatches, !call.receiptView, call.statusFilter == nil, let since = call.since,
+           let name = call.nameFilter, let pages = call.invocation[DispatchTracePages.self] {
+            let key = DispatchTracePages.Key(root: dataRoot, session: sessionID, action: name,
+                from: since.timeIntervalSince1970, through: call.now.timeIntervalSince1970)
+            if call.offset > 0, let page = pages.current.withLock({ $0 }), page.key == key,
+               try await reader.sameDispatchWindow(since: since, through: call.now, sessionID: sessionID,
+                   count: page.count, lastSeq: page.lastSeq) {
+                call.scannedCount = page.count
+                return .init(events: page.matches, lastSeq: page.lastSeq)
+            }
+            call.selection = key
         }
-        return try await readTraceSnapshot(call, sessionID: currentSession)
-    }
-
-    private func readTraceSnapshot(_ call: TraceSummaryCall, sessionID: String?) async throws -> TurnTraceRecentReader.Snapshot {
-        let settledTurn = call.kindFilter == TurnTraceEvent.dispatchSettledKind && call.turnID?.isEmpty == false ? call.turnID : nil
-        return try await TurnTraceRecentReader(dataRootOverride: dataRoot).read(now: call.anchorDate ?? call.now,
-            history: call.receiptID != nil || call.completedTurns != nil || call.turnID?.isEmpty == false || sessionID != nil,
+        let selected = try await reader.read(now: call.now, throughNow: true,
+            history: call.receiptID != nil || call.completedTurns != nil || call.turnID != nil || sessionID != nil,
             since: call.since ?? (call.receiptID != nil ? Date.distantPast : nil),
-            holding: call.receiptID != nil ? ["tool.dispatch"] : [],
-            trace: settledTurn,
-            kinds: call.receiptID != nil ? ["tool.dispatch"] : nil,
-            kindContains: call.receiptID == nil && call.completedTurns == nil && call.normalizedSessionFilter == nil
-                && call.turnID?.isEmpty != false
-                ? call.kindFilter : nil,
+            trace: call.turnID, kinds: onlyDispatches ? ["tool.dispatch"] : nil,
+            kindContains: call.readKind ? call.kindFilter : nil,
             receipt: call.receiptID,
             sessionID: sessionID, includeFirstRetainedAt: false)
+        guard call.receiptID != nil, call.completedTurns != nil else { return selected }
+        if call.turn.untrustedSteering {
+            guard let sessionID, sessionID == ChatToolSessionInjection.currentSession(turn: call.turn) else { return nil }
+        }
+        let terminals = try await reader.read(now: call.now, throughNow: true, history: true, since: call.since,
+            trace: call.turnID, kinds: Array(TurnTraceEvent.terminalKinds), sessionID: sessionID, includeFirstRetainedAt: false)
+        return .init(events: selected.events + terminals.events, unreadable: selected.unreadable + terminals.unreadable,
+                     limitReached: selected.limitReached || terminals.limitReached)
     }
 
     private func traceSummaryFilters(_ call: TraceSummaryCall) async throws -> JSONValue? {
@@ -140,6 +160,40 @@ extension ToolDispatcher {
                 throw AutonomyGateError.toolDenied(reason: "\(view) reads every conversation; a turn an untrusted agent steers reads only its own.")
             }
         }
+        let now = Date()
+        if let view = input.view, view != "receipts" {
+            var allowed: Set<String> = ["view"]
+            if input.scope == "all" { allowed.insert("scope") }
+            switch view {
+            case "calls": allowed.formUnion(["action", "limit", "before", "since", "scope", "session_id"])
+            case "usage":
+                allowed.formUnion(["by", "turn_id", "since"])
+                if input.by == "turn" { allowed.insert("limit") }
+            default: break
+            }
+            if let key = input.wire.keys.filter({ !allowed.contains($0) }).min() {
+                throw ToolFailureError("The \(view) view cannot apply \(key). Nothing was read.", argumentPath: key, effects: .none)
+            }
+        } else if input.by != nil {
+            throw ToolFailureError("by applies only to usage. Nothing was read.", argumentPath: "by", effects: .none)
+        }
+        var cutoff: Date?
+        if let raw = input.before {
+            guard let date = Double(raw).map(Date.init(timeIntervalSince1970:)) ?? TurnTraceEvent.parseISO8601(raw),
+                  date.timeIntervalSince1970.isFinite else {
+                throw ToolFailureError("before takes an ISO-8601 timestamp or epoch seconds. Nothing was read.", argumentPath: "before", effects: .none)
+            }
+            cutoff = min(date, now)
+        }
+        func filter(_ key: String, _ raw: String?) throws -> String? {
+            guard let raw else { return nil }
+            guard let value = raw.trimmedNonEmpty else {
+                throw ToolFailureError("\(key) must be nonblank. Nothing was read.", argumentPath: key, effects: .none,
+                                       code: "blank_filter", recovery: .correctArguments)
+            }
+            return value
+        }
+        let turnID = try filter("turn_id", input.turnID)
         if input.view == "model_calls" {
             try requireUntaintedGlobalRead("model_calls")
             let result = try await TurnTraceRecentReader(dataRootOverride: dataRoot).modelCalls()
@@ -150,12 +204,11 @@ extension ToolDispatcher {
         if usage {
             try requireUntaintedGlobalRead("usage")
         }
-        let now = Date()
         let requestedLimit = input.limit?.wire.exactIntegerValue ?? 10
         let limit = max(1, min(requestedLimit, 50))
         let offset = max(0, input.offset?.wire.exactIntegerValue ?? 0)
         let effectsOnly = input.effectsOnly == true
-        let receiptID = input.receiptID
+        let receiptID = try filter("receipt_id", input.receiptID)
         let receiptView = effectsOnly || input.view == "receipts"
         let since: Date?
         if let raw = input.since {
@@ -174,19 +227,22 @@ extension ToolDispatcher {
             guard ["model", "surface", "day", "turn"].contains(by), since <= now else {
                 throw AutonomyGateError.toolDenied(reason: "Usage requires by model, surface, day or turn and since no later than now.")
             }
-            let usageTurn = input.turnID?.trimmingCharacters(in: .whitespacesAndNewlines)
             let result = try await TurnTraceRecentReader(dataRootOverride: dataRoot).usage(since: since, now: now, by: by,
-                turn: usageTurn?.isEmpty == false ? usageTurn : nil, limit: by == "turn" ? limit : nil)
+                turn: turnID, limit: by == "turn" ? limit : nil)
             try requireUntaintedGlobalRead("usage")
             return result
         }
-        let sessionFilter = input.sessionID.trimmedNonEmpty
+        let sessionFilter = try filter("session_id", input.sessionID)
         switch input.scope {
         case nil, "conversation"?:
             if let sessionFilter {
                 call.normalizedSessionFilter = sessionFilter
-            } else if !receiptView, receiptID == nil {
-                call.normalizedSessionFilter = turn.verifiedSessionID.trimmedNonEmpty
+            } else if input.scope == "conversation" || (input.view != "calls" && !receiptView && receiptID == nil) {
+                guard let verified = turn.verifiedSessionID.trimmedNonEmpty else {
+                    throw ToolFailureError("Select a session_id or scope:all. No calling conversation was verified.",
+                                           argumentPath: "scope", effects: .none)
+                }
+                call.normalizedSessionFilter = verified
             }
         case "all"? where sessionFilter == nil: break
         case "all"?:
@@ -194,13 +250,21 @@ extension ToolDispatcher {
                                    argumentPath: "session_id", effects: .none)
         default: throw ToolFailureError("scope is conversation or all. Nothing was read.", argumentPath: "scope", effects: .none)
         }
+        if input.view == "calls" {
+            return try await traceCalls(turn: turn, input: input, since: since, through: cutoff, sessionID: call.normalizedSessionFilter)
+        }
         let completedTurns = (input.completedTurns?.wire.exactIntegerValue).map { max(1, min($0, 50)) }
-        let kindFilter = input.kind
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .flatMap { $0.isEmpty ? nil : $0 }
-        let nameFilter = input.name.map { ToolNameAliases.appAction(ToolNameAliases.canonical($0)) ?? $0.trimmingCharacters(
-            in: .whitespacesAndNewlines).lowercased() }
-            .flatMap { $0.isEmpty ? nil : $0 }
+        let kindFilter = try filter("kind", input.kind)?.lowercased()
+        let statusFilter = try filter("status", input.status)?.lowercased()
+        func selector(_ raw: String?) -> String? {
+            raw.map { ToolNameAliases.appAction(ToolNameAliases.canonical($0)) ?? $0.lowercased() }
+        }
+        let named = selector(try filter("name", input.name)), acted = selector(try filter("action", input.action))
+        if let named, let acted, named != acted {
+            return AppToolExecutor.doorRefusal("trace_action_conflict", "name and action select different actions.",
+                remedy: "correct_arguments", "Give one action, as name or as action.", extra: ["argument_path": .string("args.action")])
+        }
+        let nameFilter = named ?? acted
         if let kindFilter, ToolNameAliases.appAction(kindFilter) != nil || ToolNameAliases.isFoldedAction(kindFilter) {
             let action = ToolNameAliases.appAction(kindFilter) ?? kindFilter
             if let nameFilter, (ToolNameAliases.appAction(nameFilter) ?? nameFilter) != action {
@@ -214,64 +278,34 @@ extension ToolDispatcher {
             return AppToolExecutor.doorRefusal("trace_kind_is_tool", "kind selects an event type. name selects an action.",
                 remedy: "correct_route", "Read the dispatch events for this action.", next: ["action": .string("trace.recent"), "args": .object(next)])
         }
-        let statusFilter = input.status
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .flatMap { $0.isEmpty ? nil : $0 }
-        let turnID = input.turnID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         let fields = input.fields ?? []
         if fields.contains(where: { $0.isEmpty }) {
             throw ToolFailureError("fields takes 1–16 payload keys of at most 80 characters.", argumentPath: "fields", effects: .none)
         }
-        var anchorDate: Date?
-        if let raw = input.before {
-            guard let date = Double(raw).map(Date.init(timeIntervalSince1970:)) ?? TurnTraceEvent.parseISO8601(raw) else {
-                throw ToolFailureError("before takes the timestamp a next_call carries. Nothing was read.", argumentPath: "before", effects: .none)
-            }
-            anchorDate = min(date, now)
-        }
-        call.now = now; call.limit = limit; call.offset = offset; call.effectsOnly = effectsOnly; call.receiptID = receiptID
+        call.now = cutoff ?? now; call.limit = limit; call.offset = offset; call.effectsOnly = effectsOnly; call.receiptID = receiptID
         call.receiptView = receiptView; call.since = since; call.completedTurns = completedTurns; call.kindFilter = kindFilter
         call.nameFilter = nameFilter; call.statusFilter = statusFilter
-        call.turnID = turnID; call.fields = fields; call.anchorDate = anchorDate
+        call.turnID = turnID; call.fields = fields
         return nil
     }
 
     private func traceSummaryRank(_ call: TraceSummaryCall, snapshot: TurnTraceRecentReader.Snapshot) throws {
-        let turn = call.turn, normalizedSessionFilter = call.normalizedSessionFilter, anchorDate = call.anchorDate
-        let completedTurns = call.completedTurns, turnID = call.turnID, receiptView = call.receiptView
-        let sessionTurnIDs: Set<String>
-        if let normalizedSessionFilter {
-            sessionTurnIDs = Set(snapshot.events.compactMap { event in
-                event.sessionId == normalizedSessionFilter && event.turnId != "unknown"
-                    ? event.turnId
-                    : nil
-            })
-        } else {
-            sessionTurnIDs = []
+        let turn = call.turn, completedTurns = call.completedTurns, turnID = call.turnID, receiptView = call.receiptView
+        var events = snapshot.events
+        if let session = call.effectiveSession {
+            events.removeAll { $0.sessionId != session }
         }
-
-        var events = snapshot.events.filter { event in
-            !call.ownSessionOnly || call.currentSession.map { event.sessionId == $0 } == true
-        }.sorted(by: { $0.ts > $1.ts })
-        if let anchorDate { events = events.filter { $0.ts <= anchorDate } }
-        func completed(bySession: Bool, byTurn: Bool) -> [String] {
-            guard let completedTurns else { return [] }
-            var ids: [String] = []
+        events.sort { $0.ts > $1.ts }
+        var completedIDs: [String] = []
+        if let completedTurns {
             for event in events where TurnTraceEvent.isTerminalKind(event.kind) {
-                guard event.turnId != "unknown", !ids.contains(event.turnId),
-                      !bySession || normalizedSessionFilter == nil || sessionTurnIDs.contains(event.turnId),
-                      !byTurn || turnID?.isEmpty != false || event.turnId == turnID else { continue }
-                ids.append(event.turnId)
-                if ids.count == completedTurns { break }
+                guard event.turnId != "unknown", !completedIDs.contains(event.turnId),
+                      turnID == nil || event.turnId == turnID else { continue }
+                completedIDs.append(event.turnId)
+                if completedIDs.count == completedTurns { break }
             }
-            return ids
         }
-        let completedIDs = completed(bySession: true, byTurn: true)
-        call.completedWithoutSession = completed(bySession: false, byTurn: true)
-        call.completedWithoutTurn = completed(bySession: true, byTurn: false)
 
-        let anchor: JSONValue = events.first.map { JSONValue.string(String($0.ts.timeIntervalSince1970)) } ?? .null
         func nonReadReceipt(_ event: TurnTraceEvent) throws -> Bool {
             guard event.kind == "tool.dispatch", case .object(let payload) = event.payload,
                   payload["phase"] == .string("end") else { return false }
@@ -284,71 +318,77 @@ extension ToolDispatcher {
             return result["effects"] == .string("occurred")
                 || (policy?.read == false && (arguments != nil || policy?.readWhen.isEmpty == true))
         }
-        let classified = try events.map { (event: $0, nonRead: try receiptView && nonReadReceipt($0)) }
-        let ranked = receiptView ? classified.filter(\.nonRead) + classified.filter { !$0.nonRead } : classified
-        events = ranked.map(\.event)
-        call.sessionTurnIDs = sessionTurnIDs; call.events = events; call.completedIDs = completedIDs; call.anchor = anchor; call.ranked = ranked
+        if call.receiptID != nil, completedTurns != nil {
+            events.removeAll { $0.kind != "tool.dispatch" }
+        }
+        if receiptView {
+            var ranked: [TurnTraceEvent] = [], reads: [TurnTraceEvent] = []
+            ranked.reserveCapacity(events.count)
+            for event in events {
+                if try nonReadReceipt(event) { ranked.append(event) }
+                else { reads.append(event) }
+            }
+            call.nonReadCount = ranked.count
+            ranked.append(contentsOf: reads)
+            events = ranked
+        }
+        call.completedIDs = completedIDs; call.ranked = events
     }
 
-    private func traceSummaryPage(_ call: TraceSummaryCall) throws {
+    private func traceSummaryPage(_ call: TraceSummaryCall, snapshot: TurnTraceRecentReader.Snapshot) throws {
         let ranked = call.ranked, since = call.since, completedTurns = call.completedTurns, completedIDs = call.completedIDs
-        let turnID = call.turnID, normalizedSessionFilter = call.normalizedSessionFilter, sessionTurnIDs = call.sessionTurnIDs
+        let turnID = call.turnID
         let receiptID = call.receiptID, kindFilter = call.kindFilter, statusFilter = call.statusFilter, nameFilter = call.nameFilter
         let receiptView = call.receiptView, effectsOnly = call.effectsOnly, offset = call.offset, fields = call.fields, limit = call.limit
-        var remainingPayloadBytes = 8 * 1024
+        let payloadLimit = 8 * 1024
         var summaries: [JSONValue] = []
-        var matched = 0, summaryBytes = 0
+        var selected: [TurnTraceEvent] = []
+        var matched = 0, payloadBytes = 0, summaryBytes = 0
         var pageFull = false
         var withoutOne: [String: Int] = [:]
-        let witnesses = Dictionary(grouping: call.witnesses.compactMap { event in Self.messageFacts(event).map { (event: event, read: $0) } },
-                                   by: { $0.read.id }).mapValues { $0.sorted { $0.event.ts > $1.event.ts } }
-        for (event, nonRead) in ranked {
+        lazy var witnesses = Dictionary(grouping: call.witnesses.compactMap { event in Self.messageFacts(event).map { (event: event, read: $0) } },
+                                        by: { $0.read.id }).mapValues { $0.sorted { $0.event.ts > $1.event.ts } }
+        func payloadTitle(_ payload: [String: JSONValue]) -> String {
+            payload["name"]?.stringValue ?? payload["tool"]?.stringValue ?? payload["model"]?.stringValue ?? ""
+        }
+        func matchesName(_ name: String, in payload: [String: JSONValue]) -> Bool {
+            if payload["receipt"]?.objectValue?["action"]?.stringValue?.lowercased() == name { return true }
+            let title = payloadTitle(payload)
+            return name == (ToolNameAliases.appAction(ToolNameAliases.canonical(title)) ?? title.lowercased())
+        }
+        for (index, event) in ranked.enumerated() {
             let kind = event.kind
-            var payload: [String: JSONValue]
-            if case .object(let object) = event.payload {
-                payload = object
-            } else {
-                payload = [:]
-            }
-            let status = payload["status"]?.stringValue ?? ""
+            var payload = event.payload.objectValue ?? [:]
             if let receiptID {
                 guard payload["phase"] == .string("end"), case .object(let receipt)? = payload["receipt"],
                       receipt["id"] == .string(receiptID) else { continue }
             }
             if receiptView, kind != "tool.dispatch" || payload["phase"] != .string("end") { continue }
-            let title = payload["name"]?.stringValue
-                ?? payload["tool"]?.stringValue
-                ?? payload["model"]?.stringValue
-                ?? ""
-            let receipt = payload["receipt"]?.objectValue
-            let action = receipt?["action"]?.stringValue
-            let effected = if case .object(let receipt)? = payload["receipt"], receipt["preview"] != .bool(true),
+            let effected = if effectsOnly, index < call.nonReadCount, let receipt = payload["receipt"]?.objectValue,
+                receipt["preview"] != .bool(true),
                 receipt["resultClass"] == .string("succeeded"), case .object(let result)? = receipt["resultReceipt"],
-                result["effects"] != .string("none"), result["execution"] != .string("not_run") { nonRead } else { false }
+                result["effects"] != .string("none"), result["execution"] != .string("not_run") { true } else { false }
             var excluded: [String] = []
             if let since, event.ts < since { excluded.append("since") }
             if let turnID, !turnID.isEmpty, event.turnId != turnID { excluded.append("turn_id") }
-            if let normalizedSessionFilter, event.sessionId != normalizedSessionFilter, !sessionTurnIDs.contains(event.turnId) {
-                excluded.append("session_id")
-            }
             if let kindFilter, !kind.lowercased().contains(kindFilter) { excluded.append("kind") }
-            if let statusFilter, status.lowercased() != statusFilter { excluded.append("status") }
-            if let nameFilter, kind != "tool.dispatch" || (nameFilter != (ToolNameAliases.appAction(ToolNameAliases.canonical(title))
-                ?? title.lowercased()) && nameFilter != action?.lowercased()) { excluded.append("name") }
+            if let statusFilter, (payload["status"]?.stringValue ?? "").lowercased() != statusFilter { excluded.append("status") }
+            if let nameFilter, kind != "tool.dispatch" || !matchesName(nameFilter, in: payload) { excluded.append("name") }
             if effectsOnly, !effected { excluded.append("effects_only") }
-            func completes(_ ids: [String]) -> Bool { completedTurns == nil || ids.contains(event.turnId) }
-            if excluded.isEmpty, !completes(completedIDs) { withoutOne["completed_turns", default: 0] += 1 }
-            if excluded.count == 1 {
-                let selection = switch excluded[0] {
-                case "turn_id": call.completedWithoutTurn
-                case "session_id": call.completedWithoutSession
-                default: completedIDs
-                }
-                if completes(selection) { withoutOne[excluded[0], default: 0] += 1 }
+            if completedTurns != nil, !completedIDs.contains(event.turnId) {
+                if excluded.isEmpty { withoutOne["completed_turns", default: 0] += 1 }
+                continue
             }
-            guard excluded.isEmpty, completes(completedIDs) else { continue }
+            if excluded.count == 1 { withoutOne[excluded[0], default: 0] += 1 }
+            guard excluded.isEmpty else { continue }
             matched += 1
+            if call.selection != nil, matched <= DispatchTracePages.maximumMatches { selected.append(event) }
             guard matched > offset, summaries.count < limit, !pageFull else { continue }
+            let title = payloadTitle(payload)
+            let status = payload["status"]?.stringValue ?? ""
+            let receipt = payload["receipt"]?.objectValue
+            let action = receipt?["action"]?.stringValue
+            payload = TurnTracePersistLane.withoutCalled(payload)
             if let send = Self.messageFacts(event) {
                 var later: [JSONValue] = []
                 for key in ["accepted", "reached", "read"] {
@@ -398,8 +438,9 @@ extension ToolDispatcher {
                 summary["payload_keys"] = .array(payload.keys.sorted().prefix(30).map(JSONValue.string))
                 summary["receipt"] = payload["receipt"] ?? .null
             }
-            if !fields.isEmpty, remainingPayloadBytes > 2 {
+            if !fields.isEmpty {
                 var selected: [String: JSONValue] = [:]
+                var selectedBytes = "{}".utf8.count
                 var truncated = false
                 for key in fields {
                     guard let value = payload[key] else { continue }
@@ -410,16 +451,20 @@ extension ToolDispatcher {
                     var candidate = selected
                     candidate[key] = value
                     let redacted = TurnTraceRedactor.redactValue(.object(candidate))
-                    if try redacted.serializedData(pretty: false).count <= remainingPayloadBytes,
-                       case .object(let safe) = redacted {
+                    let bytes = try redacted.serializedData(pretty: false).count
+                    if bytes <= payloadLimit, case .object(let safe) = redacted {
                         selected = safe
+                        selectedBytes = bytes
                     } else {
                         truncated = true
                     }
                 }
-                let values = JSONValue.object(selected)
-                remainingPayloadBytes = max(0, remainingPayloadBytes - (try values.serializedData(pretty: false).count))
-                summary["payload"] = values
+                guard payloadBytes + selectedBytes <= payloadLimit else {
+                    pageFull = true
+                    continue
+                }
+                payloadBytes += selectedBytes
+                summary["payload"] = .object(selected)
                 summary["payload_truncated"] = .bool(truncated)
             }
             if !receiptView {
@@ -432,7 +477,16 @@ extension ToolDispatcher {
             }
             summaries.append(.object(summary))
         }
+        guard !pageFull || !summaries.isEmpty else {
+            throw ToolFailureError("One trace event exceeds the page budget. Narrow the requested fields or event filters.", effects: .none)
+        }
         call.summaries = summaries; call.matched = matched; call.withoutOne = withoutOne
+        if let key = call.selection, let pages = call.invocation[DispatchTracePages.self],
+           matched == selected.count, matched > offset + summaries.count, snapshot.completeSequences,
+           let lastSeq = snapshot.lastSeq, !selected.contains(where: { Self.messageFacts($0) != nil }) {
+            let page = DispatchTracePages.Selection(key: key, count: snapshot.events.count, lastSeq: lastSeq, matches: selected)
+            pages.current.withLock { $0 = page }
+        }
     }
 
     private static func messageFacts(_ event: TurnTraceEvent) -> (receipt: [String: JSONValue], facts: [String: JSONValue], id: String)? {
@@ -444,31 +498,22 @@ extension ToolDispatcher {
     }
 
     private func traceSummaryResponse(_ call: TraceSummaryCall, snapshot: TurnTraceRecentReader.Snapshot) throws -> JSONValue {
-        let input = call.input, turn = call.turn, invocation = call.invocation, offset = call.offset, events = call.events
-        let normalizedSessionFilter = call.normalizedSessionFilter, sessionTurnIDs = call.sessionTurnIDs, turnID = call.turnID
-        let anchor = call.anchor, completedIDs = call.completedIDs, completedTurns = call.completedTurns, receiptView = call.receiptView
+        let input = call.input, turn = call.turn, invocation = call.invocation, offset = call.offset
+        let normalizedSessionFilter = call.normalizedSessionFilter, turnID = call.turnID
+        let completedIDs = call.completedIDs, completedTurns = call.completedTurns, receiptView = call.receiptView
         let receiptID = call.receiptID, effectsOnly = call.effectsOnly
         var summaries = call.summaries
-        let candidateIDs = Array(events.filter { event in
-            TurnTraceEvent.isTerminalKind(event.kind) && (normalizedSessionFilter == nil || sessionTurnIDs.contains(event.turnId))
-        }.reduce(into: [String]()) { ids, event in
-            if event.turnId != "unknown", !ids.contains(event.turnId) { ids.append(event.turnId) }
-        }.prefix(6))
-        let missingTurn = turnID?.isEmpty == false && !events.contains { $0.turnId == turnID }
+        let missingTurn = turnID != nil && !call.ranked.contains { $0.turnId == turnID }
         let reads = summaries.compactMap { value -> (tool: String, input: [String: JSONValue], title: String)? in
             guard case .object(let row) = value, let id = row["turn_id"]?.stringValue else { return nil }
             return ("recent_trace_summary", ["turn_id": .string(id), "view": .string("receipts"), "session_id": row["session_id"] ?? .null], "Trace turn")
-        } + (missingTurn ? candidateIDs.map { id in
-            let session = events.first { $0.turnId == id && $0.sessionId != nil }?.sessionId
-            return ("recent_trace_summary", ["turn_id": .string(id), "view": .string("receipts"), "session_id": session.map(JSONValue.string)
-                ?? .null], "Trace turn")
-        } : [])
+        }
         let refs: [JSONValue]
         let refNote: String
         do {
             refs = try AgentWorkspace.readReferences(workspace: ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: jobStore),
                 reads, dataRoot: dataRoot)
-            refNote = "Open an observed read_ref or candidate_turn_ref with app {item:ref}; its exact turn and session are bound server-side."
+            refNote = "Open an observed read_ref with app {item:ref}. Its exact turn and session are bound server-side."
         } catch {
             refs = reads.map { _ in .null }
             refNote = "Read references were not saved: \(error.localizedDescription)"
@@ -490,9 +535,9 @@ extension ToolDispatcher {
             "status": .string(missingTurn ? "no_match" : "ok"),
             "lives": lives,
             "lives_note": .string(livesNote),
-            "detail": missingTurn ? .string("No matching turn appeared in the scanned window. Use an exact candidate_turn_id.") : .null,
-            "candidate_turn_ids": missingTurn ? .array(candidateIDs.map(JSONValue.string)) : .array([]),
-            "candidate_turn_refs": missingTurn ? .array(refs.suffix(candidateIDs.count).filter { $0 != .null }) : .array([]),
+            "detail": missingTurn ? .string("No matching turn appeared in this scope and time window.") : .null,
+            "candidate_turn_ids": .array([]),
+            "candidate_turn_refs": .array([]),
             "read_ref_note": .string(refNote),
             "source": .string("detail"),
             "sources": .array([.string("detail")]),
@@ -501,9 +546,9 @@ extension ToolDispatcher {
             "completed_turn_ids": .array(completedIDs.map(JSONValue.string)),
             "requested_completed_turns": completedTurns.map { .int(Int64($0)) } ?? .null,
             "shown_note": .string("shown is an action label, not evidence that the screen moved."),
-            "scanned_count": .int(Int64(snapshot.events.count)),
-            "session_id": (normalizedSessionFilter ?? call.currentSession).map(JSONValue.string) ?? .null,
-            "scope": .string(normalizedSessionFilter != nil || call.ownSessionOnly
+            "scanned_count": .int(Int64(call.scannedCount ?? snapshot.events.count)),
+            "session_id": call.effectiveSession.map(JSONValue.string) ?? .null,
+            "scope": .string(call.effectiveSession != nil
                 ? "session" : "all: every conversation and the background life (rows with session_id null)"),
         ]
         if receiptView {
@@ -511,13 +556,13 @@ extension ToolDispatcher {
                 Non-read actions first, then reads; newest first within each group. For recorded effects, read the id as receipt_id with fields:["receipt"].
                 """)
         }
-        if receiptID != nil, summaries.isEmpty {
+        if receiptID != nil, call.matched == 0 {
             response["status"] = .string("unavailable")
             response["detail"] = .string(call.withoutOne.values.contains { $0 > 0 }
                 ? "The receipt is retained, but another restriction excludes it; emptied_by names which."
                 : !snapshot.completeSequences
                 ? "The receipt was not found in incomplete retained evidence. Its absence and the operation's outcome are unknown; do not replay it."
-                : "No retained dispatch receipt matches receipt_id. This does not establish the original operation's outcome; do not replay it.")
+                : "No dispatch receipt matches receipt_id in this scope and time window with these filters. This read cannot establish the outcome. Do not replay it.")
         }
         if effectsOnly {
             response["effects_note"] = .string("""
@@ -526,11 +571,10 @@ extension ToolDispatcher {
                 """)
         }
         if call.matched == 0 {
-            let readKind = completedTurns == nil && normalizedSessionFilter == nil && turnID?.isEmpty != false
             let filters: [(name: String, given: Bool, inRead: Bool)] = [
-                ("since", call.since != nil, true), ("completed_turns", completedTurns != nil, false),
-                ("turn_id", turnID?.isEmpty == false, call.kindFilter == TurnTraceEvent.dispatchSettledKind),
-                ("session_id", normalizedSessionFilter != nil, true), ("kind", call.kindFilter != nil, readKind),
+                ("since", call.since != nil, true), ("before", input.before != nil, true),
+                ("completed_turns", completedTurns != nil, false), ("turn_id", turnID != nil, true),
+                ("session_id", normalizedSessionFilter != nil, true), ("kind", call.kindFilter != nil, call.readKind),
                 ("status", call.statusFilter != nil, false), ("name", call.nameFilter != nil, false), ("effects_only", effectsOnly, false),
                 ("receipt_id", receiptID != nil, true)]
             let rows: [JSONValue] = filters.filter { $0.given }.map { filter in
@@ -552,25 +596,27 @@ extension ToolDispatcher {
             response["next_call"] = .null
             if hasMore {
                 var next = input.wire
-                next["session_id"] = normalizedSessionFilter.map(JSONValue.string)
+                if call.ownSessionOnly { next["scope"] = .string("conversation") }
+                next["session_id"] = call.effectiveSession.map(JSONValue.string)
                 next["offset"] = .int(Int64(offset + count))
-                next["before"] = anchor
+                next["before"] = .string(String(call.now.timeIntervalSince1970))
                 response["next_call"] = .object(["tool": .string("app"), "input": .object(["action": .string("trace.recent"), "args": .object(next)])])
             }
             var coverage = "Showing \(count) of \(call.matched) matches in the scanned window."
             if !snapshot.completeSequences { coverage += " The scan was incomplete." }
+            if call.incompleteWitnesses { coverage += " Later message facts may be incomplete." }
             if hasMore { coverage += " More matches remain. Follow next_call." }
             if response["emptied_by"] != nil {
                 coverage += " emptied_by counts, for each restriction, the rows in this window that every other restriction lets through."
             }
             if call.matched == 0, let since = call.since {
-                coverage += " Nothing matched since \(NativeTimestampFormat.localInstant(since.ISO8601Format(), in: .current)); "
-                    + "without since the read covers the whole retained window."
+                coverage += " Nothing matched since \(NativeTimestampFormat.localInstant(since.ISO8601Format(), in: .current)) in this window."
             }
-            if hasMore || !snapshot.completeSequences || offset > 0 {
+            let complete = snapshot.completeSequences && !call.incompleteWitnesses
+            if hasMore || !complete || offset > 0 {
                 coverage += " Absence from this page proves nothing."
             }
-            response["coverage"] = .object(["complete": .bool(snapshot.completeSequences), "note": .string(coverage)])
+            response["coverage"] = .object(["complete": .bool(complete), "note": .string(coverage)])
             return .object(response)
         }
         if receiptView { return page(summaries.count) }
@@ -586,7 +632,28 @@ extension ToolDispatcher {
 
 }
 
+final class DispatchTracePages: ToolInvocationPart, Sendable {
+    static let unset: DispatchTracePages? = nil
+    static let maximumMatches = 256
+    struct Key: Sendable, Equatable {
+        let root: URL
+        let session: String?
+        let action: String
+        let from: TimeInterval
+        let through: TimeInterval
+    }
+    struct Selection: Sendable {
+        let key: Key
+        let count: Int
+        let lastSeq: Int64
+        let matches: [TurnTraceEvent]
+    }
+    let current = Mutex<Selection?>(nil)
+}
+
 private final class TraceSummaryCall {
+    var selection: DispatchTracePages.Key?
+    var scannedCount: Int?
     let turn: Turn
     let invocation: ChatToolInvocation
     let input: RecentTraceSummaryArgs
@@ -604,17 +671,18 @@ private final class TraceSummaryCall {
     var normalizedSessionFilter: String?
     var turnID: String?
     var fields: [String] = []
-    var anchorDate: Date?
-    var ownSessionOnly = false
+    var readKind: Bool {
+        receiptID == nil && completedTurns == nil && ((normalizedSessionFilter == nil && turnID == nil)
+            || (turnID != nil && kindFilter == TurnTraceEvent.dispatchSettledKind))
+    }
     var currentSession: String?
-    var sessionTurnIDs: Set<String> = []
-    var events: [TurnTraceEvent] = []
+    var ownSessionOnly: Bool { currentSession != nil }
+    var effectiveSession: String? { currentSession ?? normalizedSessionFilter }
     var witnesses: [TurnTraceEvent] = []
+    var incompleteWitnesses = false
     var completedIDs: [String] = []
-    var completedWithoutSession: [String] = []
-    var completedWithoutTurn: [String] = []
-    var anchor: JSONValue = .null
-    var ranked: [(event: TurnTraceEvent, nonRead: Bool)] = []
+    var ranked: [TurnTraceEvent] = []
+    var nonReadCount = 0
     var summaries: [JSONValue] = []
     var matched = 0
     var withoutOne: [String: Int] = [:]

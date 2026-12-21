@@ -2,7 +2,7 @@ import Foundation
 import DeskCore
 import MacNerves
 import NativeAgentShared
-// Blueprint: | `LivingStatusOwner.swift` | Coalesce and publish living-status readings |
+// Blueprint: | `LivingStatusOwner.swift` | Coalesce living readings and skip repeated Desk counts and failures |
 
 public actor LivingStatusOwner {
     public struct Reading: Equatable, Sendable {
@@ -14,6 +14,7 @@ public actor LivingStatusOwner {
     public private(set) var reading = Reading()
     private let latest = LatestRead()
     private var coalescer = LivingStatusRefreshCoalescer()
+    private var lastDesk: DeskReading?
     private var listeners: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     public init() {}
@@ -38,10 +39,13 @@ public actor LivingStatusOwner {
         changed()
     }
 
-    public func refresh(view: CognitionViewFacade, desk: DeskFacade) async {
+    public func refresh(view: CognitionViewFacade, desk: DeskFacade, deskOnly: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        if !deskOnly { lastDesk = nil }
         guard coalescer.requestRefresh() else { return }
         repeat {
             _ = await latest.read({ await read(view: view, desk: desk) }, publish: { outcome in
+                guard let outcome else { return }
                 let previousSnapshot = reading.livingSnapshot
                 let previousStatus = reading.livingRefreshStatus
                 if outcome.snapshot != nil || outcome.failed.isEmpty { reading.livingSnapshot = outcome.snapshot }
@@ -54,39 +58,54 @@ public actor LivingStatusOwner {
                     changed()
                 }
             })
-            guard !Task.isCancelled else { coalescer.cancel(); return }
+            guard !Task.isCancelled else { lastDesk = nil; coalescer.cancel(); return }
         } while coalescer.completePass()
     }
 
+    private struct DeskReading: Equatable {
+        var active = 0, blocked = 0, waiting = 0, approvals = 0
+        var failed: [String] = []
+
+        init(page: DeskPageSnapshot, issue: String?) {
+            if let issue { failed.append("Desk live updates: " + issue) }
+            guard let board = page.board, let overview = board.overview else { failed.append("Desk"); return }
+            if board.deskState == nil || !overview.unavailable.isEmpty { failed.append("Desk") }
+            do { approvals = WorkOverviewRead.waitingApprovals(try board.approvals.get()).count }
+            catch { failed.append("Approvals: " + error.localizedDescription) }
+            guard failed.isEmpty else { return }
+            waiting = overview.needsYouCount
+            let now = Date()
+            for item in page.boardItems {
+                if !item.status.isTerminal { active += 1 }
+                if DeskSequencing.isActionableBlocked(item, now: now) { blocked += 1 }
+            }
+        }
+    }
+
+    @MainActor private static func published(_ desk: DeskFacade) async -> (DeskPageSnapshot, String?) {
+        if !desk.page.loaded { _ = await desk.loadPage() }
+        return (desk.page, desk.liveUpdateError)
+    }
+
     private func read(view: CognitionViewFacade, desk: DeskFacade) async
-        -> (snapshot: LivingStatusSnapshot?, failed: [String]) {
+        -> (snapshot: LivingStatusSnapshot?, failed: [String])? {
+        guard view.runtime != nil else { return (nil, []) }
+        let (page, issue) = await Self.published(desk)
+        guard !Task.isCancelled else { return nil }
+        let next = DeskReading(page: page, issue: issue)
+        guard next != lastDesk else { return nil }
+        lastDesk = next
         guard let organism = await view.organismSnapshot() else { return (nil, view.runtime == nil ? [] : ["Cognition"]) }
-        let board = await desk.loadBoard()
-        guard let overview = board.overview else { return (nil, ["Desk"]) }
-        var failed = overview.unavailable.isEmpty ? [] : ["Desk"]
-        let diary: DreamDiary?
+        var failed = next.failed
+        let diary: DreamDiary.Reading?
         switch await view.latestDreamDiary() {
         case .success(let value): diary = value
         case .failure(let error): diary = nil; failed.append("Dream diary: " + error.localizedDescription)
         }
-        let approvals: [ApprovalRecord]?
-        do { approvals = try board.approvals.get() }
-        catch { approvals = nil; failed.append("Approvals: " + error.localizedDescription) }
-        guard failed.isEmpty, let diary, let approvals, let deskState = board.deskState else {
-            return (nil, failed.isEmpty ? ["Desk"] : failed)
-        }
-        let now = Date()
-        var activeDeskCount = 0
-        var blockedDeskCount = 0
-        for item in deskState.items where DeskState.isBoardItem(item) {
-            if !item.status.isTerminal { activeDeskCount += 1 }
-            if DeskSequencing.isActionableBlocked(item, now: now) { blockedDeskCount += 1 }
-        }
+        guard failed.isEmpty, let diary else { return (nil, failed) }
         return (LivingStatusSnapshot.make(organism: organism,
-            activeDeskCount: activeDeskCount,
-            blockedDeskCount: blockedDeskCount,
-            ownerWaiting: overview.needsYouCount,
-            pendingApprovals: WorkOverviewRead.waitingApprovals(approvals).count,
+            activeDeskCount: next.active, blockedDeskCount: next.blocked,
+            ownerWaiting: next.waiting, pendingApprovals: next.approvals,
             latestDream: diary), [])
     }
 }

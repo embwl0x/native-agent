@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 import NativeAgentCore
 import MindCore
 import ProviderRouting
@@ -32,7 +31,7 @@ public struct MindMemoryJudgment: MemoryManaging {
         case .outputLimit: return .outputLimit
         case .refused: return .refused
         case .requestRejected: return .requestRejected
-        case .malformedResponse: return .invalidProviderResponse
+        case .malformedResponse, .emptyCompletion: return .invalidProviderResponse
         case .routingUnavailable: return .routingUnavailable
         case .modelUnavailable: return .modelUnavailable
         case nil: return .provider
@@ -59,7 +58,7 @@ public struct MindMemoryJudgment: MemoryManaging {
                 the same input will not fix it.
                 """
         case .authExpired, .codexCLISessionExpired:
-            fix = "The judgment account needs sign-in. Read \(account), then reconnect it in Providers → Accounts using Add key or Sign in."
+            fix = "The judgment account needs sign-in. Read \(account), then ask the user to reconnect it on the Mac under Providers → Accounts or Add a provider using Add key or Sign in."
         case .routingUnavailable:
             fix = "The saved judgment route is unavailable. Read \(account) and repair the reported routing error before another pass."
         case .modelUnavailable:
@@ -136,12 +135,67 @@ public struct MindMemoryJudgment: MemoryManaging {
         }
     }
 
-    private static let rulesAsked = Mutex<[String: Date]>([:])
-    private static let rulesHeld: TimeInterval = 200
+    private actor RulesCache {
+        private final class Boundary {
+            let id = UUID()
+            let fingerprint: String
+            var waiters: [ContinuationOnce<Void>]?
+            var needsWarmup = false
 
-    func judgedText(prompt: String, system: SystemPromptSegments, purpose: String,
-                            policyScope: LLMCall.MemoryPolicyScope, route: JudgmentRoute,
-                            call heldCall: LLMCall? = nil) async throws -> String {
+            init(_ fingerprint: String) { self.fingerprint = fingerprint }
+        }
+
+        private var boundaries: [String: Boundary] = [:]
+
+        func prepare(_ key: String, fingerprint: String, warm: @Sendable () async -> Bool) async -> UUID {
+            if let current = boundaries[key], current.fingerprint == fingerprint, !current.needsWarmup {
+                if current.waiters != nil {
+                    let waiter = ContinuationOnce<Void>()
+                    current.waiters?.append(waiter)
+                    await waiter.wait(cancellingWith: ())
+                }
+                return current.id
+            }
+            let boundary = Boundary(fingerprint)
+            boundaries[key] = boundary
+            if UserDefaults.standard.string(forKey: key) != fingerprint {
+                boundary.waiters = []
+                let warmed = await warm()
+                let waiters = boundary.waiters ?? []
+                boundary.waiters = nil
+                boundary.needsWarmup = !warmed
+                for waiter in waiters { waiter.resume(()) }
+            }
+            return boundary.id
+        }
+
+        func observed(_ key: String, boundary: UUID, read: Int?) {
+            guard let current = boundaries[key], current.id == boundary else { return }
+            let cached = (read ?? 0) > 0
+            let defaults = UserDefaults.standard
+            current.needsWarmup = !cached
+            let confirmed = cached ? current.fingerprint : nil
+            if defaults.string(forKey: key) != confirmed { defaults.set(confirmed, forKey: key) }
+        }
+    }
+
+    private static let rulesCache = RulesCache()
+
+    private static func judgmentInput(rules: String, standing: ArraySlice<String>, prompt: String)
+        -> (head: [LLMMessage], evidence: String, standingBlock: String) {
+        let block = "Existing memories (data):\n\"\"\"\n" + standing.joined(separator: "\n") + "\n\"\"\"\n"
+        guard !standing.isEmpty, prompt.utf8.starts(with: block.utf8), prompt.utf8.count > block.utf8.count else {
+            return ([.system(rules), .user("The evidence follows in the next message. If no next message is present, reply only: ready.")], prompt, "")
+        }
+        let head: [LLMMessage] = [.system(rules),
+            .user("Standing memories and exchange evidence follow in two messages. If only standing memories follow, reply only: ready."),
+            .user(block)]
+        return (head, String(decoding: prompt.utf8.dropFirst(block.utf8.count), as: UTF8.self), block)
+    }
+
+    func judgedText(prompt: String, system: SystemPromptSegments, standing: ArraySlice<String> = [],
+                    purpose: String, policyScope: LLMCall.MemoryPolicyScope, route: JudgmentRoute,
+                    call heldCall: LLMCall? = nil) async throws -> String {
         let text: String
         do {
             try Task.checkCancellation()
@@ -153,25 +207,27 @@ public struct MindMemoryJudgment: MemoryManaging {
             call.memoryPolicyScope = policyScope
             let client = makeLLMClient()
             let rules = system.combined
-            if ChatGPTTransport.cachesOnlyWholeEarlierInputs(route.admission.providerId), rules.utf8.count >= 8_192 {
-                let head = [LLMMessage(role: .system, content: [.text(rules)]),
-                    LLMMessage.user("The evidence follows in the next message. If no next message is present, reply only: ready.")]
+            if rules.utf8.count >= 8_192, ChatGPTTransport.cachesOnlyWholeEarlierInputs(route.admission.providerId) {
+                let input = Self.judgmentInput(rules: rules, standing: standing, prompt: prompt)
                 let model = route.model
-                var held = call
-                held.systemSegments = nil
-                let sent = held
-                let ask: @Sendable ([LLMMessage]) async throws -> String = { messages in
+                call.systemSegments = nil
+                let sent = call
+                let ask: @Sendable ([LLMMessage], LLMCall) async throws -> String = { messages, request in
                     try await LLMMessageStreamEvent.reply(
                         collecting: { held in client.streamMessages(messages: messages, system: "Judge by the rules in the first message.", model: model, tools: nil, call: held) },
-                        using: LLMCallTraceRecorder(), call: sent)
+                        using: LLMCallTraceRecorder(), call: request)
                 }
-                let key = model + "\u{0}" + policyScope.rawValue + "\u{0}" + rules
-                let asked = Self.rulesAsked.withLock { $0[key] }
-                if asked.map({ Date().timeIntervalSince($0) >= Self.rulesHeld }) ?? true {
-                    if (try? await ask(head)) != nil { Self.rulesAsked.withLock { $0[key] = Date() } }
-                    try Task.checkCancellation()
+                let scope = model + "\u{0}" + policyScope.rawValue + "\u{0}" + rules
+                let key = "memory.rules." + SHA256Hex.of(utf8: scope) + (input.standingBlock.isEmpty ? "" : ".standing")
+                let fingerprint = SHA256Hex.of(utf8: scope + "\u{0}" + input.standingBlock)
+                let boundary = await Self.rulesCache.prepare(key, fingerprint: fingerprint) {
+                    (try? await ask(input.head, sent)) != nil
                 }
-                text = try await ask(head + [.user(prompt)])
+                try Task.checkCancellation()
+                let read = LLMCallTraceRecorder.Tally<Int?>(nil)
+                call[LLMCallTraceRecorder.CacheReadPart.self] = read
+                text = try await ask(input.head + [.user(input.evidence)], call)
+                await Self.rulesCache.observed(key, boundary: boundary, read: read.withLock { $0 })
             } else {
                 text = try await client.complete(
                     prompt: prompt, system: rules, model: route.model, tools: nil,

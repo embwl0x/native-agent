@@ -157,8 +157,8 @@ public actor OrganismKernel {
         body.bodySchema = updated.bodySchema
         body.field = field
         if let repaired {
-            let operations = repaired.apply(to: &body.field)
-            OrganismDreamRepair.record(operations, into: &body, at: commitAt, signal: bounded, makeUUID: dependencies.makeUUID)
+            let applied = repaired.apply(to: &body.field)
+            OrganismDreamRepair.record(applied, into: &body, at: commitAt, signal: bounded, makeUUID: dependencies.makeUUID)
             body.wakefulnessFatigue = 0
             if bounded.kind == .dreamCompleted {
                 if body.dreamCompletions == nil { body.dreamCompletions = [] }
@@ -329,14 +329,14 @@ public actor OrganismKernel {
 
     @discardableResult
     public func runResidualRepairIfDue(satisfyWait: Bool = false, parent: Turn? = nil,
-        isAdmitted: @Sendable () async -> Bool) async throws -> Bool {
-        guard configuration.enabled else { return false }
+        isAdmitted: @Sendable () async -> Bool) async throws -> OrganismDreamRepairReceipt? {
+        guard configuration.enabled else { return nil }
         let epoch = body.epoch
         while true {
             let now = dependencies.now()
             settleElapsedTime(at: now)
             let opportunity = currentResidualRepairOpportunity(at: now, satisfyWait: satisfyWait)
-            guard opportunity.ready else { return false }
+            guard opportunity.ready else { return nil }
             let generation = body.field.mutationGeneration
             let lastReceiptID = body.dreamRepairState.lastReceipt?.id
             let plan = try await dependencies.repair(.init(field: body.field, opportunity: opportunity), parent)
@@ -346,20 +346,19 @@ public actor OrganismKernel {
             guard admitted else {
                 throw PartCallError(code: "field_changed", message: "Residual repair's admission changed while its part was deciding.")
             }
-            guard configuration.enabled, body.epoch == epoch else { return false }
+            guard configuration.enabled, body.epoch == epoch else { return nil }
             guard body.field.mutationGeneration == generation,
                   body.dreamRepairState.lastReceipt?.id == lastReceiptID else { continue }
             let commitAt = max(now, dependencies.now())
             settleElapsedTime(at: commitAt)
             let current = currentResidualRepairOpportunity(at: commitAt, satisfyWait: satisfyWait)
-            guard current.ready else { return false }
+            guard current.ready else { return nil }
             var field = body.field
-            let operations = plan.apply(to: &field, within: current)
-            guard !operations.isEmpty else { return false }
+            let applied = plan.apply(to: &field, within: current)
+            guard !applied.operations.isEmpty else { return nil }
             body.field = field
-            OrganismDreamRepair.record(operations, into: &body, at: commitAt,
+            return OrganismDreamRepair.record(applied, into: &body, at: commitAt,
                 residualEvidenceCount: current.evidenceCount, makeUUID: dependencies.makeUUID)
-            return true
         }
     }
 
@@ -462,10 +461,11 @@ public actor OrganismKernel {
 
     public func clearTransientState() {
         bodySampleOrder.write {
-            let (caringLived, reactionLived) = (body.caringLived, body.reactionLived)
+            let (caringLived, reactionLived, dreamCompletions) = (body.caringLived, body.reactionLived, body.dreamCompletions)
             body = OrganismPersistentState(savedAt: dependencies.now(), epoch: body.epoch &+ 1)
             body.caringLived = caringLived
             body.reactionLived = reactionLived
+            body.dreamCompletions = dreamCompletions
             bodyContinuity = UUID()
             pendingResolutionFelt.removeAll()
         }

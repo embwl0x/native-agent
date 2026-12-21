@@ -45,6 +45,14 @@ public enum MacScreenPageCompiler {
         }
     }
 
+    static let menuHint = " — act target \"File > Save\" presses an item; mac.menu lists them whole."
+
+    static func withoutMenuHint(_ page: String) -> String {
+        page.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            line.contains("Menus: ") && line.hasSuffix(menuHint) ? String(line.dropLast(menuHint.count)) : String(line)
+        }.joined(separator: "\n")
+    }
+
     static func actLine(frameID: String) -> String {
         "Act: act {frame_id: \"\(frameID)\", handle: \"<an item's [handle]>\", verb: \"<one of its verbs>\"}."
             + " A verb printed with its own [handle] acts through that handle: press, or the verb in parentheses."

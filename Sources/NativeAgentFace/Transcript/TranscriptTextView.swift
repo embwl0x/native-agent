@@ -10,6 +10,7 @@ final class TranscriptTextView: NSTextView {
     weak var controller: TranscriptDocumentController?
     private var writesMarkdownAsString = false
     private var hoverArea: NSTrackingArea?
+    private var resolvedLine: NSRect?
 
     override func setFrameSize(_ newSize: NSSize) {
         let size = NSSize(width: newSize.width, height: controller?.viewHeight(asked: newSize.height) ?? newSize.height)
@@ -46,6 +47,7 @@ final class TranscriptTextView: NSTextView {
 
     override func layout() {
         super.layout()
+        resolvedLine = nil
         controller?.viewportDidLayout()
         controller?.placeHostedViews()
         controller?.placeTurnLine()
@@ -53,10 +55,12 @@ final class TranscriptTextView: NSTextView {
 
     override func prepareContent(in rect: NSRect) {
         super.prepareContent(in: rect)
+        resolvedLine = nil
         controller?.placeHostedViews()
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let resolvedLine, dirtyRect.intersects(resolvedLine) { self.resolvedLine = nil }
         super.draw(dirtyRect)
         controller?.didPaint()
     }
@@ -86,13 +90,17 @@ final class TranscriptTextView: NSTextView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if let resolvedLine, resolvedLine.contains(point) { return }
+        resolvedLine = nil
         let onText = textIsUnder(event, at: point)
         if onText { super.mouseMoved(with: event) }
         setPointer(onText: onText, at: point)
         controller?.hover(atViewPoint: point)
+        if onText { resolvedLine = plainLine(at: point) }
     }
 
     override func mouseExited(with event: NSEvent) {
+        resolvedLine = nil
         super.mouseExited(with: event)
         setPointer(onText: false, at: .zero)
         controller?.hover(atViewPoint: nil)
@@ -128,14 +136,26 @@ final class TranscriptTextView: NSTextView {
         return controller?.attachments.hosts(hit) != true
     }
 
-    private func lineUnder(_ point: NSPoint) -> (line: NSTextLineFragment, inLine: CGPoint)? {
+    private func lineUnder(_ point: NSPoint) -> (line: NSTextLineFragment, inLine: CGPoint, rect: NSRect)? {
         let origin = textContainerOrigin
         let inContainer = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
         guard let fragment = textLayoutManager?.textLayoutFragment(for: inContainer) else { return nil }
         let frame = fragment.layoutFragmentFrame
         let inFragment = CGPoint(x: inContainer.x - frame.minX, y: inContainer.y - frame.minY)
         guard let line = fragment.textLineFragments.first(where: { $0.typographicBounds.contains(inFragment) }) else { return nil }
-        return (line, CGPoint(x: inFragment.x - line.typographicBounds.minX, y: inFragment.y - line.typographicBounds.minY))
+        let bounds = line.typographicBounds
+        return (line, CGPoint(x: inFragment.x - bounds.minX, y: inFragment.y - bounds.minY),
+                bounds.offsetBy(dx: frame.minX + origin.x, dy: frame.minY + origin.y))
+    }
+
+    private func plainLine(at point: NSPoint) -> NSRect? {
+        guard let hit = lineUnder(point) else { return nil }
+        let text = hit.line.attributedString, range = hit.line.characterRange
+        guard range.length > 0, NSMaxRange(range) <= text.length else { return nil }
+        var run = NSRange()
+        guard text.attribute(.link, at: range.location, longestEffectiveRange: &run, in: range) == nil, run == range,
+              !shownHostedViews.contains(where: { $0.frame.intersects(hit.rect) }) else { return nil }
+        return hit.rect
     }
 
     private func linkIsUnder(_ point: NSPoint) -> Bool {

@@ -142,7 +142,7 @@ struct MacTableSlice: View {
 
     var body: some View {
         if capture == nil { liveSlice }
-        else { Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+        else { Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(ShellInk.quiet) }
     }
 
     private var liveSlice: some View {
@@ -151,7 +151,7 @@ struct MacTableSlice: View {
             if let table = desk?.drawnFace?.sections.compactMap(\.block).first(where: \.isStandingTable), let version = table.revision {
                 PageMakeBoard(reference: BoardDocument.tableRef, version: version, cards: table.cards ?? [:], slice: (block, textScale))
             } else {
-                Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(ShellInk.quiet)
             }
         }
         .modifier(FaceObservation(demand: .key(.page("desk"))))
@@ -195,7 +195,7 @@ struct PageMakeBoard: View {
                         ShellFaceCalls.showTable(appModel, elements: slice.block.ids, version: arrival.version)
                     }
                 } else if issue == nil {
-                    Text(slice.block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    Text(slice.block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(ShellInk.quiet)
                 }
             } else if let capture {
                 if let preview, let board = capture.held(preview)?.board {
@@ -301,7 +301,7 @@ struct MakeBoardView: View {
         }
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             if !still, let said = MakePieceWords.shared.said[reference] {
-                Text(said).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
+                Text(said).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
             }
             if !still {
                 ForEach((MakePieceWords.shared.conflicts[reference] ?? [:]).sorted { $0.key < $1.key }, id: \.key) { entry in
@@ -317,12 +317,12 @@ struct MakeBoardView: View {
                         }
                         .buttonStyle(.shellPlain)
                     }
-                    .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
+                    .font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
                 }
             }
             if older {
                 Text("This is version \(arrival.version). Changes by hand go on the newest, version \(state.read).")
-                    .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    .font(ShellType.label).foregroundStyle(ShellInk.quiet)
             }
             GeometryReader { geometry in
                 let camera = self.camera ?? self.geometry.fit(base, in: geometry.size)
@@ -400,7 +400,7 @@ struct MakeBoardView: View {
                         fill: reference == BoardDocument.tableRef ? NativeAgentShell.list : NativeAgentShell.quietFill)
             .help(reference == BoardDocument.tableRef ? "" : changeable
                   ? "Drag a card to move it, its corner to size it, or its edge onto another card to join them. Double-click to write." : "")
-            if state.isSaving, !still { Text("Saving…").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+            if state.isSaving, !still { Text("Saving…").font(ShellType.label).foregroundStyle(ShellInk.quiet) }
         }
         .onChange(of: arrival, initial: true) { _, now in
             readHolds(now.version)
@@ -561,7 +561,7 @@ struct MakeBoardView: View {
         Button { self.camera = camera.zoomed(by: BoardCamera.zoomOutFactor, at: middle) } label: {
             Label("Zoom out", systemImage: "minus.magnifyingglass")
         }.help("Make the board smaller.")
-        Text("\(Int((camera.scale * 100).rounded()))%").monospacedDigit().foregroundStyle(NativeAgentShell.secondary).fixedSize()
+        Text("\(Int((camera.scale * 100).rounded()))%").monospacedDigit().foregroundStyle(ShellInk.quiet).fixedSize()
             .padding(.horizontal, NativeAgentSpacing.xs)
         Button { self.camera = camera.zoomed(by: BoardCamera.zoomInFactor, at: middle) } label: {
             Label("Zoom in", systemImage: "plus.magnifyingglass")
@@ -731,6 +731,7 @@ private struct BoardWordsEditor: View {
                     .padding(.horizontal, 12 * scale).padding(.vertical, 8 * scale)
             } else { TextField("", text: $draft, axis: .vertical).textFieldStyle(.plain) }
         }
+            .faceInput()
             .font(font)
             .focused($focused)
             .frame(maxWidth: .infinity, maxHeight: table ? .infinity : nil, alignment: .topLeading)

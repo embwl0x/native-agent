@@ -3,7 +3,7 @@ import Foundation
 import Darwin
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `DurableFiles+JSONL.swift` | Append, decode and read checked JSONL and transcript tails |
+// Blueprint: | `DurableFiles+JSONL.swift` | Append and read checked JSONL, keeping decoded rows current across confirmed appends and single-row edits |
 
 extension DurableFiles {
     @concurrent public static func appendJSONL(_ record: JSONValue, to path: URL) async throws {
@@ -33,19 +33,17 @@ extension DurableFiles {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let payload = try Self.serializeJSONL(records)
         let revision = try Self.appendBytes(payload, to: path, durable: durable, privateFile: true, trackingRevision: true)
-        if let revision {
+        if let revision, jsonlCache.withLock({ entries in
+            entries.contains { $0.path == path && $0.stamp == revision.before && $0.read.endsWithNewline }
+        }) {
             let added = Self.decodeJSONL(payload) { value, _ in value }
             jsonlCache.withLock { entries in
-                guard let index = entries.firstIndex(where: { $0.path == path }) else { return }
-                var entry = entries[index]
-                guard entry.stamp == revision.before, entry.read.endsWithNewline, added.report.isClean else {
-                    entries.remove(at: index)
-                    return
-                }
-                entry.read.rows += added.rows
-                entry.read.report.physicalLineCount += added.report.physicalLineCount
-                entry.stamp = revision.after
-                entries[index] = entry
+                guard added.report.isClean, let index = entries.firstIndex(where: {
+                    $0.path == path && $0.stamp == revision.before && $0.read.endsWithNewline
+                }) else { return }
+                entries[index].read.rows += added.rows
+                entries[index].read.report.physicalLineCount += added.report.physicalLineCount
+                entries[index].stamp = revision.after
             }
         }
         return trackingRevision ? revision : nil
@@ -77,15 +75,16 @@ extension DurableFiles {
     }
 
     package typealias JSONLRead = (rows: [JSONValue], report: JSONLReadReport, endsWithNewline: Bool)
-    private static let jsonlCache = Mutex<[(path: URL, stamp: SnapshotTailOpLog.FileStamp, read: JSONLRead)]>([])
+    private static let jsonlCache = Mutex<[(path: URL, stamp: SnapshotTailOpLog.FileStamp, base: SnapshotTailOpLog.FileStamp, read: JSONLRead)]>([])
 
-    package static func cachedJSONL(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?) -> JSONLRead? {
+    package static func cachedJSONL(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?)
+        -> (rows: [JSONValue], report: JSONLReadReport, base: SnapshotTailOpLog.FileStamp)? {
         guard let stamp else { return nil }
         return jsonlCache.withLock { entries in
             guard let index = entries.firstIndex(where: { $0.path == path && $0.stamp == stamp }) else { return nil }
             let hit = entries.remove(at: index)
             entries.append(hit)
-            return hit.read
+            return (hit.read.rows, hit.read.report, hit.base)
         }
     }
 
@@ -93,8 +92,24 @@ extension DurableFiles {
         guard read.report.isClean, let stamp, stamp == SnapshotTailOpLog.fileStamp(path) else { return }
         jsonlCache.withLock { entries in
             entries.removeAll { $0.path == path }
-            entries.append((path, stamp, read))
+            entries.append((path, stamp, stamp, read))
             if entries.count > 4 { entries.removeFirst() }
+        }
+    }
+
+    package static func updateCachedJSONL(_ path: URL, from before: SnapshotTailOpLog.FileStamp,
+                                          to written: SnapshotTailOpLog.FileStamp, fromEnd: Int,
+                                          original: JSONValue, replacement: Data) -> Bool {
+        guard let parsed = try? JSONValue.parseUTF8(replacement.bytes) else { return false }
+        return jsonlCache.withLock { entries in
+            guard let i = entries.firstIndex(where: { $0.path == path && $0.stamp == before }),
+                  entries[i].read.report.isClean, entries[i].read.rows.count == entries[i].read.report.physicalLineCount,
+                  entries[i].read.rows.indices.contains(fromEnd) else { return false }
+            let index = entries[i].read.rows.count - 1 - fromEnd
+            guard entries[i].read.rows[index] == original else { return false }
+            entries[i].read.rows[index] = parsed
+            entries[i].stamp = written
+            return true
         }
     }
 

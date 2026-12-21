@@ -25,23 +25,32 @@ public enum OwnerAttentionPolicy {
         return matchesOwner(trimmed, dataRoot: dataRoot) == true ? "owner" : trimmed
     }
 
+    public static func leadsWithOwnerName(_ waitingOn: String, dataRoot: URL) -> Bool {
+        let party = waitingOn.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard matchesOwner(party, dataRoot: dataRoot) != true, let names = OwnerName.shared.names(dataRoot: dataRoot) else { return false }
+        return names.contains { name in
+            party.range(of: "^" + NSRegularExpression.escapedPattern(for: name) + "\\b", options: .regularExpression) != nil
+        }
+    }
+
     public static func waitsOnOwner(_ item: DeskItem) -> Bool {
         waitsOnOwner(item, dataRoot: PersistenceCore.defaultDataRoot()) == true
     }
 
     public static func waitsOnOwner(_ item: DeskItem, dataRoot: URL) -> Bool? {
-        guard !item.status.isTerminal, let waitingOn = item.waitingOn else { return false }
-        return matchesOwner(waitingOn, dataRoot: dataRoot, inText: true)
+        switch DeskNextMove.party(item, dataRoot: dataRoot) {
+        case .owner?: true
+        case .other(_, confirmed: false)?: nil
+        default: false
+        }
     }
 
-    private static func matchesOwner(_ waitingOn: String, dataRoot: URL, inText: Bool = false) -> Bool? {
+    static func matchesOwner(_ waitingOn: String, dataRoot: URL) -> Bool? {
         let party = waitingOn.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !party.isEmpty else { return false }
         if genericOwnerNames.contains(party) { return true }
         guard let names = OwnerName.shared.names(dataRoot: dataRoot), !names.isEmpty else { return nil }
-        return names.contains(party) || (inText && names.contains { name in
-            party.range(of: "^" + NSRegularExpression.escapedPattern(for: name) + "\\b", options: .regularExpression) != nil
-        })
+        return names.contains(party)
     }
 
     public static func inboxAsks(pending: Bool, systemLane: Bool, severity: String, linkedApproval: Bool,

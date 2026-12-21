@@ -103,7 +103,7 @@ extension AppQuietToolHost {
         let words = [await appModel.engine.interactions.grantsNow(after, control: descriptor),
                      InlineCards.model(after, descriptor: descriptor).busyNote, after.state.failureReason, after.state.outcome?.summary]
             .compactMap { $0 }.joined(separator: " ")
-        return (after.state.failureReason == nil, words.isEmpty ? "The permission card is \(after.state.name)." : words,
+        return (after.state.failureReason == nil, words.isEmpty ? after.state.words : words,
             ["interaction_id": .string(card.id), "state": .string(after.state.name)])
     }
 
@@ -190,7 +190,7 @@ extension AppQuietToolHost: CapabilitiesFaceHost {
         guard let face, face.isConnected else {
             throw PartCallError(code: "composer_unavailable", message: "Open NativeAgent's window before preparing a chat draft.")
         }
-        try BodyInboxCardActionEffects.requireDraft(try await face.call(.prepareChatDraft(text: "Build me a skill that ")))
+        try BodyInboxCardActionEffects.requireDraft(try await face.call(.prepareChatDraft(text: "Build me an ability that ")))
         return "Chat is open with the request started in the message box; finish it and send."
     }
 }

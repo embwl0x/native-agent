@@ -84,6 +84,8 @@ struct StandingBotsDisk: Sendable {
     func validate(_ bot: BotDefinition, validateCron: Bool = false) throws {
         guard !bot.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !bot.brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              bot.briefAgentWhen == nil || bot.notificationCondition == nil,
+              bot.automaticUntil == nil || (bot.hasAutomaticWork && bot.automaticUntil?.timeIntervalSince1970.isFinite == true),
               bot.briefVersion > 0, bot.budget.tokens > 0, (bot.dailyTokenCeiling ?? 1) > 0,
               bot.createdAt.timeIntervalSince1970.isFinite, bot.updatedAt.timeIntervalSince1970.isFinite else {
             throw StandingBotsError.invalidValue("definition")
@@ -115,7 +117,7 @@ struct StandingBotsDisk: Sendable {
     }
 
     static func intervalFields(_ seconds: TimeInterval) -> [String: JSONValue] {
-        ["type": .string("every"), "seconds": .double(seconds)]
+        ["type": .string("every"), "seconds": Int64(exactly: seconds).map(JSONValue.int) ?? .double(seconds)]
     }
 
     static func nextOccurrence(_ bot: BotDefinition, after date: Date, zone: TimeZone = .current) throws -> Date {

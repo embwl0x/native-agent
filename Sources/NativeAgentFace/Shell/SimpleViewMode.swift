@@ -1,7 +1,7 @@
 import SwiftUI
 import NativeAgentShared
 
-// Blueprint: | `SimpleViewMode.swift` | `ViewModeSwitch`: Simple/Advanced/Agent/HUD selection and shared top chrome placement |
+// Blueprint: | `SimpleViewMode.swift` | `ViewModeSwitch`: Simple/Advanced/Agent/HUD as words with the "here" bar in the title band, and shared top chrome placement |
 
 
 struct ViewModeSwitch: View {
@@ -12,19 +12,12 @@ struct ViewModeSwitch: View {
     }
 
     private var preferenceContent: some View {
-        Picker("View", selection: Binding(
-            get: { SimpleViewMode.faceSelection(raw) },
-            set: { raw = $0 }
-        )) {
-            ForEach(SimpleViewMode.choices, id: \.self) { mode in
-                Text(mode == SimpleViewMode.hud ? "HUD" : mode.capitalized).tag(mode)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.small)
+        ShellTabs(
+            tabs: SimpleViewMode.choices.map { ShellTab(key: $0, title: SimpleViewMode.title($0)) },
+            selection: Binding(get: { SimpleViewMode.faceSelection(raw) }, set: { raw = $0 }),
+            label: "View"
+        )
         .fixedSize()
-        .neutralSegments()
         .ownControl(.view)
     }
 }
@@ -38,7 +31,7 @@ extension View {
                         .frame(height: NativeAgentShellLayout.titleBarInset)
                     Spacer()
                 }
-                .padding(.trailing, 14)
+                .padding(.trailing, NativeAgentSpacing.lg)
                 .ignoresSafeArea(edges: .top)
             }
         }
@@ -47,9 +40,10 @@ extension View {
 
 extension SimpleViewMode {
     static func faceSelection(_ raw: String) -> String { choices.contains(raw) ? raw : "unavailable" }
+    static func title(_ mode: String) -> String { mode == hud ? "HUD" : mode.capitalized }
 }
 
-private let simpleTopFade: CGFloat = 24
+private let simpleTopFade = NativeAgentSpacing.xl
 
 extension View {
     func roomTopChrome<Chrome: View>(@ViewBuilder _ chrome: () -> Chrome) -> some View {

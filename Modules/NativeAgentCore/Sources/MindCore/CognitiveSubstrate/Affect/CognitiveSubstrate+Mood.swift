@@ -43,6 +43,7 @@ extension CognitiveSubstrate {
     static let feltDaySummaryMaxNodes: Int = 4
     static let feltDaySummaryMaxCharacters: Int = 600
     static let feltDaySummaryNodeSignalCharacters: Int = 90
+    static let feltDaySummaryMomentSeparation: TimeInterval = 15 * 60
     func feltDayNodes(at now: Date) -> [CognitiveNode] {
         field.peekNodes().filter { node in
             guard node.feltDirection != nil else { return false }
@@ -108,15 +109,16 @@ extension CognitiveSubstrate {
         tone: Double,
         at now: Date,
         dreamNight: String? = nil,
+        weight: Double = 1,
         epoch: UInt64,
         source: String = "experience"
     ) async throws -> Bool {
         try requireMindEpoch(epoch)
-        guard configuration.enabled, tone != 0 else { return true }
+        guard configuration.enabled, tone != 0, weight > 0 else { return true }
         let previousDisposition = disposition
         let previousDreamNights = dreamDispositionNights
         let previousTransitions = dispositionTransitions
-        integrateDispositionInMemory(tone: tone, at: now, dreamNight: dreamNight, source: source)
+        integrateDispositionInMemory(tone: tone, at: now, dreamNight: dreamNight, weight: weight, source: source)
         dirtyRevision &+= 1
         let written = disposition
         do {
@@ -147,15 +149,15 @@ extension CognitiveSubstrate {
     }
 
     func integrateDispositionInMemory(
-        tone: Double, at now: Date, dreamNight: String? = nil, source: String
+        tone: Double, at now: Date, dreamNight: String? = nil, weight: Double = 1, source: String
     ) {
         let previousDisposition = disposition
         let decayed = decayedDispositionValence(at: now)
         let cap = dynamics.dispositionValenceCap
-        let relaxed = decayed * (1 - Self.dispositionHomeostasis)
+        let relaxed = decayed * (1 - Self.dispositionHomeostasis * weight)
         let alongNudge = tone > 0 ? relaxed : -relaxed
         let headroom = cap > 0 ? min(1, max(0, 1 - max(0, alongNudge) / cap)) : 0
-        let next = min(cap, max(-cap, relaxed + tone * dynamics.dispositionNudgeMagnitude * headroom))
+        let next = min(cap, max(-cap, relaxed + tone * dynamics.dispositionNudgeMagnitude * headroom * weight))
         disposition = CognitiveDisposition(valence: next, updatedAt: now)
         dispositionTransitions.append(CognitiveDispositionTransition(
             before: previousDisposition.valence,
@@ -292,7 +294,9 @@ extension CognitiveSubstrate {
         return Self.moodCongruenceWeight * closeness
     }
 
-    public func feltDaySummary(at now: Date, redacting: @Sendable (String) -> String = TurnSecretRedactor.redactText) async -> String? {
+    public func feltDaySummary(
+        at now: Date, redacting: @Sendable (String) -> String = TurnSecretRedactor.redactText
+    ) async -> (text: String, studioEntryIDs: [String])? {
         guard configuration.enabled else { return nil }
 
         let felt = feltDayNodes(at: now)
@@ -307,33 +311,61 @@ extension CognitiveSubstrate {
             return node.subjectReference.studioEntryID != nil
         }
 
-        let ranked = nameable.sorted(by: Self.feltDayStronger)
-        for node in ranked.prefix(Self.feltDaySummaryMaxNodes) {
-            guard let word = node.feltDirection?.rawValue else { continue }
+        var seenSignals = Set<String>()
+        var ranked: [(node: CognitiveNode, line: String, citationID: String?)] = nameable.sorted(by: Self.feltDayStronger).compactMap { node in
+            guard let word = node.feltDirection?.rawValue else { return nil }
+            let signal: String
+            var citationID: String?
             if let entryID = node.subjectReference.studioEntryID {
-                let citationID = redacting(entryID) == entryID ? entryID : nil
-                if let line = feltStudioEntryLine(word: word, title: redacting(node.subjectReference.label ?? ""), entryID: citationID) {
-                    lines.append(line)
+                if entryID.count <= CognitiveSubjectReference.studioEntryCitationLimit, redacting(entryID) == entryID {
+                    citationID = entryID
                 }
-                continue
+                guard let details = feltStudioEntrySignal(
+                    title: redacting(node.subjectReference.label ?? ""), entryID: citationID) else { return nil }
+                signal = details
+            } else {
+                signal = capsuleSignalText(redacting(node.summary), maxCharacters: Self.feltDaySummaryNodeSignalCharacters)
+                guard isUsefulCapsuleSignalText(signal) else { return nil }
             }
-            let signal = capsuleSignalText(
-                redacting(node.summary), maxCharacters: Self.feltDaySummaryNodeSignalCharacters)
-            guard isUsefulCapsuleSignalText(signal) else { continue }
-            lines.append("- \(word) — \(signal)")
+            guard seenSignals.insert(signal).inserted else { return nil }
+            return (node, "- \(word) — \(signal)", citationID)
         }
 
-        return String(redacting(lines.joined(separator: "\n")).prefix(Self.feltDaySummaryMaxCharacters))
+        var chosenTimes: [Date] = []
+        var chosenCitationIDs: [String?] = []
+        while chosenTimes.count < Self.feltDaySummaryMaxNodes, let strongest = ranked.first?.node {
+            let equallyStrong = ranked.prefix { candidate in
+                abs(candidate.node.emotionalValence) == abs(strongest.emotionalValence)
+                    && candidate.node.emotionalArousal == strongest.emotionalArousal
+            }
+            let separated = equallyStrong.firstIndex { candidate in
+                chosenTimes.allSatisfy { abs(candidate.node.createdAt.timeIntervalSince($0)) >= Self.feltDaySummaryMomentSeparation }
+            }
+            let chosen = ranked.remove(at: separated ?? ranked.startIndex)
+            chosenTimes.append(chosen.node.createdAt)
+            chosenCitationIDs.append(chosen.citationID)
+            lines.append(chosen.line)
+        }
+
+        let text = String(redacting(lines.joined(separator: "\n")).prefix(Self.feltDaySummaryMaxCharacters))
+        let renderedMoments = text.components(separatedBy: "\n").dropFirst()
+        var seenCitations = Set<String>()
+        let studioEntryIDs = zip(chosenCitationIDs, renderedMoments).compactMap { entryID, line -> String? in
+            guard let entryID, line.hasSuffix("(studio entry \(entryID))"),
+                  seenCitations.insert(entryID).inserted else { return nil }
+            return entryID
+        }
+        return (text, studioEntryIDs)
     }
 
-    private func feltStudioEntryLine(word: String, title: String, entryID: String?) -> String? {
+    private func feltStudioEntrySignal(title: String, entryID: String?) -> String? {
         var details: [String] = []
         let signal = capsuleSignalText(title, maxCharacters: Self.feltDaySummaryNodeSignalCharacters)
         if isUsefulCapsuleSignalText(signal) { details.append(signal) }
-        if let entryID, entryID.count <= CognitiveSubjectReference.studioEntryCitationLimit {
+        if let entryID {
             details.append("(studio entry \(entryID))")
         }
-        return details.isEmpty ? nil : "- \(word) — " + details.joined(separator: " ")
+        return details.isEmpty ? nil : details.joined(separator: " ")
     }
 
     private func feltMoodBandLine(mood: CognitiveMoodReading, feltCount: Int) -> String {

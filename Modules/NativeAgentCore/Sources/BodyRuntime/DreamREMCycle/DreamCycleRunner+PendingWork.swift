@@ -1,14 +1,17 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
+import SenseCore
 import PersistenceCore
 import MindCore
-// Blueprint: | `DreamCycleRunner+PendingWork.swift` | Reconcile diary publication and deliver retained effects |
+// Blueprint: | `DreamCycleRunner+PendingWork.swift` | Reconcile diary publication and deliver retained effects; a dream's publication posts it to attention as an owed happening of its own, so the dream is thought whenever the app next runs, however the night ended |
 
 extension DreamCycleRunner {
     func retryPendingWork(delivery: DreamEffectSink?) async
         -> (settled: Int, lessonsSaved: Int, errors: [(journal: URL?, words: String)],
-            discoveryUnavailable: Bool, busy: [String], revisited: Set<URL?>) {
-        guard !Task.isCancelled else { return (0, 0, [(nil, Self.stopPendingWords)], false, [], []) }
+            discoveryUnavailable: Bool, busy: [String], revisited: Set<URL?>, dreamt: [DreamReport.Dreamt],
+            presented: [UUID: Set<String>]) {
+        guard !Task.isCancelled else { return (0, 0, [(nil, Self.stopPendingWords)], false, [], [], [], [:]) }
         let directory = DreamPendingWork.directory(dataRoot)
         let files: [URL]
         do {
@@ -17,10 +20,14 @@ extension DreamCycleRunner {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             files = []
         } catch {
-            return (0, 0, [(nil, "dream work discovery failed: \(error)")], true, [], [])
+            return (0, 0, [(nil, "dream work discovery failed: \(error)")], true, [], [], [], [:])
         }
         let progress = DreamRetryProgress()
-        let records = readPendingDreams(files, progress: progress)
+        let records = await readPendingDreams(files, progress: progress)
+        var presented: [UUID: Set<String>] = [:]
+        for (_, work) in records {
+            if let night = work.night { presented[night, default: []].formUnion(work.presented ?? []) }
+        }
         var revisited: Set<URL?> = [nil]
         for (file, saved) in records.sorted(by: {
             $0.1.date == $1.1.date ? $0.0.path < $1.0.path : $0.1.date < $1.1.date
@@ -46,7 +53,9 @@ extension DreamCycleRunner {
                         }
                         try judgment.validate(material: receipt.request.material, cares: receipt.request.cares)
                     }
-                    try publishPendingDream(&work)
+                    let dreamt = work.publication?.dreamt
+                    try await publishPendingDream(&work)
+                    if let dreamt { progress.dreamt.append(dreamt) }
                 } catch {
                     if saved.publication != nil { progress.publicationUnavailable = true }
                     throw error
@@ -62,7 +71,8 @@ extension DreamCycleRunner {
             }
             revisited.insert(file)
         }
-        return (progress.settled, progress.lessonsSaved, progress.errors, progress.publicationUnavailable, progress.busy, revisited)
+        return (progress.settled, progress.lessonsSaved, progress.errors, progress.publicationUnavailable, progress.busy, revisited,
+                progress.dreamt, presented)
     }
 
     private final class DreamRetryProgress {
@@ -71,9 +81,10 @@ extension DreamCycleRunner {
         var settled = 0
         var lessonsSaved = 0
         var publicationUnavailable = false
+        var dreamt: [DreamReport.Dreamt] = []
     }
 
-    private func readPendingDreams(_ files: [URL], progress: DreamRetryProgress) -> [(URL, DreamPendingWork)] {
+    private func readPendingDreams(_ files: [URL], progress: DreamRetryProgress) async -> [(URL, DreamPendingWork)] {
         var records: [(URL, DreamPendingWork)] = []
         for file in files {
             do {
@@ -81,6 +92,9 @@ extension DreamCycleRunner {
                 guard file.lastPathComponent == work.id.uuidString + ".json",
                       work.date.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else {
                     throw PersistenceCoreError.ioFailure("dream work identity differs from its path or date")
+                }
+                if let weight = work.weight, !(weight.isFinite && weight > 0 && weight <= 1) {
+                    throw PersistenceCoreError.ioFailure("dream work weight \(weight) is outside (0, 1]")
                 }
                 try work.checkLessonReceipt()
                 records.append((file, work))
@@ -91,11 +105,9 @@ extension DreamCycleRunner {
         }
         let journalIDs = Set(records.map { $0.1.id })
         do {
-            let diary = FileBackedDreamDiary(dataRoot: dataRoot)
-            for file in try diary.discover(in: .active, matching: .dated) {
+            for entry in try await DreamDiary(dataRoot: dataRoot).unrested() {
                 do {
-                    let content = try String(contentsOf: file.url, encoding: .utf8)
-                    let identities = content.components(separatedBy: "\n").filter { $0.hasPrefix(DreamPendingWork.identityPrefix) }
+                    let identities = entry.text.components(separatedBy: "\n").filter { $0.hasPrefix(DreamPendingWork.identityPrefix) }
                     for line in identities {
                         guard line.hasSuffix(" -->"),
                               let id = UUID(uuidString: String(line.dropFirst(DreamPendingWork.identityPrefix.count).dropLast(4))),
@@ -104,12 +116,12 @@ extension DreamCycleRunner {
                         }
                     }
                 } catch {
-                    progress.errors.append((nil, "\(file.url.path) saved work unavailable: \(error)"))
+                    progress.errors.append((nil, "the dream \(entry.filename ?? entry.date) saved work unavailable: \(error)"))
                 }
             }
         } catch {
             progress.publicationUnavailable = true
-            progress.errors.append((nil, "dream diary discovery failed: \(error)"))
+            progress.errors.append((nil, "the held dreams could not be read: \(error)"))
         }
         return records
     }
@@ -120,10 +132,9 @@ extension DreamCycleRunner {
         for index in work.lessons.indices.reversed() {
             try Task.checkCancellation()
             let lesson = work.lessons[index]
-            let saved: Bool
+            let savedID: String?
             do {
-                try await commitLesson(lesson, dateKey: work.date, sourcePeerIds: work.sourcePeerIds)
-                saved = true
+                savedID = try await commitLesson(lesson, dateKey: work.date, sourcePeerIds: work.sourcePeerIds)
                 progress.lessonsSaved += 1
             } catch is CancellationError {
                 throw CancellationError()
@@ -137,9 +148,9 @@ extension DreamCycleRunner {
                 let input = JSONValue.array([.string(lesson.lesson), .string(lesson.from), .string(lesson.kind)])
                 work.finish("lesson:" + (try input.serialize(pretty: false)), result: "refused: \(failure.message)")
                 progress.errors.append((file, "\(file.path) lesson \(lesson.from) refused: \(failure.message)"))
-                saved = false
+                savedID = nil
             }
-            work.finishLesson(at: index, saved: saved, epoch: epoch)
+            work.finishLesson(at: index, savedID: savedID, epoch: epoch)
             try work.save(in: dataRoot)
         }
         if !work.lessons.isEmpty { try work.save(in: dataRoot) }
@@ -241,7 +252,7 @@ extension DreamCycleRunner {
         if let affect = work.affect {
             try Task.checkCancellation()
             do {
-                let skipped = try await integrateMood(affect: affect, dateKey: work.date, dreamId: work.id, epoch: epoch)
+                let skipped = try await integrateMood(affect: affect, dateKey: work.date, dreamId: work.id, weight: work.weight ?? 1, epoch: epoch)
                 work.affect = nil
                 work.finish("mood", result: skipped.map { "skipped: " + $0 } ?? "done")
             } catch is CancellationError {
@@ -289,7 +300,8 @@ extension DreamCycleRunner {
     private func deliver(_ effect: DreamEffect, work: DreamPendingWork, epoch: UInt64, sink: DreamEffectSink?) async throws -> DreamEffectResult {
         guard let sink else { throw PersistenceCoreError.ioFailure("dream effect delivery is unavailable") }
         return try await sink(DreamDelivery(id: work.id, mindEpoch: epoch, date: work.date, trigger: work.trigger,
-            force: work.force, sessionsProcessed: work.sessionsProcessed, effect: effect))
+            force: work.force, sessionsProcessed: work.sessionsProcessed, night: work.night ?? work.id, weight: work.weight ?? 1,
+            effect: effect))
     }
 
     private func finishDelivery(_ result: DreamEffectResult, step: String, work: inout DreamPendingWork) throws {
@@ -300,9 +312,13 @@ extension DreamCycleRunner {
         }
     }
 
-    func publishPendingDream(_ work: inout DreamPendingWork) throws {
+    func publishPendingDream(_ work: inout DreamPendingWork) async throws {
         guard let publication = work.publication else { return }
-        try FileBackedDreamDiary(dataRoot: dataRoot).publish(publication, date: work.date, identity: work.identityMarker)
+        try await DreamDiary(dataRoot: dataRoot).publish(publication, date: work.date, identity: work.identityMarker)
+        if let dreamt = publication.dreamt {
+            try await Attention.postChecked(Happening(.body, subject: "dream", door: Happening.dreamDoor, who: "self", words: dreamt.summary,
+                once: "dream:" + work.id.uuidString, shows: dreamt.line), dataRoot: dataRoot)
+        }
         work.finishPublication()
         try work.save(in: dataRoot)
     }

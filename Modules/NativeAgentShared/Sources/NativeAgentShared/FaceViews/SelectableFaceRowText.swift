@@ -13,10 +13,12 @@ struct SelectableFaceRowText: View {
     let copyText: String
     let session: FacePageSession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.faceStyle) private var style
     @State private var textScale = BoardGeometry.macTextScale
 
     var body: some View {
-        InlineFaceText(title: row.title, value: row.value, tone: row.tone, copyText: copyText, session: session, textScale: textScale)
+        InlineFaceText(title: row.title, value: row.value, tone: row.tone, ink: FaceTone.color(row.tone, inks: style.inks),
+                       copyText: copyText, session: session, textScale: textScale)
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.AccessibilityDisplayOptionsDidChangeMessage.name)) { _ in
                 textScale = BoardGeometry.macTextScale
             }
@@ -28,6 +30,7 @@ private struct InlineFaceText: NSViewRepresentable {
     let title: String
     let value: String?
     let tone: PartFace.Tone?
+    let ink: Color
     let copyText: String
     let session: FacePageSession
     let textScale: CGFloat
@@ -52,8 +55,9 @@ private struct InlineFaceText: NSViewRepresentable {
         ])
         if let value, !value.isEmpty {
             words.append(NSAttributedString(string: "  " + value, attributes: [
-                .font: NSFont.systemFont(ofSize: (NSFont.smallSystemFontSize * textScale).rounded()),
-                .foregroundColor: NSColor(FaceTone.color(tone))
+                .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout, options: [:]).pointSize.rounded(),
+                                                        weight: .regular),
+                .foregroundColor: NSColor(ink)
             ]))
         }
         view.pending = (words, copyText)

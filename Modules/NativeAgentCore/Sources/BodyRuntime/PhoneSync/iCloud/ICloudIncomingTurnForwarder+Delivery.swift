@@ -145,7 +145,7 @@ extension ICloudIncomingTurnForwarder {
         replyTo: String,
         targetSourceKey: String
     ) {
-        sender.submit(key: "delta") {
+        sender.submit(key: "movement") {
             do {
                 _ = try await sync.bridge.sendChatMessage(
                     text: flush.text,
@@ -169,6 +169,34 @@ extension ICloudIncomingTurnForwarder {
                     ]), turn: turn))
             } catch {
                 nativeLog("[iCloudBridge] failed text_delta seq=%d msg=%@: %@", flush.sequence, correlationID, "\(error)")
+            }
+        }
+    }
+
+    func sendICloudPresence(
+        _ line: String,
+        sender: ICloudConflatedSender,
+        sessionID: String,
+        correlationID: String,
+        replyTo: String,
+        targetSourceKey: String
+    ) {
+        sender.submit(key: "movement") {
+            do {
+                _ = try await sync.bridge.sendChatMessage(
+                    text: line,
+                    sessionID: sessionID,
+                    correlationID: correlationID,
+                    metadata: [
+                        "kind": "writing",
+                        "transport": "icloud",
+                        "source": "mac",
+                        "replyTo": replyTo,
+                        "targetSourceKey": targetSourceKey
+                    ]
+                )
+            } catch {
+                nativeLog("[iCloudBridge] failed writing msg=%@: %@", correlationID, "\(error)")
             }
         }
     }

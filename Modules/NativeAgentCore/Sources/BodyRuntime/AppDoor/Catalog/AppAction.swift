@@ -27,10 +27,13 @@ public struct AppAction: Sendable {
     let returnedScope: String
     public let schema: LLMToolSchema?
     public let partAction: Bool
+    let hasDeclaredPage: Bool
     let part: String?
     public let folded: Bool
     public let bundled: Bool
     let arguments: DoorActionArguments
+    let answerKeys: [String]
+    let wholeWhen: [String: [String: JSONValue]]
     public var args: [String] { arguments.spellings }
     public var subject: [String] { arguments.subject }
     public let owner: Owner
@@ -67,7 +70,8 @@ public struct AppAction: Sendable {
          versionExempt: Bool = false, revision: Int = 1, readWhen: [String: JSONValue] = [:], scope: String = "",
          advisory: Bool = false, resultSchema: JSONValue = AppActions.resultEnvelope,
          lifecycle: CapabilityLifecycle.Action? = nil, schema: LLMToolSchema? = nil, partAction: Bool = false,
-         part: String? = nil, folded: Bool = false, bundled: Bool = false, voice: Bool = false, declaredSecrets: [String] = [], proves: String? = nil) {
+         part: String? = nil, folded: Bool = false, bundled: Bool = false, voice: Bool = false, hasDeclaredPage: Bool = true,
+         declaredSecrets: [String] = [], proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:]) {
         let toolClass = toolClass ?? (read ? .read : .write)
         let schema = schema ?? (folded ? AppActions.foldSchemas[tool] : nil)
         let hostNames = folded ? Dictionary(uniqueKeysWithValues: (ToolNameAliases.doorArgNames[tool] ?? [:]).map { ($0.value, $0.key) }) : [:]
@@ -76,6 +80,8 @@ public struct AppAction: Sendable {
         self.input = input; self.rename = hostNames.merging(rename) { _, declared in declared }; self.read = read
         self.arguments = DoorActionArguments(fields, subject: subject, names: argumentNames, references: argumentReferences,
                                              declaredSecrets: declaredSecrets, examples: examples)
+        self.answerKeys = answer
+        self.wholeWhen = whole
         self.argumentValues = argumentValues
         self.versionExempt = versionExempt
         self.revision = revision
@@ -86,6 +92,7 @@ public struct AppAction: Sendable {
             .filter { !$0.isEmpty }.joined(separator: " ")
         self.schema = schema
         self.partAction = partAction
+        self.hasDeclaredPage = hasDeclaredPage
         self.part = part
         self.folded = folded
         self.bundled = bundled
@@ -106,7 +113,8 @@ public struct AppAction: Sendable {
                          screen: Bool = false,
                      warn: String = "", versionExempt: Bool = false,
                      readWhen: [String: JSONValue] = [:], advisory: Bool = false,
-                     resultSchema: JSONValue = AppActions.resultEnvelope, lifecycle: CapabilityLifecycle.Action? = nil, proves: String? = nil) throws -> AppAction {
+                     resultSchema: JSONValue = AppActions.resultEnvelope, lifecycle: CapabilityLifecycle.Action? = nil,
+                     proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:]) throws -> AppAction {
         let schema = AppActions.foldSchemas[tool]
         let names = ToolNameAliases.doorArgNames[tool] ?? [:]
         func door(_ arg: String) -> String {
@@ -129,7 +137,7 @@ public struct AppAction: Sendable {
                          argumentReferences: hostReferences.merging(argumentReferences) { _, declared in declared },
                          versionExempt: versionExempt, readWhen: readWhen,
                          advisory: advisory, resultSchema: resultSchema, lifecycle: lifecycle, schema: schema, folded: true,
-                         declaredSecrets: (contract?.secretArgs ?? []).map(door), proves: proves)
+                         declaredSecrets: (contract?.secretArgs ?? []).map(door), proves: proves, answer: answer, whole: whole)
     }
 
     public var isPersonOwned: Bool { lever != nil }
@@ -164,6 +172,13 @@ public struct AppAction: Sendable {
 
     func readOnly(args: [String: JSONValue]) -> Bool {
         binding.readOnly(args: args) || AuthoredToolEffects.shellReadOnly(tool, input: args)
+    }
+
+    func saysWhole(_ key: String, in answer: [String: JSONValue]) -> Bool {
+        guard let terms = wholeWhen[key] else { return false }
+        return terms.allSatisfy { path, value in
+            path.split(separator: ".").reduce(JSONValue.object(answer)) { $0.objectValue?[String($1)] ?? .null } == value
+        }
     }
 
     var answersVerb: Bool { partAction && input["verb"] != nil }
@@ -201,12 +216,15 @@ public struct AppAction: Sendable {
                     .joined(separator: ", ")
             }
         }
-        return text
+        return text + answering
     }
 
     var briefLine: String {
-        brief.isEmpty ? line : "\(id)(\(args.joined(separator: ", "))) \(brief)" + (screen ? " · screen" : "")
+        brief.isEmpty ? line : "\(id)(\(args.joined(separator: ", "))) \(brief)" + (screen ? " · screen" : "") + answering
     }
+
+    var answers: String? { ActionAnswers.line(self) }
+    var answering: String { answers.map { " → " + $0 } ?? "" }
 
     var argSpecs: [DoorActionArguments.Field] { arguments.fields }
 }

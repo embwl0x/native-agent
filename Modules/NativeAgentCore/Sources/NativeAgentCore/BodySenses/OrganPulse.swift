@@ -6,25 +6,45 @@ import Synchronization
 public struct OrganPulse: Sendable, Equatable {
     public enum Outcome: String, Sendable { case worked, nothing, held, off, busy, failed, stopped }
 
+    public struct Progress: Codable, Sendable, Equatable {
+        public let receiptID: UUID
+        public let generation: String
+        public let captured: [String]
+        public let moved: [String]
+        public let remaining: [String]
+
+        package init(receiptID: UUID, generation: UInt64, captured: [String], moved: [String], remaining: [String]) {
+            self.receiptID = receiptID
+            self.generation = String(generation)
+            self.captured = captured
+            self.moved = moved
+            self.remaining = remaining
+        }
+    }
+
     public let organ: String
     public let at: Date
     public let outcome: Outcome
     public let note: String
     public let yield: Int?
     public let cadence: TimeInterval?
+    public let progress: Progress?
 
-    public init(organ: String, at: Date, outcome: Outcome, note: String, yield: Int? = nil, cadence: TimeInterval?) {
+    public init(organ: String, at: Date, outcome: Outcome, note: String, yield: Int? = nil, cadence: TimeInterval?,
+                progress: Progress? = nil) {
         self.organ = organ
         self.at = at
         self.outcome = outcome
         self.note = note
         self.yield = yield
         self.cadence = cadence
+        self.progress = progress
     }
 
-    public static func record(_ organ: String, _ outcome: Outcome, note: String = "", yield: Int? = nil, cadence: TimeInterval? = nil) {
+    public static func record(_ organ: String, _ outcome: Outcome, note: String = "", yield: Int? = nil,
+                              cadence: TimeInterval? = nil, progress: Progress? = nil) {
         let at = Date()
-        let pulse = OrganPulse(organ: organ, at: at, outcome: outcome, note: note, yield: yield, cadence: cadence)
+        let pulse = OrganPulse(organ: organ, at: at, outcome: outcome, note: note, yield: yield, cadence: cadence, progress: progress)
         sink.withLock { $0 }?.receive(pulse)
     }
 

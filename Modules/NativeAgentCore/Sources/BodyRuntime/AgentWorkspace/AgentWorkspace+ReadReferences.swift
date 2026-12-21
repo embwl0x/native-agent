@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `AgentWorkspace+ReadReferences.swift` | Resolve workspace evidence references |
+// Blueprint: | `AgentWorkspace+ReadReferences.swift` | Number a batch of workspace evidence references in the order they were read |
 
 extension AgentWorkspace {
     package static func readReferences(workspace: WorkspaceOperation, _ reads: [(tool: String, input: [String: JSONValue], title: String)],
@@ -11,10 +11,12 @@ extension AgentWorkspace {
             return (room, key, read.title)
         }
         return try AgentScreen.withNames(workspace: workspace, dataRoot) { book in
-            try keys.map { entry in
-                guard let (room, key, title) = entry else { return .null }
-                let present = Set(keys.compactMap { $0?.0 == room ? $0?.1 : nil })
-                return .string(room + ".\(try book.number("item." + room, id: key, title: title) { present })")
+            var numbers = try book.itemNumbers(keys.compactMap { entry in
+                entry.map { ("item." + $0.0, $0.1, $0.2) }
+            }).makeIterator()
+            return keys.map { entry in
+                guard let room = entry?.0, let number = numbers.next() else { return .null }
+                return .string(room + ".\(number)")
             }
         }
     }

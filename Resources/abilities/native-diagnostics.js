@@ -80,7 +80,8 @@ function run(input) {
         lines.push(input.reclaimable > 0
             ? "Clean Up will move " + input.reclaimSize + " out of app storage to Trash, recoverably. Disk space remains occupied until you empty the Trash."
             : "Nothing is safely reclaimable. All storage above is kept for the reasons shown; no Clean Up is offered.");
-        return {title: "Disk usage is piling up", summary: "Dynamic storage " + input.dynamicSize + "; reclaimable " + input.reclaimSize,
+        return {title: "Disk usage is piling up", summary: (input.accounting.status === "partial" ? "Partial count of dynamic storage " : "Dynamic storage ")
+                + input.dynamicSize + ", reclaimable " + input.reclaimSize,
             detail: lines.join("\n")};
     }
     if (input.kind === "speech") {
@@ -126,6 +127,12 @@ function summarize(checks) {
     return s;
 }
 
+function word(status) {
+    return {ok: "Healthy", passed: "Healthy", valid: "Healthy", warn: "Needs attention", warning: "Needs attention",
+        fail: "Not working", failed: "Not working", error: "Not working", timeout: "Timed out", unmeasured: "Not measured",
+        off: "Off"}[status.toLowerCase()] || status;
+}
+
 function namedChecks(checks, bucket) {
     const titles = checks.filter(c => c.bucket === bucket).map(c => c.title).filter(Boolean);
     if (titles.length === 0) return "";
@@ -150,16 +157,31 @@ function headline(s, checks) {
         const unclear = namedChecks(checks, "unclear");
         return unclear ? "Unclear: " + unclear + "." : "The app is running. Some checks came back unclear.";
     }
-    if (s.reading > 0) return s.reading === 1 ? "The app is running. One check is a reading." : "The app is running. Some checks are readings.";
+    if (s.reading > 0) return s.reading === 1 ? "The app is running. One check only reports a reading." : "The app is running. Some checks only report a reading.";
     const inactive = [[s.off, "off"], [s.notNeeded, "not needed"]].filter(p => p[0] > 0).map(p => p[0] + " " + p[1]);
     return inactive.length === 0 ? "Everything looks healthy." : "Healthy; " + inactive.join(", ") + ".";
 }
 
 function statusBadge(s) {
-    const ok = s.healthy > 0 ? " · " + s.healthy + " ok" : "";
-    if (s.failing > 0) return s.failing + " not working" + ok;
-    if (s.warning > 0) return s.warning + (s.warning === 1 ? " needs attention" : " need attention") + ok;
-    return s.status;
+    if (s.failing > 0) return s.failing + " not working";
+    if (s.warning > 0) return s.warning + (s.warning === 1 ? " needs attention" : " need attention");
+    if (s.total === 0) return "Not checked";
+    return {unknown: "Unclear", ok: "Healthy", info: "Healthy"}[s.status] || s.status;
+}
+
+function pageLine(doctor, s, checks, issue) {
+    if (doctor.running) return "I'm running my health checks now.";
+    if (doctor.runFailure !== null) return "My last health check didn't finish.";
+    if (issue !== undefined) return "I can't read my last health check.";
+    if (s.total === 0) return "I haven't checked my health yet.";
+    if (s.failing > 0) return "Something in me isn't working: " + namedChecks(checks, "failing") + ".";
+    if (s.warning > 0) {
+        const names = namedChecks(checks, "warning");
+        return "I'm running, but " + names + (s.warning === 1 ? " needs" : " need") + " attention.";
+    }
+    if (s.unclear > 0) return "I'm running; some checks came back unclear.";
+    if (s.reading > 0) return s.reading === 1 ? "I'm running; one check only reports a reading." : "I'm running; some checks only report a reading.";
+    return "I'm healthy.";
 }
 
 function summaryDetail(s) {
@@ -175,8 +197,9 @@ function summaryDetail(s) {
 }
 
 function counts(s) {
-    return [[s.healthy, "ok"], [s.warning, "warn"], [s.failing, "failed"], [s.off, "off"], [s.notNeeded, "not needed"],
-        [s.reading, s.reading === 1 ? "reading" : "readings"], [s.unclear, "unclear"]].filter(p => p[0] > 0).map(p => p[0] + " " + p[1]).join(", ");
+    return [[s.healthy, "healthy"], [s.warning, s.warning === 1 ? "needs attention" : "need attention"], [s.failing, "not working"],
+        [s.off, "off"], [s.notNeeded, "not needed"], [s.reading, s.reading === 1 ? "reading" : "readings"], [s.unclear, "unclear"]]
+        .filter(p => p[0] > 0).map(p => p[0] + " " + p[1]).join(", ");
 }
 
 // Where a check belongs on the page, in the order the groups read.
@@ -265,7 +288,7 @@ function face(input) {
     const summary = summarize(checks);
     const line = doctor.running ? "Running health checks." : doctor.runFailure !== null ? doctor.runFailure : headline(summary, checks);
     const sections = [{id: "doctor", style: "list", footer: issue !== undefined ? issue : summaryDetail(summary), rows: [{
-        id: "doctor", title: "Health checks", detail: line, value: issue === undefined ? statusBadge(summary) : "unavailable",
+        id: "doctor", title: "Health checks", detail: line, value: issue === undefined ? statusBadge(summary) : "Unavailable",
         at: doctor.completedAt === null ? undefined : doctor.completedAt,
         tone: doctor.running ? "live" : doctor.runFailure === null ? summary.tone : "attention",
         actions: doctor.running ? [] : [
@@ -289,7 +312,7 @@ function face(input) {
         const repair = key !== undefined && (key.actions || []).some(a => a.id === "doctor.repair");
         return {id: c.id, title: c.title,
             detail: [c.detail, c.adverse ? c.harm : null, c.recovery, c.receipt].filter(t => t !== null && t !== "").join("\n"),
-            value: c.status, tone: tone(c.status, c.bucket), open: key !== undefined ? key.open : undefined,
+            value: word(c.status), tone: tone(c.status, c.bucket), open: key !== undefined ? key.open : undefined,
             actions: repair ? [{id: "doctor.repair", label: "Repair"}] : undefined};
     });
     if (attention.length === 0) {
@@ -300,11 +323,11 @@ function face(input) {
     sections.push({id: "attention", title: "Needs attention", style: "list", footer: issue, rows: attention});
 
     let background = input.loops.filter(l => l.fault).map(l => ({id: "loop." + l.loopId, title: l.name, detail: l.detail,
-        value: l.status, tone: tone(l.status, l.bucket)}));
+        value: word(l.status), tone: tone(l.status, l.bucket)}));
     const loopCheck = input.backgroundCheck;
     if (loopCheck && !["healthy", "off", "not needed"].includes(loopCheck.bucket)) {
         background.push({id: "background.check." + loopCheck.id, title: loopCheck.title, detail: loopCheck.detail,
-            value: loopCheck.status, tone: tone(loopCheck.status, loopCheck.bucket)});
+            value: word(loopCheck.status), tone: tone(loopCheck.status, loopCheck.bucket)});
     }
     const watchdog = input.watchdog;
     if (watchdog !== null && watchdog.status !== "ok") {
@@ -341,7 +364,7 @@ function face(input) {
                 .concat(notable.length > shown.length ? ["Showing " + shown.length + " of " + notable.length] : [])
                 .filter(Boolean).join(" · ");
         const childRows = shown.length === 0 ? undefined
-            : shown.map(c => ({id: "checks." + p[0][0] + "." + c.id, title: c.title, value: c.status, tone: tone(c.status, c.bucket)}));
+            : shown.map(c => ({id: "checks." + p[0][0] + "." + c.id, title: c.title, value: word(c.status), tone: tone(c.status, c.bucket)}));
         return kit.row({id: "checks." + p[0][0], title: p[0][1], detail, value: counts(s), tone: s.tone, rows: childRows});
     });
     healthy.unshift(...grouped.filter(row => row.tone === "done"));
@@ -414,5 +437,5 @@ function face(input) {
     sections.push({id: "runs", title: "Runs", style: "timeline",
         footer: runs.read === false ? "The run history could not refresh. Any displayed runs are the last loaded reading." : undefined, rows: runRows});
 
-    return {title: "Diagnostics", sections};
+    return {title: "Diagnostics", line: pageLine(doctor, summary, checks, issue), sections};
 }

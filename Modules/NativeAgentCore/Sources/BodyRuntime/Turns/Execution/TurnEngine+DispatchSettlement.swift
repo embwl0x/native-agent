@@ -33,7 +33,7 @@ extension TurnEngine {
             let callTurn = turn.with(\.enclosingCall, watch).with(\.invocationID, prepared.invocationID)
             let invocation = work.with(\.deadlines, deadlines).with(\.imageSink, imageSink).invocation
             return try await executing(callTurn) {
-                try await tools.dispatch(tool: prepared.requestedName, input: prepared.dispatchInput,
+                return try await tools.dispatch(tool: prepared.requestedName, input: prepared.dispatchInput,
                     surface: surface, turn: callTurn, invocation: invocation)
             }
         }

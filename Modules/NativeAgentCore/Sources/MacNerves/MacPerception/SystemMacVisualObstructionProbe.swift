@@ -5,7 +5,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import NativeAgentCore
-// Blueprint: | `SystemMacVisualObstructionProbe.swift` | Window stacking, obstruction and hit evidence |
+// Blueprint: | `SystemMacVisualObstructionProbe.swift` | Window stacking, obstruction and hit evidence; a point on the menu bar or on a Dock item is on the system's own chrome, which the Dock, the window server and the window manager (Mission Control) draw |
 
 public struct MacVisualObstruction: Sendable, Equatable {
     public let ownerPID: Int32
@@ -39,6 +39,20 @@ public struct SystemMacVisualObstructionProbe: Sendable {
             guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { return nil }
             return pid
         }
+    }
+
+    public static func isSystemChrome(pid: Int32) -> Bool {
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = unsafe proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        let path = length > 0 ? String(decoding: buffer.prefix(Int(length)), as: UTF8.self) : ""
+        return path.hasPrefix("/System/Library/CoreServices/Dock.app/") || path.hasPrefix("/System/Library/CoreServices/WindowManager.app/")
+            || (path.hasPrefix("/System/Library/") && path.hasSuffix("/WindowServer"))
+    }
+
+    static func onSystemChrome(x: Double, y: Double) -> Bool {
+        guard let top = topmost(in: windows(), x: x, y: y), top.layer > 0, isSystemChrome(pid: top.ownerPID) else { return false }
+        return top.frame.w * top.frame.h < 0.5 * (NSScreen.screens.first.map { $0.frame.width * $0.frame.height } ?? .infinity)
+            || hitPID(x: x, y: y).map(isSystemChrome) == true
     }
 
     static func topmost(in windows: [MacVisualWindowRecord], x: Double, y: Double) -> MacVisualWindowRecord? {
@@ -93,6 +107,11 @@ public struct SystemMacVisualObstructionProbe: Sendable {
             guard covers(window) else { return nil }
             let coverage = intersectionArea(window.frame, frame) / frameArea
             guard coverage > 0 else { return nil }
+            if window.layer > 0 {
+                let left = max(window.frame.x, frame.x), right = min(window.frame.x + window.frame.w, frame.x + frame.w)
+                let top = max(window.frame.y, frame.y), bottom = min(window.frame.y + window.frame.h, frame.y + frame.h)
+                if let hit = hitPID(x: (left + right) / 2, y: (top + bottom) / 2), hit != window.ownerPID { return nil }
+            }
             return MacVisualObstruction(ownerPID: window.ownerPID, ownerName: window.ownerName, coverage: coverage, frame: window.frame)
         }
     }

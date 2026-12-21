@@ -20,7 +20,7 @@ final class TranscriptUserFragment: TranscriptFragment {
     private lazy var tag: (text: NSAttributedString, symbol: NSImage?)? = {
         guard let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
         let automated = (paragraphAttributes[TranscriptKey.tagAutomated] as? NSNumber)?.boolValue == true
-        let color = automated ? TranscriptInk.trouble : NSColor.secondaryLabelColor
+        let color = automated ? TranscriptInk.trouble : TranscriptLook.Mac.secondary
         let font = ShellType.appKit(ShellType.captionSize, weight: .medium)
         let text = NSAttributedString(string: label, attributes: [.font: font, .foregroundColor: color])
         let symbol = (paragraphAttributes[TranscriptKey.tagSymbol] as? String)
@@ -32,7 +32,7 @@ final class TranscriptUserFragment: TranscriptFragment {
 
     private lazy var note: NSAttributedString? = (paragraphAttributes[TranscriptKey.note] as? String).map {
         NSAttributedString(string: $0, attributes: [.font: ShellType.appKit(ShellType.captionSize, weight: .medium),
-                                                    .foregroundColor: NSColor.secondaryLabelColor])
+                                                    .foregroundColor: TranscriptLook.Mac.secondary])
     }
 
     override var topMargin: CGFloat { topGap + (tag == nil ? 0 : TranscriptLook.provenanceHeight) + TranscriptMetrics.bubblePadV }
@@ -54,11 +54,13 @@ final class TranscriptUserFragment: TranscriptFragment {
         return CGRect(x: bubbleRect.maxX - ceil(size.width), y: bubbleRect.maxY + 2, width: ceil(size.width), height: ceil(size.height))
     }
 
-    override var renderingSurfaceBounds: CGRect { super.renderingSurfaceBounds.union(bubbleRect).union(tagRect).union(noteRect) }
+    override var renderingSurfaceBounds: CGRect {
+        super.renderingSurfaceBounds.union(bubbleRect.insetBy(dx: -1, dy: -1)).union(tagRect).union(noteRect)
+    }
 
     override func draw(at point: CGPoint, in context: CGContext) {
         let corners = TranscriptMetrics.userCorners
-        fillBackground(bubbleRect, color: TranscriptInk.userBubble, at: point, in: context) {
+        fillBackground(bubbleRect, color: TranscriptInk.userBubble, stroke: TranscriptInk.contrastRim, at: point, in: context) {
             TranscriptShapes.rounded($0, topLeft: corners.topLeading, topRight: corners.topTrailing,
                                      bottomRight: corners.bottomTrailing, bottomLeft: corners.bottomLeading)
         }
@@ -94,7 +96,7 @@ final class TranscriptCodeFragment: TranscriptFragment {
             ?? ShellType.appKit(ShellType.captionSize, weight: .medium)
         return NSAttributedString(string: $0, attributes: [
             .font: font,
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .foregroundColor: TranscriptLook.Mac.secondary,
         ])
     }
 
@@ -105,11 +107,11 @@ final class TranscriptCodeFragment: TranscriptFragment {
         return CGRect(x: left, y: topGap, width: max(0, right - left), height: max(0, layoutFragmentFrame.height - topGap))
     }
 
-    override var renderingSurfaceBounds: CGRect { super.renderingSurfaceBounds.union(insetRect) }
+    override var renderingSurfaceBounds: CGRect { super.renderingSurfaceBounds.union(insetRect.insetBy(dx: -1, dy: -1)) }
 
     override func draw(at point: CGPoint, in context: CGContext) {
         let inset = insetRect
-        fillBackground(inset, color: TranscriptInk.codeFill, at: point, in: context) {
+        fillBackground(inset, color: TranscriptInk.codeFill, stroke: TranscriptInk.rim, at: point, in: context) {
             TranscriptShapes.rounded($0, radius: TranscriptMetrics.codeRadius)
         }
         if inset != .zero {

@@ -10,7 +10,8 @@ enum NativeAgentMCPWire {
     typealias MessageProjection = @Sendable (Int, [String: Any], Held) -> [String: Any]
 
     enum Action {
-        case message(body: [String: Any], replayBody: Data, callerName: String?, wait: (seconds: Int, progressToken: ID?),
+        case message(body: [String: Any], replayBody: Data, callerName: String?, reportedThread: UUID?,
+                     wait: (seconds: Int, progressToken: ID?),
                      project: MessageProjection)
         case reply(requestID: String, sessionID: String, offset: Int, waitSeconds: Int, artifactID: String?,
                    project: @Sendable ([String: Any], Held) -> [String: Any])
@@ -135,7 +136,12 @@ enum NativeAgentMCPWire {
         guard let seconds = wholeNumber(args["wait_seconds"] ?? defaultWaitSeconds, in: 0...maximumWaitSeconds) else {
             return failure(id, code: -32602, message: "wait_seconds must be an integer from 0 through \(maximumWaitSeconds).")
         }
-        let rawToken = (params["_meta"] as? [String: Any])?["progressToken"]
+        let metadata = params["_meta"] as? [String: Any]
+        let rawToken = metadata?["progressToken"]
+        let reportedThread = (metadata?["threadId"] as? String).flatMap { value -> UUID? in
+            guard session == defaultSession, value.utf8.count == 36, exactUUID(value) else { return nil }
+            return UUID(uuidString: value)
+        }
         var token: ID?
         if let text = rawToken as? String, text.utf8.count <= 256 { token = .string(text) }
         else if let number = rawToken as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -154,7 +160,8 @@ enum NativeAgentMCPWire {
             return failure(id, code: -32603, message: "Could not encode message.")
         }
         let agent = PeerFacingIdentity.agentName
-        return .message(body: message, replayBody: data, callerName: name, wait: (seconds, token), project: { status, receipt, held in
+        return .message(body: message, replayBody: data, callerName: name, reportedThread: reportedThread,
+                        wait: (seconds, token), project: { status, receipt, held in
             let matched = status == 200
                 && receipt["sessionId"] as? String == session
                 && receipt["requestId"] as? String == request

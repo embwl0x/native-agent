@@ -54,6 +54,7 @@ extension ProductionExport {
             if fm.fileExists(atPath: memoryDir.appendingPathComponent("memory.sqlite").path) {
                 try await MemoryStorage.createConsistentBackup(
                     dataRoot: root, destinationDatabaseURL: destination.appendingPathComponent("memory.sqlite"))
+                try MemoryStorage.removeDreams(fromCopyAt: destination.appendingPathComponent("memory.sqlite"))
             }
             copied.append("memory")
         }

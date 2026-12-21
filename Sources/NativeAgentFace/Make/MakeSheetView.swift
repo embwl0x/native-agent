@@ -27,7 +27,7 @@ struct MakeSheetView: View {
             if let issue { Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
             else if tooLarge {
                 Text("This table is over 2 MB, too large to draw here. The whole file is in Make.")
-                    .font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    .font(ShellType.label).foregroundStyle(ShellInk.quiet)
             } else if let table = table ?? read { drawn(table) }
             else { ShellLoadingState(text: "Reading the table…") }
         }
@@ -50,12 +50,13 @@ struct MakeSheetView: View {
         let found = Set(shown.indices.filter { row in !words.isEmpty && shown[row].contains { $0.localizedCaseInsensitiveContains(words) } })
         return VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             if let said = MakePieceWords.shared.said[reference] {
-                Text(said).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
+                Text(said).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
             }
             HStack {
                 if finding {
-                    TextField("Find in this table", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
-                    if !words.isEmpty { Text(Self.foundLine(found.count)).foregroundStyle(NativeAgentShell.secondary) }
+                    NativeSearchField(text: $query, prompt: "Find in this table", identifier: "make.table.find",
+                                      accessibilityLabel: "Find in this table").faceInput().frame(maxWidth: 240)
+                    if !words.isEmpty { Text(Self.foundLine(found.count)).foregroundStyle(ShellInk.quiet) }
                 }
                 Spacer()
                 Button("Find", systemImage: "magnifyingglass") {
@@ -66,22 +67,26 @@ struct MakeSheetView: View {
                     MacClipboard.copyForUser(table.text)
                 }
             }.buttonStyle(.shellPlain).font(ShellType.label)
-            ScrollView(.horizontal) {
-                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                    ForEach(shown.indices, id: \.self) { row in
-                        GridRow {
-                            ForEach(0..<columns, id: \.self) { column in
-                                cell(shown[row], row: row, column: column, editable: changeable, found: found.contains(row))
-                            }
-                            if row == 0, whole {
-                                Button("Add a column") { change { $0.addColumn() } }
-                                    .buttonStyle(.shellPlain).font(ShellType.label).disabled(!changeable || width >= Self.shownColumns)
-                                    .help(width >= Self.shownColumns ? "This window shows \(Self.shownColumns) columns at most" : "Add a column")
-                                    .padding(.horizontal, NativeAgentSpacing.sm)
+            if rowCount > 0 {
+                ScrollView(.horizontal) {
+                    Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                        ForEach(shown.indices, id: \.self) { row in
+                            GridRow {
+                                ForEach(0..<columns, id: \.self) { column in
+                                    cell(shown[row], row: row, column: column, editable: changeable, found: found.contains(row),
+                                         last: row == shown.count - 1)
+                                }
+                                if row == 0, whole {
+                                    Button("Add a column") { change { $0.addColumn() } }
+                                        .buttonStyle(.shellPlain).font(ShellType.label).disabled(!changeable || width >= Self.shownColumns)
+                                        .help(width >= Self.shownColumns ? "This window shows \(Self.shownColumns) columns at most" : "Add a column")
+                                        .padding(.horizontal, NativeAgentSpacing.sm)
+                                }
                             }
                         }
                     }
                 }
+                .houseInset(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous), fill: NativeAgentShell.quietFill)
             }
             if rowCount == 0 { NativeEmptyState(title: "This table is empty", detail: "").fixedSize(horizontal: false, vertical: true) }
             if whole {
@@ -89,14 +94,14 @@ struct MakeSheetView: View {
                     .disabled(!changeable || rowCount >= Self.shownRows)
                     .help(rowCount >= Self.shownRows ? "This window shows \(Self.shownRows) rows at most" : "Add a row")
             } else {
-                Text(Self.leftOut(rows: rowCount - shown.count, columns: width - columns)).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                Text(Self.leftOut(rows: rowCount - shown.count, columns: width - columns)).font(ShellType.label).foregroundStyle(ShellInk.quiet)
             }
-            if saving { Text("Saving…").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+            if saving { Text("Saving…").font(ShellType.label).foregroundStyle(ShellInk.quiet) }
         }
         .padding(NativeAgentSpacing.md)
     }
 
-    @ViewBuilder private func cell(_ fields: [String], row: Int, column: Int, editable: Bool, found: Bool) -> some View {
+    @ViewBuilder private func cell(_ fields: [String], row: Int, column: Int, editable: Bool, found: Bool, last: Bool) -> some View {
         let text = fields.indices.contains(column) ? fields[column] : ""
         let at = MakeSheetCell(row: row, column: column)
         Group {
@@ -116,7 +121,7 @@ struct MakeSheetView: View {
         }
         .padding(.horizontal, NativeAgentSpacing.sm).padding(.vertical, NativeAgentSpacing.xs)
         .background(found ? NativeAgentShell.softFill : row == 0 ? NativeAgentShell.quietFill : Color.clear)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) { if !last { Divider() } }
     }
 
     private func change(_ edit: (inout SheetTable) -> Void) {
@@ -199,6 +204,7 @@ private struct MakeSheetCellEditor: View {
     var body: some View {
         TextField("", text: $draft)
             .textFieldStyle(.plain)
+            .faceInput()
             .font(ShellType.label)
             .frame(minWidth: 80, maxWidth: 320)
             .focused($focused)

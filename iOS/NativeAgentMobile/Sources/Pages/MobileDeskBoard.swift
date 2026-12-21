@@ -98,7 +98,7 @@ struct MobileDeskBoard: View {
 
     static func palette(textScale: CGFloat) -> BoardPainter.Palette {
         BoardPainter.Palette(fill: { Self.ink($0).opacity(0.16) }, words: { _, _ in .primary },
-            line: Self.ink, cardFill: AlivePalette.room, cardStroke: AlivePalette.divider, caption: .system(size: 11 * textScale))
+            line: Self.ink, cardFill: AlivePalette.room, cardStroke: AlivePalette.hairline, caption: .system(size: 11 * textScale))
     }
 
     var body: some View {
@@ -180,7 +180,7 @@ struct MobileDeskBoard: View {
     @ViewBuilder private var editStatus: some View {
         ForEach(operations, id: \.item) { editStatus($0) }
         if awaiting > (version ?? -1) {
-            Text("Waiting for the Mac’s table").font(.caption).foregroundStyle(.secondary)
+            Text("Waiting for the Mac’s table").font(.caption).foregroundStyle(AlivePalette.secondary)
         }
     }
 
@@ -200,7 +200,7 @@ struct MobileDeskBoard: View {
             }
         }
         if let issue = operation.outcome?.failure?.message {
-            Text(issue).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(issue).font(.callout).foregroundStyle(AlivePalette.trouble).textSelection(.enabled)
         }
     }
 
@@ -209,7 +209,7 @@ struct MobileDeskBoard: View {
             ForEach([TableBoardTool.select, .note, .pen, .connect], id: \.self) { option in
                 Button { tool = tool == option ? .select : option; focused = true } label: {
                     toolLabel(option.rawValue, systemImage: option.symbol)
-                        .background(tool == option ? Color.primary.opacity(0.13) : .clear, in: Circle())
+                        .background(tool == option ? AlivePalette.pressedFill : .clear, in: Circle())
                 }.disabled(!changeable || note != nil)
             }
             if let choices = table.choices, !choices.isEmpty {

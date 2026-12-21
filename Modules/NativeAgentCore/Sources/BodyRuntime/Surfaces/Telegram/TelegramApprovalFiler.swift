@@ -354,9 +354,9 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
         guard acceptingPassiveDelivery else { throw CancellationError() }
         try Task.checkCancellation()
         let envelope = TurnEnvelope.current(turn: turn, surface: surface)
-        guard let chatIdString = envelope.verifiedChatId?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              let chatId = Int(chatIdString) else {
+        let asked = envelope.senderIsNotOwner == true ? try ApprovalChatCards.ownerDM(dataRoot: dataRoot).map(String.init)
+            : envelope.verifiedChatId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let chatIdString = asked, let chatId = Int(chatIdString) else {
             throw TelegramApprovalError.missingChatId
         }
         let sessionId = turn.verifiedSessionID?
@@ -365,7 +365,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             toolName: toolName, surface: surface, payload: payload, turn: turn,
             telegram: .object([
                 "chatId": .string(chatIdString),
-                "threadId": Self.nonEmptyStringValue(envelope.replyRoute.threadId),
+                "threadId": envelope.senderIsNotOwner == true ? .null : Self.nonEmptyStringValue(envelope.replyRoute.threadId),
                 "sessionId": Self.nonEmptyStringValue(sessionId),
             ]))
         if let flight = promptFlights.first(where: { NativeAgentChatApprovalFiler.isSameRequest($0.metadata, metadata) }) {

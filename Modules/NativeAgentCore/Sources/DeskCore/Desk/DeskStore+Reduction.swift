@@ -57,6 +57,7 @@ extension DeskStore {
                     openedAt: op.ts, updatedAt: op.ts,
                     origin: origin, pursuit: pursuit, workAttempts: op.workAttempts, findingKey: findingKey
                 )
+                if let laneOf { byHandle[laneOf]?.pursuit?.ending = nil }
                 for attempt in op.workAttempts where attempt.disposition != .unstarted {
                     accounting.chargeWorkSlot(handle: op.handle, day: attempt.day, id: attempt.attemptId)
                 }
@@ -74,6 +75,8 @@ extension DeskStore {
                 }
             case let .setStatus(status, blockedReason, waitingOn, progress, assignee, laneOf):
                 guard var item = byHandle[op.handle] else { continue }
+                let ended = !item.status.isTerminal && status.isTerminal
+                if status.isTerminal || waitingOn != nil || status == .blocked { item.pursuit?.ending = nil }
                 item.status = status
                 item.blockedReason = blockedReason
                 item.waitingOn = waitingOn
@@ -84,9 +87,11 @@ extension DeskStore {
                     if item.closedAt == nil { item.closedAt = op.ts }
                 } else {
                     item.closedAt = nil
+                    if let lane = item.laneOf { byHandle[lane]?.pursuit?.ending = nil }
                 }
                 item.updatedAt = op.ts
                 byHandle[op.handle] = item
+                if ended { recordEnding(item, op: op, outcome: progress?.note, in: &byHandle) }
             case let .updateTitle(title, summary, refs):
                 guard var item = byHandle[op.handle] else { continue }
                 if let title, !title.isEmpty { item.title = title }
@@ -97,17 +102,19 @@ extension DeskStore {
             case let .addRef(ref):
                 guard var item = byHandle[op.handle] else { continue }
                 Self.appendRefCapped(&item, ref)
+                if case .step(let step) = ref.kind, step.causalWait != nil { item.pursuit?.ending = nil }
                 item.updatedAt = op.ts
                 byHandle[op.handle] = item
-            case let .appendNote(text, author, releaseCondition, carriedOccurrence):
+            case let .appendNote(text, author, releaseCondition, carriedOccurrence, review):
                 guard var item = byHandle[op.handle] else { continue }
                 let note = DeskNote(ts: op.ts, text: text, author: author, releaseCondition: releaseCondition,
-                                    carriedOccurrence: carriedOccurrence)
+                                    carriedOccurrence: carriedOccurrence, review: review)
                 Self.appendNoteCapped(&item, note)
                 item.updatedAt = op.ts
                 byHandle[op.handle] = item
             case let .vetoPursuit(note):
                 guard var item = byHandle[op.handle] else { continue }
+                item.pursuit?.ending = nil
                 item.status = .canceled
                 item.blockedReason = nil
                 item.waitingOn = nil
@@ -131,11 +138,13 @@ extension DeskStore {
                 byHandle[op.handle] = item
             case let .closeItem(outcomeSummary, status):
                 guard var item = byHandle[op.handle] else { continue }
+                item.pursuit?.ending = nil
                 item.status = status
                 item.summary = outcomeSummary
                 item.closedAt = op.ts
                 item.updatedAt = op.ts
                 byHandle[op.handle] = item
+                recordEnding(item, op: op, outcome: outcomeSummary, in: &byHandle)
             case let .markNotified(at):
                 guard var item = byHandle[op.handle] else { continue }
                 item.notify.lastNotifiedAt = at
@@ -177,6 +186,13 @@ extension DeskStore {
                 byHandle[op.handle] = item
             }
         }
+    }
+
+    private static func recordEnding(_ item: DeskItem, op: DeskOp, outcome: String?, in items: inout [String: DeskItem]) {
+        guard let lane = item.laneOf, let parent = items[lane], parent.isPursuit, !parent.status.isTerminal,
+              parent.step?.causalWait == nil, parent.waitingOn == nil, parent.status != .blocked,
+              !items.values.contains(where: { $0.laneOf == lane && !$0.status.isTerminal }) else { return }
+        items[lane]?.pursuit?.ending = .init(handle: item.handle, opID: op.opId, sources: op.endingSources, outcome: outcome)
     }
 
     private static func reserveCompactedAttempt(_ op: DeskOp, attemptId: String, lane: DeskWorkAttempt.Lane, day: String, slot: String,
@@ -317,7 +333,7 @@ extension DeskStore {
     static func appendRefCapped(_ item: inout DeskItem, _ incoming: DeskRef) {
         var ref = incoming
         if case .step(var step) = ref.kind, let previous = item.step {
-            step.promiseCaptures = previous.promiseCaptures + step.promiseCaptures.filter { !previous.promiseCaptures.contains($0) }
+            step.preservePromises(of: previous)
             ref.kind = .step(step)
         }
         item.refs.append(ref)

@@ -1,7 +1,6 @@
 import Foundation
-import PersistenceCore
-import DeskCore
-// Blueprint: | `REMGrowthWriter.swift` | Write approved Growth passages under the owner lock |
+import MindCore
+// Blueprint: | `REMGrowthWriter.swift` | An approved lesson enters GROWTH in mind as its own part, authored by the lesson |
 
 
 public enum REMGrowthWriter {
@@ -35,29 +34,25 @@ public enum REMGrowthWriter {
 
     @discardableResult
     public static func appendApprovedLesson(
-        personaRoot: URL,
-        proposalText: String
+        dataRoot: URL,
+        proposalId: String,
+        proposalText: String,
+        absentRefusal: (any Error)? = nil
     ) async throws -> Bool {
         let text = proposalText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw InvalidLesson(reason: "empty lesson") }
         if let reason = REMProposalStore.growthPassageRefusal(text) {
             throw InvalidLesson(reason: reason)
         }
-        let growth = personaRoot.appendingPathComponent("GROWTH.md")
-        return try await DurableFiles.withFileLock(growth) {
-            let body: String
-            do {
-                body = try PersonaEngine.readPersonaDocument(at: growth)
-            } catch {
-                throw PersonaEngineError.rootUnreadable(
-                    reason: "cannot read \(growth.path): \(error.localizedDescription). Repair or restore this document before continuing."
-                )
-            }
-            if containsEntryParagraph(body, text) { return false }
+        let mind = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        return try await mind.changeSelf(
+            document: "GROWTH", by: .lesson, origin: proposalId, reason: "rem_lesson_approved"
+        ) { current in
+            guard let body = current else { throw REMConsolidator.growthMissing }
+            if Self.containsEntryParagraph(body, text) { return body }
+            if let absentRefusal { throw absentRefusal }
             let entry = "\n\(text)\n"
-            let rebuilt = body.hasSuffix("\n") ? body + entry : body + "\n" + entry
-            try DurableFiles.writeDataAtomicDurable(Data(rebuilt.utf8), to: growth)
-            return true
-        }
+            return body.hasSuffix("\n") ? body + entry : body + "\n" + entry
+        }.changed
     }
 }

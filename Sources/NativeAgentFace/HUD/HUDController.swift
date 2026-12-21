@@ -1,4 +1,4 @@
-// Blueprint: | `HUDController.swift` | `HUDController`: HUD mode entry (telling the body it is up, so the panes kept until closed come back, each opened quietly where the user last left it, its hand-made size kept) and exit (the Work pane turned to its Pane tab when the pane it holds for the open conversation, the one the agent showed last, showed in its own window, so the pane continues there), the panes' panels, each placed before it arrives and let go through `HUDMotion` (a leaving page or Work pane keeps drawing what it showed), chat fold, page pane with its peek and its kept frame, the Work pane beside it (Look, Make, Sense), the agent's pane windows (opened, placed, sized and tossed by `framePane`, which answers a show once the presentation revision it asked for has measured at the pane's own width and been hugged, or with the plain reason it cannot (`settledRoom`: replaced by a newer show, every wait of a presentation the pane's published one displaced settled once, drawn or not, unable to hug, unable to draw, closed or cancelled; what keeps it from drawing named in the room, `undrawn`), and answers every room with the HUD's glass as this window resolved it and whether Reduce Transparency draws it solid, each as tall as its drawing until a height the agent gives or the user's resize makes it exact (`hug`: its natural height, between one row and the lesser of 70% of the display and the room between its resting edge and the display's far edge, held on the visible frame, its resting edge held as it was placed or dropped, snapped while it arrives, else eased on the glide unless another kind of move is under way, a glide in flight retargeted on the stage it was given over its whole reach, its speed carried, the clicks then routed afresh), whether the user has hold of one whose presentation is leaving, the room it answers with, each pane's own glass look in it, a kept one's window, which keeps the glass look the pane had at Keep beside its frame), the HUD's glass look (the standing `nativeagent.hudGlass` preference), the places' hover region, and `HUDLayout` memory |
+// Blueprint: | `HUDController.swift` | `HUDController`: HUD mode entry (telling the body it is up, so the panes kept until closed come back, each opened quietly where the user last left it, its hand-made size kept) and exit (the Work pane turned to its Pane tab when the pane it holds for the open conversation, the one the agent showed last, showed in its own window, so the pane continues there), the panes' panels, each placed before it arrives and let go through `HUDMotion` (a leaving page or Work pane keeps drawing what it showed), chat fold, page pane with its peek and its kept frame, the Work pane beside it (Look, Make, Sense), the command palette's pane (`HUDController+Palette.swift`), the agent's pane windows (opened, placed, sized and tossed by `framePane`, which answers a show once the presentation revision it asked for has measured at the pane's own width and been hugged, or with the plain reason it cannot (`settledRoom`: replaced by a newer show, every wait of a presentation the pane's published one displaced settled once, drawn or not, unable to hug, unable to draw, closed or cancelled; what keeps it from drawing named in the room, `undrawn`), and answers every room with the HUD's glass as this window resolved it and whether Reduce Transparency draws it solid, each as tall as its drawing until a height the agent gives or the user's resize makes it exact (`hug`: its natural height, between one row and the lesser of 70% of the display and the room between its resting edge and the display's far edge, held on the visible frame, its resting edge held as it was placed or dropped, snapped while it arrives, else eased on the glide unless another kind of move is under way, a glide in flight retargeted on the stage it was given over its whole reach, its speed carried, the clicks then routed afresh), whether the user has hold of one whose presentation is leaving, the room it answers with, each pane's own glass look in it, a kept one's window, which keeps the glass look the pane had at Keep beside its frame), the HUD's glass look (the standing `nativeagent.hudGlass` preference), the peek a place shows (a link, page or tab followed once the user has acted in the peek moves the peek instead of keeping it; hovering never replaces a page whose field is being edited or that holds a destination in place), the card's and the peek's moves, resizes and closing handed to the places' hold (`HUDController+Places.swift`), and `HUDLayout` memory (an unreadable record, bytes that do not decode or a value of another type, left untouched: entry locked with the chat folded to the orb, said on the places, nothing written by the HUD or by a pane closing while it is off until a clean reopen); a pane window's drawing, touch and end speak only for the window that is that pane's now (a show of a pane whose window is leaving opens a fresh window), an end closing and forgetting the pane only while its slot is still empty; a Chat jump from the command palette hands Chat the keyboard |
 
 import AppKit
 import NativeAgentShared
@@ -28,8 +28,10 @@ struct HUDLayout: Codable, Equatable {
     var chatFolded = false
     var locked = false
 
-    static func load() -> HUDLayout {
-        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(HUDLayout.self, from: $0) } ?? HUDLayout()
+    static func load() -> HUDLayout? {
+        guard let stored = UserDefaults.standard.object(forKey: key) else { return HUDLayout() }
+        guard let data = stored as? Data else { return nil }
+        return try? JSONDecoder().decode(HUDLayout.self, from: data)
     }
 
     func save() {
@@ -54,8 +56,13 @@ final class HUDController {
     private(set) var page: HUDPage?
     private(set) var peek: HUDPage?
     private(set) var work: WorkPaneTab?
-    private(set) var placesOpen = false
-    private(set) var growsUp: Set<HUDPane> = []
+    var placesOpen = false
+    var placesKept = false
+    var placesShown = false { didSet { placesReshaped() } }
+    var placesUnfold: CGFloat = 0 { didSet { placesReshaped() } }
+    var placesHeld: CGFloat?
+    private(set) var growsUp: Set<HUDPane> = [] { didSet { placesReshaped() } }
+    private(set) var layoutUnreadable = false
     private var parting: HUDPage?
 
     var shown: HUDPage? { peek ?? page ?? parting }
@@ -63,7 +70,7 @@ final class HUDController {
     var glass: GlassLook? { appModel?.facePreference(GlassLook.key, as: String.self).flatMap(GlassLook.init(stored:)) }
 
     @ObservationIgnored private weak var appModel: AppModel?
-    @ObservationIgnored private var panels: [HUDPane: HUDPanel] = [:]
+    @ObservationIgnored private(set) var panels: [HUDPane: HUDPanel] = [:]
     @ObservationIgnored private var hiddenMain: NSWindow?
     @ObservationIgnored private var panePlaces: [String: HUDLayout.Place] = [:]
     @ObservationIgnored private var lastPlaces: [ShellSurface: ShellRailRow] = [:]
@@ -71,7 +78,13 @@ final class HUDController {
     @ObservationIgnored private var asked: [String: PaneRoom.Ask] = [:]
     @ObservationIgnored private var modeChanges: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var lastInside: (point: NSPoint, pane: HUDPane)?
+    @ObservationIgnored var lastInside: (point: NSPoint, pane: HUDPane)?
+    @ObservationIgnored var grace: (timer: Timer, from: NSPoint)?
+    @ObservationIgnored var unfolding: HUDPresenceAnimator?
+    @ObservationIgnored var placesFrame: CGRect = .zero { didSet { placesReshaped() } }
+    @ObservationIgnored var placesCard: CGFloat = 0 { didSet { placesReshaped() } }
+    @ObservationIgnored var placesHolds: [UUID: CGFloat] = [:]
+    @ObservationIgnored private var peekActed = false
 
     private init() {}
 
@@ -99,6 +112,7 @@ final class HUDController {
                 guard let window = notice.object as? NSWindow else { return }
                 MainActor.assumeIsolated {
                     guard let panel = window as? HUDPanel else { return }
+                    panel.paneMoved()
                     HUDController.shared.contentResized(panel)
                 }
             },
@@ -106,13 +120,16 @@ final class HUDController {
                 guard let window = notice.object as? NSWindow else { return }
                 MainActor.assumeIsolated {
                     guard let panel = window as? HUDPanel else { return }
+                    panel.paneMoved()
                     HUDController.shared.frames[panel.pane] = panel.frame
+                    if panel.pane == .presence || panel.pane == .page { HUDController.shared.placesMoved() }
                 }
             },
             center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { HUDController.shared.screensChanged() }
             },
-        ]
+        ] + placesObservers()
+        hearPalette()
     }
 
     private func screensChanged() {
@@ -121,6 +138,7 @@ final class HUDController {
             HUDMotion.stopSettling(panel)
             place(panel)
         }
+        placesMoved()
         HUDTouch.shared.follow()
     }
 
@@ -133,7 +151,9 @@ final class HUDController {
     private func enter() {
         guard !isOn, appModel != nil else { return }
         isOn = true
-        let layout = HUDLayout.load()
+        let saved = HUDLayout.load()
+        layoutUnreadable = saved == nil
+        let layout = saved ?? HUDLayout(chatFolded: true, locked: true)
         panePlaces = layout.panes
         HUDMotion.locked = layout.locked
         chatFolded = layout.chatFolded
@@ -165,7 +185,16 @@ final class HUDController {
         page = nil
         peek = nil
         placesOpen = false
+        placesKept = false
         lastInside = nil
+        endGrace()
+        unfolding?.cancel()
+        unfolding = nil
+        placesUnfold = 0
+        placesShown = false
+        placesHeld = nil
+        placesHolds = [:]
+        peekActed = false
         let main = hiddenMain ?? ShotgunController.mainWindow()
         hiddenMain = nil
         if let main {
@@ -192,6 +221,7 @@ final class HUDController {
     func fold() {
         guard isOn, !chatFolded else { return }
         if let chat = panels[.chat] {
+            RendererProtection.shared.release(chat)
             chat.finishResize()
             record(.chat, frame: chat.frame, edges: chat.snappedEdges)
             HUDMotion.depart(chat) {
@@ -230,6 +260,7 @@ final class HUDController {
     }
 
     func choose(_ row: ShellRailRow) {
+        if peekActed, let shown = Self.shown(row), movesPeek(to: shown) { return }
         ApplicationLifetime.shared.personChose()
         guard let row = Self.shown(row) else { return }
         open(.place(row))
@@ -237,15 +268,26 @@ final class HUDController {
 
     func open(_ next: HUDPage) {
         guard isOn else { return }
-        if next == .place(.item(.chat)) { return showChat() }
+        if next == .place(.item(.chat)) {
+            showChat()
+            return paletteLands(on: .chat)
+        }
         if case .place(.page(let id)) = next, panePlaces[Self.keptPrefix + id] != nil {
             show(.own(Self.keptPrefix + id))
+            if placesKept { closePlaces() }
             return RendererProtection.shared.publish()
         }
         if case .place(let row) = next, let surface = row.surface { lastPlaces[surface] = row }
+        if placesOpen, !placesKept, case .place = next, next != page {
+            peek = next
+            peekActed = true
+            presentPage()
+            return RendererProtection.shared.publish()
+        }
         page = next
         peek = nil
         presentPage()
+        if case .place = next, placesKept { closePlaces() }
         RendererProtection.shared.publish()
     }
 
@@ -270,73 +312,39 @@ final class HUDController {
         RendererProtection.shared.publish()
     }
 
-    func togglePlaces() {
-        if placesOpen { return closePlaces() }
-        placesOpen = true
-        lastInside = nil
-    }
-
-    func closePlaces() {
-        placesOpen = false
-        lastInside = nil
-        endPeek()
-    }
-
     func peekPlace(_ surface: ShellSurface, pages: [ShellRailRow]) {
-        guard isOn, placesOpen else { return }
+        guard isOn, placesOpen, !editingPage, !staging(.page) else { return }
         guard surface != .chat, let row = surface.opening(pages, last: lastPlaces[surface]), row != .item(.chat),
               HUDPage.place(row) != page else { return endPeek() }
         guard self.peek != .place(row) else { return }
         self.peek = .place(row)
+        peekActed = false
         presentPage()
         RendererProtection.shared.publish()
     }
 
-    func keepPeek() {
-        guard let peek else { return }
-        ApplicationLifetime.shared.personChose()
-        open(peek)
-        placesOpen = false
-        lastInside = nil
+    func actedInPeek() {
+        if peek != nil { peekActed = true }
     }
 
-    private func endPeek() {
+    private func movesPeek(to row: ShellRailRow) -> Bool {
+        guard peek != nil, placesOpen, row != .item(.chat) else { return false }
+        if case .page(let id) = row, panePlaces[Self.keptPrefix + id] != nil { return false }
+        peek = HUDPage.place(row) == page ? nil : .place(row)
+        if peek == nil { peekActed = false }
+        presentPage()
+        RendererProtection.shared.publish()
+        return true
+    }
+
+    func endPeek() {
         guard let peek else { return }
         self.peek = nil
+        peekActed = false
         guard page == nil else { return }
         parting = peek
         close(.page)
         RendererProtection.shared.publish()
-    }
-
-    func pointerMoved(to point: NSPoint) {
-        guard placesOpen, let presence = panels[.presence], presence.isVisible else { return }
-        var panes = [presence]
-        if (peek ?? page) != nil, let pagePanel = panels[.page], pagePanel.isVisible { panes.append(pagePanel) }
-        if let over = panes.first(where: { HUDTouch.solid($0).contains(point) }) {
-            lastInside = (point, over.pane)
-            return
-        }
-        guard let last = lastInside else { return }
-        if let toward = panes.first(where: { $0.pane != last.pane }),
-           Self.heads(from: last.point, through: point, into: HUDTouch.solid(toward)) { return }
-        closePlaces()
-    }
-
-    private static func heads(from start: NSPoint, through point: NSPoint, into target: NSRect) -> Bool {
-        let dx = point.x - start.x, dy = point.y - start.y
-        guard dx != 0 || dy != 0 else { return false }
-        var near: CGFloat = 1, far = CGFloat.infinity
-        for (origin, delta, low, high) in [(start.x, dx, target.minX, target.maxX), (start.y, dy, target.minY, target.maxY)] {
-            if delta == 0 {
-                if origin < low || origin > high { return false }
-                continue
-            }
-            let a = (low - origin) / delta, b = (high - origin) / delta
-            near = max(near, min(a, b))
-            far = min(far, max(a, b))
-        }
-        return near <= far
     }
 
     private func presentPage() {
@@ -346,6 +354,7 @@ final class HUDController {
 
     func open(_ destination: NativeAgentNavigationDestination) -> Bool {
         guard let row = Self.row(for: destination) else { return false }
+        if peekActed, movesPeek(to: row) { return true }
         open(.place(row))
         return true
     }
@@ -381,7 +390,7 @@ final class HUDController {
         return .item(page)
     }
 
-    private func show(_ pane: HUDPane) {
+    func show(_ pane: HUDPane) {
         guard isOn, let appModel else { return }
         let panel = panels[pane] ?? make(pane, appModel: appModel)
         if !panel.isVisible { place(panel) }
@@ -400,6 +409,7 @@ final class HUDController {
         case .views: AnyView(HUDViewsPane())
         case .chat: AnyView(HUDChatPane())
         case .orb: AnyView(HUDOrbPane())
+        case .palette: AnyView(HUDPalettePane())
         case .page: AnyView(HUDPagePane())
         case .work: AnyView(HUDWorkPane())
         case .own(let key): AnyView(HUDOwnPane(key: key))
@@ -415,12 +425,13 @@ final class HUDController {
         return panel
     }
 
-    private func close(_ pane: HUDPane) {
+    func close(_ pane: HUDPane) {
         guard let panel = panels[pane] else { return }
+        RendererProtection.shared.release(panel)
         panel.drew(why: "its window closed before its height settled")
         panel.finishResize()
         frames[pane] = nil
-        if lastInside?.pane == pane { lastInside = nil }
+        if pane == .page || pane == .presence { placesMoved() }
         HUDMotion.depart(panel) {
             let hud = HUDController.shared
             if hud.panels[pane] === panel {
@@ -450,6 +461,7 @@ final class HUDController {
         case .page: (peek == nil ? restored(pane, size: size) : nil) ?? besidePresence(size)
         case .own, .work: restored(pane, size: size) ?? clear(besidePresence(size), of: panel)
         case .orb: orbFrame(size)
+        case .palette: paletteFrame(size)
         default: restored(pane, size: size) ?? defaultFrame(pane, size: size)
         }
         frames[pane] = frame
@@ -490,12 +502,13 @@ final class HUDController {
             return NSRect(x: visible.maxX - inset + margin - size.width, y: visible.maxY - inset + margin - size.height,
                           width: size.width, height: size.height)
         case .chat:
-            let width = 420 + 2 * margin
-            let height = max(HUDPanel.minSize(.chat).height, visible.height - 64 - inset) + 2 * margin
+            let width = HUDPanel.chatGlass.width + 2 * margin
+            let height = min(HUDPanel.chatGlass.height, max(HUDPanel.minSize(.chat).height, visible.height - 64 - inset)) + 2 * margin
             return Self.fit(NSRect(x: visible.maxX - inset + margin - width, y: visible.minY + inset - margin, width: width, height: height),
                             in: visible)
         case .page, .own, .work: return besidePresence(size)
         case .orb: return orbFrame(size)
+        case .palette: return paletteFrame(size)
         }
     }
 
@@ -541,6 +554,13 @@ final class HUDController {
         }
         guard isOn, !ask.id.isEmpty, let appModel else { return room() }
         let pane = HUDPane.own(key)
+        if let ended = panels[pane], ended.isVisible, !HUDMotion.leaving(ended),
+           appModel.face.slot(.page(key)).value(as: PartFaceSnapshot.self) == nil {
+            close(pane)
+            forget { $0 == key }
+            asked[key] = nil
+        }
+        if let leaving = panels[pane], HUDMotion.leaving(leaving) { panels[pane] = nil }
         let panel = panels[pane] ?? make(pane, appModel: appModel)
         if ask.quiet == true, panel.isVisible { return room() }
         var ask = ask
@@ -597,12 +617,16 @@ final class HUDController {
         return answer
     }
 
-    func presented(_ key: String, _ version: String?) {
-        panels[.own(key)]?.present(version)
+    private func ownPanel(_ key: String, from feel: HUDGlassFeel?) -> HUDPanel? {
+        panels[.own(key)].flatMap { $0.feel === feel ? $0 : nil }
     }
 
-    func hug(_ key: String, _ drawing: HUDPanel.Drawing) {
-        guard let panel = panels[.own(key)] else { return }
+    func presented(_ key: String, _ version: String?, from feel: HUDGlassFeel?) {
+        ownPanel(key, from: feel)?.present(version)
+    }
+
+    func hug(_ key: String, _ drawing: HUDPanel.Drawing, from feel: HUDGlassFeel?) {
+        guard let panel = ownPanel(key, from: feel) else { return }
         panel.drawing = drawing
         panel.issue = nil
         hug(panel)
@@ -647,32 +671,36 @@ final class HUDController {
         settled(panel.pane, frame: target, edges: edges)
     }
 
-    func hold(_ key: String) {
-        panels[.own(key)]?.handled = true
+    func hold(_ key: String, from feel: HUDGlassFeel?) {
+        ownPanel(key, from: feel)?.handled = true
     }
 
-    func letsGo(_ key: String) -> Bool {
-        guard isOn, let panel = panels[.own(key)], panel.isVisible, !HUDMotion.leaving(panel) else { return false }
+    func letsGo(_ key: String, from feel: HUDGlassFeel?) -> Bool {
+        guard isOn, let panel = ownPanel(key, from: feel), panel.isVisible, !HUDMotion.leaving(panel) else { return false }
         return !(panel.handled || panel.isResizing || panel.lift.armed || panel.isKeyWindow
-            || NSMouseInRect(NSEvent.mouseLocation, panel.frame, false))
+            || HUDTouch.shared.owner === panel)
     }
 
-    func undrawn(_ key: String, why: String) {
-        guard let panel = panels[.own(key)] else { return }
+    func undrawn(_ key: String, why: String, from feel: HUDGlassFeel?) {
+        guard let panel = ownPanel(key, from: feel) else { return }
         panel.issue = why
         panel.drew(why: "it cannot draw: " + why)
     }
 
     func keptGlass(_ key: String) -> GlassLook? {
-        (isOn ? panePlaces : HUDLayout.load().panes)[key]?.glass
+        let places = isOn ? panePlaces : HUDLayout.load()?.panes ?? [:]
+        return places[key]?.glass
     }
 
-    func paneEnded(_ key: String, kept: String?, glass: GlassLook?) {
+    func paneEnded(_ key: String, kept: String?, glass: GlassLook?, from feel: HUDGlassFeel?) {
         let pane = HUDPane.own(key)
-        let frame = panels[pane].map { HUDMotion.destination($0) ?? $0.paneFrame }
-        close(pane)
-        forget { $0 == key }
-        asked[key] = nil
+        let ending = ownPanel(key, from: feel)
+        let frame = ending.map { HUDMotion.destination($0) ?? $0.paneFrame }
+        if ending != nil, appModel?.face.slot(.page(key)).value(as: PartFaceSnapshot.self) == nil {
+            close(pane)
+            forget { $0 == key }
+            asked[key] = nil
+        }
         if let kept, let frame {
             let keeper = HUDPane.own(Self.keptPrefix + kept)
             record(keeper, frame: frame, edges: Self.edges(of: frame), glass: glass)
@@ -692,7 +720,7 @@ final class HUDController {
             panePlaces = panePlaces.filter { !tossed($0.key) }
             return saveLayout()
         }
-        var layout = HUDLayout.load()
+        guard var layout = HUDLayout.load() else { return }
         layout.panes = layout.panes.filter { !tossed($0.key) }
         layout.save()
     }
@@ -801,6 +829,7 @@ final class HUDController {
     }
 
     private func saveLayout() {
+        guard !layoutUnreadable else { return }
         HUDLayout(panes: panePlaces, chatFolded: chatFolded, locked: HUDMotion.locked).save()
     }
 
@@ -826,6 +855,7 @@ final class HUDController {
     private func contentResized(_ panel: HUDPanel) {
         let now = panel.frame
         let pane = panel.pane
+        if pane == .presence || pane == .page { placesMoved() }
         guard isOn, !HUDPanel.resizable(pane), let old = frames[pane], old.size != now.size,
               let visible = Self.screen(containing: old)?.visibleFrame else {
             frames[pane] = now

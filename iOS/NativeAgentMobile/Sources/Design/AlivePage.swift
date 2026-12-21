@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 import NativeAgentShared
-// Blueprint: | `AlivePage.swift` | Native list page, headers, list environment and scroll-edge fades |
+// Blueprint: | `AlivePage.swift` | The one header law (a tab's root: one row pinned at the top, its title, its line beside it when it fits and under it when not, its controls trailing, the sync notice under it, the list starting a small step below; a pushed page: its title in the list under the navigation bar, the sync notice pinned under the bar), the native list page, its list environment, the shared faces' insets, inks (a failure in the trouble ink) and answer fill, and scroll-edge fades |
 
 
 private struct AliveInListKey: EnvironmentKey { static let defaultValue = false }
@@ -21,8 +21,9 @@ struct AlivePageHeader<Trailing: View>: View {
     var style: AlivePageStyle
     var showsStatus: Bool
     let trailing: Trailing
-    @ScaledMetric(relativeTo: .largeTitle) private var rootSize: CGFloat = 34
+    @ScaledMetric(relativeTo: .title2) private var rootSize: CGFloat = 22
     @ScaledMetric(relativeTo: .title) private var pushedSize: CGFloat = 28
+    private let dotLead: CGFloat = AliveMetrics.dot + NativeAgentSpacing.sm
 
     init(title: String, line: String? = nil, dot: AliveStatusDot.State? = nil, style: AlivePageStyle = .root,
          showsStatus: Bool = false, @ViewBuilder trailing: () -> Trailing) {
@@ -35,30 +36,55 @@ struct AlivePageHeader<Trailing: View>: View {
     }
 
     var body: some View {
+        if style == .root {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: NativeAgentSpacing.sm) {
+                    if let dot { AliveStatusDot(state: dot) }
+                    titleText
+                    statusLine.lineLimit(1)
+                    Spacer(minLength: NativeAgentSpacing.sm)
+                    trailing
+                }
+                .frame(minHeight: AliveMetrics.titleRow)
+                stacked
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            stacked
+        }
+    }
+
+    private var stacked: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: NativeAgentSpacing.sm) {
                 if let dot { AliveStatusDot(state: dot) }
-                Text(title)
-                    .font(.system(size: style == .root ? rootSize : pushedSize, weight: .regular, design: .serif))
-                    .foregroundStyle(AlivePalette.text)
-                    .lineLimit(style == .root ? 1 : 3)
-                    .minimumScaleFactor(style == .root ? 0.7 : 1)
-                    .fixedSize(horizontal: false, vertical: style == .pushed)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 8)
+                titleText
+                Spacer(minLength: NativeAgentSpacing.sm)
                 trailing
             }
             .frame(minHeight: AliveMetrics.titleRow)
-            Group {
-                if showsStatus {
-                    AliveConnectionLine(line: line)
-                } else {
-                    AliveHeaderLine(line: line)
-                }
-            }
-            .padding(.leading, dot == nil ? 0 : 22)
+            statusLine
+                .padding(.leading, dot == nil ? 0 : dotLead)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .font(.system(size: style == .root ? rootSize : pushedSize, weight: .regular, design: .serif))
+            .foregroundStyle(AlivePalette.text)
+            .lineLimit(3)
+            .minimumScaleFactor(style == .root ? 0.8 : 1)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder private var statusLine: some View {
+        if showsStatus {
+            AliveConnectionLine(line: line)
+        } else {
+            AliveHeaderLine(line: line, reservesRow: style == .pushed && line != nil)
+        }
     }
 }
 
@@ -71,16 +97,19 @@ extension AlivePageHeader where Trailing == EmptyView {
 
 private struct AliveHeaderLine: View {
     let line: String?
+    var reservesRow = false
 
     var body: some View {
         let shown = line.flatMap { $0.isEmpty ? nil : $0 }
-        Text(shown ?? " ")
-            .font(.subheadline)
-            .foregroundStyle(AlivePalette.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: AliveMetrics.lineRow, alignment: .leading)
-            .opacity(shown == nil ? 0 : 1)
-            .accessibilityHidden(shown == nil)
+        if shown != nil || reservesRow {
+            Text(shown ?? " ")
+                .font(.subheadline)
+                .foregroundStyle(AlivePalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: AliveMetrics.lineRow, alignment: .leading)
+                .opacity(shown == nil ? 0 : 1)
+                .accessibilityHidden(shown == nil)
+        }
     }
 }
 
@@ -90,11 +119,11 @@ private struct AliveConnectionLine: View {
 
     var body: some View {
         if bridgeClient.connection.holds {
-            AliveHeaderLine(line: line)
+            AliveHeaderLine(line: line, reservesRow: true)
         } else {
             MacStatusChip(speaksAsAgent: true)
-                .frame(minHeight: 44, alignment: .leading)
-                .padding(.vertical, (AliveMetrics.lineRow - 44) / 2)
+                .frame(minHeight: AliveMetrics.titleRow, alignment: .leading)
+                .padding(.vertical, (AliveMetrics.lineRow - AliveMetrics.titleRow) / 2)
         }
     }
 }
@@ -106,9 +135,25 @@ struct AliveTitleControlLabel: View {
         Image(systemName: systemImage)
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(AlivePalette.text)
-            .frame(width: 44, height: 44)
+            .frame(width: AliveMetrics.titleRow, height: AliveMetrics.titleRow)
             .aliveGlass(in: Circle(), interactive: true)
             .contentShape(Circle())
+    }
+}
+
+struct AliveTitleControlWord: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(AlivePalette.text)
+            .lineLimit(1)
+            .padding(.horizontal, NativeAgentSpacing.lg)
+            .frame(minHeight: AliveMetrics.titleRow)
+            .aliveGlass(in: Capsule(), interactive: true)
+            .contentShape(Capsule())
     }
 }
 
@@ -120,6 +165,7 @@ struct AlivePage<Trailing: View, Content: View>: View {
     let trailing: Trailing
     let content: Content
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.aliveSyncNotice) private var syncNotice
 
     init(title: String, line: String? = nil, style: AlivePageStyle = .pushed,
          freshnessGroup: String? = nil, @ViewBuilder trailing: () -> Trailing,
@@ -133,46 +179,77 @@ struct AlivePage<Trailing: View, Content: View>: View {
     }
 
     var body: some View {
+        Group {
+            if style == .root {
+                pinned(list.contentMargins(.top, NativeAgentSpacing.sm, for: .scrollContent))
+            } else {
+                pinned(list)
+            }
+        }
+        .alivePageChrome(title: title, root: style == .root)
+    }
+
+    private func pinned(_ list: some View) -> some View {
+        list.safeAreaBar(edge: .top, spacing: 0) { topBar }
+    }
+
+    @ViewBuilder private var topBar: some View {
+        if style == .root {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+                AlivePageHeader(title: title, line: line, style: .root) { trailing }
+                if let syncNotice { MacSyncErrorBanner(hold: syncNotice) }
+                if let freshnessGroup { AliveFreshnessNote(group: freshnessGroup) }
+            }
+            .aliveTabHeaderInsets()
+        } else if let syncNotice, syncNotice.visibleMessage != nil {
+            MacSyncErrorBanner(hold: syncNotice)
+                .padding(.horizontal, AliveMetrics.headerInset)
+                .padding(.vertical, NativeAgentSpacing.xs)
+        }
+    }
+
+    private var list: some View {
         List {
-            Section {
-                VStack(alignment: .leading, spacing: 14) {
-                    AlivePageHeader(title: title, line: line, style: style) { trailing }
-                        .padding(.horizontal, 4)
-                    if let freshnessGroup { AliveFreshnessNote(group: freshnessGroup) }
+            if style == .pushed {
+                Section {
+                    VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
+                        AlivePageHeader(title: title, line: line, style: .pushed) { trailing }
+                            .padding(.horizontal, NativeAgentSpacing.xs)
+                        if let freshnessGroup { AliveFreshnessNote(group: freshnessGroup) }
+                    }
+                    .aliveListRow(top: NativeAgentSpacing.xs, bottom: NativeAgentSpacing.xs)
                 }
-                .aliveListRow(top: style == .root ? AliveMetrics.rootTop : 4, bottom: 4)
             }
             content
-                .listRowBackground(reduceTransparency ? NativeAgentMobileTheme.Colors.contentSurface : AlivePalette.fill)
+                .listRowBackground(reduceTransparency ? AlivePalette.solidSurface : AlivePalette.fill)
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .environment(\.aliveInList, true)
         .faceList()
         .phoneFaceStyle()
-        .alivePageChrome(title: title, root: style == .root)
     }
 }
 
 extension FaceStyle {
-    static func phone(answer: Color, reduceTransparency: Bool) -> FaceStyle {
-        let surface = reduceTransparency ? NativeAgentMobileTheme.Colors.contentSurface : AlivePalette.fill
+    static func phone(reduceTransparency: Bool) -> FaceStyle {
+        let surface = reduceTransparency ? AlivePalette.solidSurface : AlivePalette.fill
         return FaceStyle(
-            insets: EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16), minimumHeight: 44,
+            insets: AliveMetrics.rowInsets,
+            minimumHeight: NativeAgentMobileTheme.Layout.controlHeight,
             title: .body.weight(.medium), detail: .subheadline, value: .subheadline.monospacedDigit(),
-            elevation: surface, actionSurface: surface, answer: answer,
-            card: { AnyView($0.background(surface, in: RoundedRectangle(cornerRadius: 12))) })
+            elevation: surface, actionSurface: surface, answer: AlivePalette.needsYouFill,
+            inks: .init(calm: AlivePalette.calm, trouble: AlivePalette.trouble, needsYou: AlivePalette.needsYou,
+                        bad: AlivePalette.trouble),
+            card: { AnyView($0.background(surface, in: RoundedRectangle(cornerRadius: AliveMetrics.faceCardRadius, style: .continuous))) })
     }
 }
 
 private struct PhoneFaceStyleModifier: ViewModifier {
-    @AppStorage(HazeColor.key) private var colorRaw = HazeColor.defaultValue.rawValue
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let answer = HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: true)
-        content.environment(\.faceStyle, .phone(answer: answer, reduceTransparency: reduceTransparency))
+        content.environment(\.faceStyle, .phone(reduceTransparency: reduceTransparency))
     }
 }
 
@@ -187,6 +264,12 @@ extension AlivePage where Trailing == EmptyView {
 extension View {
     func phoneFaceStyle() -> some View {
         modifier(PhoneFaceStyleModifier())
+    }
+
+    func aliveTabHeaderInsets() -> some View {
+        padding(.horizontal, AliveMetrics.headerInset)
+            .padding(.top, AliveMetrics.rootTop)
+            .padding(.bottom, AliveMetrics.headerBottom)
     }
 
     func alivePageChrome(title: String, root: Bool) -> some View {

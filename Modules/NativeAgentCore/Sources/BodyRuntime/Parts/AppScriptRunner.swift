@@ -49,18 +49,26 @@ enum AppScriptRunner {
                 remedy: "shorten", "Split it, or read first and act in a shorter script.")
         }
         let program = OwnedProgram(kind: .script, id: "app-script", version: "1", source: source, entry: .functionBody)
+        var run = execution.programExecution(turn: turn, surface: surface, preview: preview)
+        if !preview, turn.partID == nil, let observations = turn[ScriptObservations.self], observations.turnID == turn.id {
+            run.beginScriptRead = { observations.begin(turn: $0, surface: surface) }
+        }
         return await OwnedProgramRunner(dataRoot: dataRoot).run(program, input: nil, preview: preview, replay: nil,
             host: Host(call: perform, dataRoot: dataRoot, jobStore: jobStore, execution: execution, catalogTurn: turn),
-            execution: execution.programExecution(turn: turn, surface: surface, preview: preview))
+            execution: run)
     }
 
     static func doorInput(id: String, given: [JSONValue], dataRoot: URL = PersistenceCore.defaultDataRoot(),
                           turn: Turn?) -> Result<[String: JSONValue], ScriptError> {
         let checked: AppAction?
-        do { checked = try AppActions.action(id, dataRoot: dataRoot, turn: turn) ?? AppActions.pagePrefixedAction(id, dataRoot: dataRoot, turn: turn) }
+        do { checked = try AppActions.namedAction(id, dataRoot: dataRoot, turn: turn) }
         catch { return .failure(ScriptError(reason: "action_catalog_unavailable", detail: """
             The action catalog could not be read: \(error.localizedDescription). Repair its owner before running this call.
             """)) }
+        return doorInput(id: id, given: given, checked: checked)
+    }
+
+    private static func doorInput(id: String, given: [JSONValue], checked: AppAction?) -> Result<[String: JSONValue], ScriptError> {
         guard let action = checked else {
             return .success(["action": .string(id), "args": given.first ?? .object([:]),
                              AppToolExecutor.doorScriptKey: .bool(true)])
@@ -113,7 +121,7 @@ enum AppScriptRunner {
     }
 
 
-    struct Host: OwnedProgramToolHost {
+    struct Host: OwnedProgramToolHost, ScriptActionHost {
         static let unwiredReach: @Sendable (String, JSONValue, Turn) async throws -> JSONValue = { operation, _, _ in
             throw SenseFailure(code: "unavailable", message: "The app has not wired reach \(operation).")
         }
@@ -135,11 +143,11 @@ enum AppScriptRunner {
             _ in
             AppToolExecutor.failure("door_unavailable", "Authored execution requires the originating Trust gate.")
         }
-        func dependencyRevision(_ dependencies: [String]) throws -> [String] {
+        func dependencyRevision() throws -> [String] {
             let records = try FileSenseRegistry(dataRoot: dataRoot).presentationRecords()
             return try dependencyRevision(records: records)
         }
-        func dependencyRevision(_ dependencies: [String], snapshot: AbilityStore.SelectedPart) throws -> [String] {
+        func dependencyRevision(snapshot: AbilityStore.SelectedPart) throws -> [String] {
             let records = try FileSenseRegistry(dataRoot: dataRoot).presentationRecords(snapshot)
             return try dependencyRevision(records: records)
         }
@@ -191,16 +199,31 @@ enum AppScriptRunner {
             return try await AppActions.callAdvice(id, input: input, pages: pages, dataRoot: dataRoot,
                 memory: MemoryStore.resolvedOwner(dataRoot: dataRoot), turn: catalogTurn)
         }
-        func action(_ id: String) throws -> OwnedProgramAction? {
-            if let action = try resolved(id) {
-                return OwnedProgramAction(id: action.id, page: action.page, read: action.read, advisory: action.advisory, partID: action.partAction ? action
-                    .tool : nil,
-                                          program: action.authored, versioned: !action.versionExempt, readOnly: { action.readOnly(args: $0) })
-            }
-            return nil
+        private static func programAction(_ action: AppAction) -> OwnedProgramAction {
+            OwnedProgramAction(id: action.id, page: action.page, read: action.read, advisory: action.advisory,
+                partID: action.partAction ? action.tool : nil, program: action.authored, versioned: !action.versionExempt,
+                readOnly: { action.readOnly(args: $0) })
         }
-        func canonicalAction(_ id: String) throws -> String { try resolved(id)?.id ?? AppActions.pagePrefixedAction(id, dataRoot: dataRoot,
-            turn: catalogTurn)?.id ?? id }
+        func action(_ id: String) throws -> OwnedProgramAction? {
+            try resolved(id).map(Self.programAction)
+        }
+        func bindScriptAction(_ id: String) throws -> ScriptActionBinding {
+            let actions: [AppAction] = try id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? []
+                : AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions
+            let lookup = AppActions.actionLookup(id, in: actions)
+            let name = lookup.checked?.id ?? id
+            let (registered, checked) = name == id ? lookup : AppActions.actionLookup(name, in: actions)
+            return (name, registered.map(Self.programAction), { AppScriptRunner.doorInput(id: name, given: $0, checked: checked) })
+        }
+        func actionAnswerForm(_ value: JSONValue, id: String, given: [JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm? {
+            guard let actions = try? AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions else { return nil }
+            let action = AppActions.actionLookup(id, in: actions).checked
+            guard case .success(let input) = AppScriptRunner.doorInput(id: id, given: given, checked: action) else { return nil }
+            return answerForm(value, action: action, input: input, read: read, flatContinuation: flatContinuation)
+        }
+        func canonicalAction(_ id: String) throws -> String {
+            try AppActions.namedAction(id, dataRoot: dataRoot, turn: catalogTurn)?.id ?? id
+        }
         func doorInput(id: String, given: [JSONValue]) -> Result<[String: JSONValue], ScriptError> {
             AppScriptRunner.doorInput(id: id, given: given, dataRoot: dataRoot, turn: catalogTurn)
         }
@@ -321,7 +344,7 @@ enum AppScriptRunner {
             guard case .object(let fields) = arguments else { return nil }
             let corrected = fields
             if ownSchema == nil, let action,
-               let (key, values) = AppToolExecutor.doorPlural(action, corrected, discovery: ["args_schema": schema]) {
+               let (key, values) = AppToolExecutor.doorPlural(action, corrected, schema: schema) {
                 let known = corrected.compactMapValues(\.value)
                 if !action.isFold, !action.read, known.count != corrected.count { return nil }
                 if action.isFold || action.readOnly(args: known) {

@@ -28,7 +28,8 @@ enum MacSyncSnapshotIntegrity {
 
     static func reconcile(
         digests: [String: SnapshotFileDigest],
-        in directory: URL
+        in directory: URL,
+        files: Set<String>?
     ) -> Report {
         let managedFilenames = Set(NAMobileSnapshotGroup.allCases.flatMap(\.filenames))
         let fileManager = FileManager.default
@@ -38,13 +39,14 @@ enum MacSyncSnapshotIntegrity {
         var unreadable: [String] = []
 
         for (filename, expectedDigest) in digests {
-            let isManaged = managedFilenames.contains(filename)
-            let url = directory.appendingPathComponent(filename)
-            guard fileManager.fileExists(atPath: url.path) else {
-                if isManaged { missing.append(filename) }
+            guard managedFilenames.contains(filename) else { continue }
+            if let files, !files.contains(filename) {
+                retained[filename] = expectedDigest
                 continue
             }
-            guard isManaged else {
+            let url = directory.appendingPathComponent(filename)
+            guard fileManager.fileExists(atPath: url.path) else {
+                missing.append(filename)
                 continue
             }
             do {

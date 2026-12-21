@@ -323,7 +323,12 @@ extension MacControl {
             if reading.truncationReason == nil && !reading.reachedEnd {
                 do { try await eventSink.send(mouse: MacMouseEvent(phase: .move, button: .left, x: centreX, y: centreY), turn: turn, context: context) }
                 catch is CancellationError { reading.truncationReason = "cancelled" }
-                catch { return reply.refuse("window_motor_unconfirmed", error.localizedDescription) }
+                catch {
+                    if let yield = context.driver?.takePersonYield() {
+                        return reply.refuse(Self.personActive, "Nothing was sent. " + yield.why)
+                    }
+                    return reply.refuse("window_motor_unconfirmed", error.localizedDescription)
+                }
             }
             while reading.framesRead < MacDocumentRead.maxFrames {
                 if reading.truncationReason != nil || reading.reachedEnd { break }
@@ -334,7 +339,12 @@ extension MacControl {
                 }
                 do { try await eventSink.send(scroll: MacScrollEvent(deltaX: 0, deltaY: -delta, unit: .pixel), turn: turn, context: context) }
                 catch is CancellationError { reading.truncationReason = "cancelled"; break }
-                catch { reading.truncationReason = "window_motor_unconfirmed: " + error.localizedDescription; break }
+                catch {
+                    reading.truncationReason = context.driver?.takePersonYield().map {
+                        Self.personActive + ": I stopped scrolling. " + $0.why
+                    } ?? "window_motor_unconfirmed: " + error.localizedDescription
+                    break
+                }
                 reading.steps += 1
                 await Self.settleForDocumentRead()
                 if let reason = await stopReason(context) { reading.truncationReason = reason; break }

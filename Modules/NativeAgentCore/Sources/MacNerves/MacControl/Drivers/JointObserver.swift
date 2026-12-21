@@ -52,8 +52,8 @@ final class JointObserver: @unchecked Sendable {
     }
 
     func awaitFocus() async -> MacBodyNerve.Focus {
-        await focusReady.park()
-        return state.withLock { $0.focus ?? .ended }
+        await focusReady.park(budget: OperationWaitBudget().capped(seconds: 3))
+        return state.withLock { $0.focus ?? .unavailable("Accessibility did not confirm focus observation for pid \(pid) within 3 seconds.") }
     }
 
     private func finishFocus(_ status: MacBodyNerve.Focus) {

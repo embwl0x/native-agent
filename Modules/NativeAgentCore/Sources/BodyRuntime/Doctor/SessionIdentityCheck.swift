@@ -8,7 +8,7 @@ public struct SessionIdentityCheck: DoctorCheck {
     public let id: String = "session_identity"
     public let title: String = "Chat Session Identity"
 
-    private let root: URL
+    let root: URL
     private let maximumNamedSessions = 5
 
     public init(root: URL = defaultDataRoot()) {
@@ -16,8 +16,14 @@ public struct SessionIdentityCheck: DoctorCheck {
     }
 
     public func run() async -> CheckResult {
+        await run(checked: ChatMessagesIntegrityCheck.sharedScanCache.entries, paired: false)
+    }
+
+    func run(checked: [String: ChatMessagesScanCache.Entry], paired: Bool) async -> CheckResult {
         let sessionsPath = DataRootPaths.chatSessionIndex(in: root)
-        let report = await SessionIdentityLedger.flappingReport(dataRoot: root)
+        let report = await SessionIdentityLedger.flappingReport(dataRoot: root, paired: paired) { path in
+            checked[path].map { ($0.stamp, $0.identity) }
+        }
         let tally = await SessionIdentityLedger.mintTally(dataRoot: root, now: Date())
         if tally.readIssue != nil || tally.unreadable > 0 {
             let cause = tally.readIssue.map { "the record could not be read: \($0)" }
@@ -99,9 +105,11 @@ public struct SessionIdentityCheck: DoctorCheck {
         if report.unreadableSessionCount > 0 {
             parts.append(
                 "\(report.unreadableSessionCount) transcript(s) UNREAD (missing, damaged, empty,"
-                    + " unavailable, or over the scan budget) and therefore unjudged"
+                    + " changed, unavailable, or over the scan budget) and therefore unjudged"
             )
             if status == "ok" { status = "unmeasured" }
+        } else {
+            parts.append("0 unread transcripts")
         }
 
         return CheckResult(source: "chat/sessions.json",

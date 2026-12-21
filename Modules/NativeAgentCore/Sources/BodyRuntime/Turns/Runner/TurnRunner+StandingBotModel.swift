@@ -7,7 +7,7 @@ import MindCore
 import MacNerves
 import SenseCore
 import DeskCore
-// Blueprint: | `TurnRunner+StandingBotModel.swift` | Helper rounds consume the shared model stream and keep the helper's condition, budget, waiting state and final answer round |
+// Blueprint: | `TurnRunner+StandingBotModel.swift` | Helper rounds, budget and stop boundaries, validated reports and action-free correction |
 
 extension TurnRunner {
     func standingBotExecution(
@@ -39,9 +39,12 @@ extension TurnRunner {
         var output = ""
         var round = ModelRoundKernel.Stream()
         var outcome = BotTurnReply(reply: "", model: choice.model)
-        var correctedCall = false
+        var correctedCall = false, correctedDraft = false
         let marker = codec == .textMarkers ? TextMarkerCodec(schemas: schemas, turnActiveTools: offeredTools, turn: turn) : nil
-        let judgesCondition = work.botOptions.conditionSessionID == bot.sessionID
+        let reports = work.botOptions.reportSessionID == bot.sessionID
+        var report = BotJobReport(judges: work.botOptions.conditionSessionID == bot.sessionID,
+                                  compares: !work.botOptions.lastObservation.isEmpty)
+        var correctingReport = false
         do {
             rounds: while true {
                 try Task.checkCancellation()
@@ -67,56 +70,74 @@ extension TurnRunner {
                 round.reasoningCharacters = fitted.reasoningCharacters
                 var calls: [LLMStreamToolCall] = []
                 var boundary: LLMToolBoundaryReason?
-                try await ModelRoundKernel.streamRound(llm: llm, messages: fitted.wire, system: system,
-                    model: choice.model, schemas: providerNames.schemas, call: call.with(\.currentUserIndex, previousSeed.currentUserIndex)
-                        .with(\.sealedMessageCount, SessionHistoryMessages.sealedCount(previousSeed.context)),
-                    codec: codec, round: round, stop: nil) { event, safe in
-                    switch event {
-                    case .textDelta: if !judgesCondition, !safe.isEmpty { await publish(safe) }
-                    case .toolCall(let call): calls.append(call)
-                    case .toolBoundary(let reason): boundary = boundary ?? reason
-                    case .keepAlive, .callInput, .replyTextSettled: break
+                do {
+                    try await ModelRoundKernel.streamRound(llm: llm, messages: fitted.wire, system: system,
+                        model: choice.model, schemas: providerNames.schemas, call: call.with(\.currentUserIndex, previousSeed.currentUserIndex)
+                            .with(\.sealedMessageCount, SessionHistoryMessages.sealedCount(previousSeed.context)),
+                        codec: codec, round: round, stop: nil) { event, safe in
+                        switch event {
+                        case .textDelta: if !reports, !safe.isEmpty { await publish(safe) }
+                        case .toolCall(let call): calls.append(call)
+                        case .toolBoundary(let reason): boundary = boundary ?? reason
+                        case .keepAlive, .callInput, .replyTextSettled: break
+                        }
                     }
+                } catch let draft as ModelRoundKernel.DraftLimit {
+                    try Task.checkCancellation()
+                    guard !correctedDraft, !correctingReport else { throw draft }
+                    correctedDraft = true
+                    let kept = reports ? "" : round.visiblePartial(codec)
+                    if !kept.isEmpty { output += (output.isEmpty ? "" : "\n\n") + kept }
+                    TurnObservation.apply(.draftLimit(bytes: draft.received), kept: kept, to: &messages, surface: "bot", turn: turn)
+                    continue
                 }
-                var prose = round.visiblePartial(codec)
+                let prose = round.visiblePartial(codec)
                 let tail = round.visibleTail(codec)
-                if !judgesCondition, !tail.isEmpty { await publish(tail) }
+                if !reports, !tail.isEmpty { await publish(tail) }
                 let markup = boundary == nil && calls.isEmpty
                     ? try codec.nativeMarkupCalls(in: round.iterAccumulated, schemas: schemas, turn: turn) : nil
                 let violation = try boundary == nil
                     ? markup?.violation ?? marker?.malformedCall(in: round.iterAccumulated, resolvesTextCall: { _ in false }) : nil
                 if let violation {
-                    if !judgesCondition, !prose.isEmpty {
+                    if !reports, !prose.isEmpty {
                         if !output.isEmpty { output += "\n\n" }
                         output += prose
                     }
-                    if correctedCall {
+                    if correctedCall || correctingReport {
                         outcome.status = .failed
-                        outcome.detail = "The helper repeated malformed tool-call text after a format correction."
+                        outcome.detail = "The helper returned malformed tool-call text during a correction. No further action ran."
                         break
                     }
                     correctedCall = true
-                    TurnObservation.apply(.malformedCall(why: violation.modelFeedback), kept: judgesCondition ? "" : prose,
+                    TurnObservation.apply(.malformedCall(why: violation.modelFeedback), kept: reports ? "" : prose,
                                           to: &messages, surface: "bot", turn: turn)
                     continue
                 }
                 let decoded = try boundary == nil ? decode(round.iterAccumulated, calls, markupCalls: markup?.calls) : []
                 correctedCall = false
-                if judgesCondition, boundary == nil, decoded.isEmpty {
-                    do {
-                        let result = try JSONDecoder().decode(JobResult.self, from: Data(prose.utf8))
-                        prose = result.reply
-                        outcome.conditionMet = result.conditionMet
-                    } catch {
-                        outcome.status = .failed
-                        outcome.detail = """
-                            The helper's condition result could not be decoded: \(error). Repair its structured reply before judging the condition.
-                            """
-                    }
+                if correctingReport, !decoded.isEmpty {
+                    outcome.status = .failed
+                    outcome.detail = "The helper requested an action while correcting its report. No further action ran."
+                    break
                 }
-                if !output.isEmpty && !prose.isEmpty { output += "\n\n" }
-                output += prose
-                outcome.finalAnswer = prose
+                if reports, boundary == nil, decoded.isEmpty {
+                    if report.accept(prose), let answer = report.reply {
+                        outcome.conditionMet = report.conditionMet
+                        outcome.coverageGap = report.coverageGap
+                        outcome.change = report.changed
+                        output = answer
+                    } else if !correctingReport {
+                        correctingReport = true
+                        TurnObservation.apply(.helperReport(fields: report.request), kept: prose, to: &messages, surface: "bot", turn: turn)
+                        continue
+                    } else {
+                        outcome.status = .failed
+                        outcome.detail = "The helper's report was incomplete after one correction. Still missing " + report.missing + "."
+                    }
+                } else if !reports {
+                    if !output.isEmpty && !prose.isEmpty { output += "\n\n" }
+                    output += prose
+                }
                 let roundText = markup == nil ? round.iterAccumulated : prose
                 round.iterAccumulated = ""
                 if let boundary {
@@ -148,10 +169,9 @@ extension TurnRunner {
                         outcome = BotTurnReply(reply: "", status: .waitingOnPerson)
                         break
                     }
-                    if !judgesCondition, let closing = TurnEngine.closingWords(for: decoded, result: result) {
+                    if !reports, let closing = TurnEngine.closingWords(for: decoded, result: result) {
                         let delta = output.isEmpty || closing.isEmpty ? closing : "\n\n" + closing
                         output += delta
-                        outcome.finalAnswer = closing
                         await publish(delta)
                         break rounds
                     }
@@ -168,26 +188,12 @@ extension TurnRunner {
             let stopped = Task.isCancelled || error is CancellationError || spent != nil
             outcome.status = !stopped ? .failed : ChatCancelFlag.interruptedForRestart(cancelFlagPath) ? .interrupted : .stopped
             outcome.detail = spent?.errorDescription ?? (error as? LocalizedError)?.errorDescription ?? String(describing: error)
-            output += round.visiblePartial(codec)
+            if !reports { output += round.visiblePartial(codec) }
         }
+        if reports, outcome.status == .failed, let partial = report.reply { output = partial }
         outcome.reply = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if judgesCondition, !output.isEmpty { await publish(output) }
+        if reports, outcome.status == .completed, !output.isEmpty { await publish(output) }
         outcome.model = choice.model
         return outcome
-    }
-
-    private struct JobResult: Decodable {
-        let reply: String
-        let conditionMet: Bool?
-        enum CodingKeys: String, CodingKey { case reply; case conditionMet = "condition_met" }
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            reply = try c.decode(String.self, forKey: .reply)
-            guard c.contains(.conditionMet) else {
-                throw DecodingError.keyNotFound(CodingKeys.conditionMet,
-                    .init(codingPath: decoder.codingPath, debugDescription: "The job result requires condition_met (boolean or null)."))
-            }
-            conditionMet = try c.decodeIfPresent(Bool.self, forKey: .conditionMet)
-        }
     }
 }

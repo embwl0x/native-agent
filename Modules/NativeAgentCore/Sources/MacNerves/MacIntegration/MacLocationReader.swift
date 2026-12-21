@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import CoreLocation
 import PersistenceCore
-// Blueprint: | `MacLocationReader.swift` | Held fixes; requests settle on CoreLocation callbacks or cancellation; Location Services answers a waiting call |
+// Blueprint: | `MacLocationReader.swift` | Held fixes and bounded waits for CoreLocation replies |
 
 @MainActor
 public final class MacLocationReader: NSObject, @preconcurrency CLLocationManagerDelegate {
@@ -52,9 +52,12 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
         if !requesting { request() }
         let watched = context.life.map { ($0, $0.attach(Self.life)) }
         defer { if case let (watch, id)? = watched { watch.detach(id) } }
-        await done.park(budget: context.waitBudget)
-        guard !Task.isCancelled, !context.expired else { throw context.cancellationError }
-        guard let result = results[id] else { throw CancellationError() }
+        await done.park(budget: context.waitBudget.capped(seconds: 30))
+        try Task.checkCancellation()
+        guard let result = results[id] else {
+            if waiters.count == 1 { requesting = false; awaitingAuthorization = false }
+            return Self.noFix("Location Services did not return a fix before the deadline.")
+        }
         return result
     }
 

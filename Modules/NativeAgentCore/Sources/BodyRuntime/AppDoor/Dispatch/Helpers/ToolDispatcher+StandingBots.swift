@@ -6,7 +6,7 @@ import PersistenceCore
 import ProviderRouting
 import DeskCore
 import SenseCore
-// Blueprint: | `ToolDispatcher+StandingBots.swift` | Operation dispatch and helper definitions |
+// Blueprint: | `ToolDispatcher+StandingBots.swift` | Helper definitions and status, including check counts and latest coverage apart from conversation replies |
 
 extension ToolDispatcher {
     func impl_standingBots(_ context: ActionContext, _ input: StandingBotCall) async throws -> JSONValue {
@@ -30,8 +30,7 @@ extension ToolDispatcher {
                 do { created = try definitions.create(candidate.bot) }
                 catch let error as ToolFailureError { throw botTimingError(error, schedule: args.settings.schedule) }
                 return try botDefinitionJSON(created,
-                    details: args.details ?? false, operation: args.settings.schedule == nil
-                        && args.settings.cadence == nil && created.eventTrigger == nil ? "created without timing" : "created",
+                    details: args.details ?? false, operation: "created",
                     currentModel: currentModel,
                     notes: candidate.notes)
             case .update(let args):
@@ -70,6 +69,10 @@ extension ToolDispatcher {
                 let paused = args.paused
                 let details = args.details ?? false
                 let bot = try definitions.get(botReference(args.id, definitions: definitions, dataRoot: dataRoot))
+                guard !bot.scheduleEnded else {
+                    throw botArgumentError("This helper's automatic runs have ended.", field: "id",
+                        accepted: "Use bot.update fields.until to extend the assignment. Direct messages and Run once remain available.")
+                }
                 guard bot.canPause else {
                     throw botArgumentError("This helper has no schedule to pause or resume. Manual messages and Run once remain available.",
                         field: "id", accepted: "The id of a scheduled helper from bot.list.")
@@ -152,13 +155,31 @@ extension ToolDispatcher {
         let iso = ISO8601DateFormatter()
         var result: [String: JSONValue] = ["status": .string("ok"), "bots": .array(try (selected.map { [$0] } ?? definitions.list()).map { bot in
             guard case .object(var row) = try botDefinitionJSON(bot, details: details, currentModel: currentModel) else {
-                return try botDefinitionJSON(bot, details: details, currentModel: currentModel)
+                throw StandingBotsError.invalidValue("bot")
             }
-            let entries = byBot[bot.id] ?? []
-            if let run = entries.filter({ $0.asked != true }).max(by: { $0.runAt < $1.runAt }) { row["lastRunAt"] = .string(iso.string(
-                from: run.runAt)) }
-            if let reply = entries.filter({ $0.asked == true }).max(by: { $0.runAt < $1.runAt }) { row["lastReplyAt"] = .string(iso
-                .string(from: reply.runAt)) }
+            var lastCheck: ShelfEntry?
+            var lastReply: Date?
+            var total = 0, completed = 0, partial = 0
+            for entry in byBot[bot.id] ?? [] {
+                if entry.asked == true {
+                    lastReply = max(lastReply ?? entry.runAt, entry.runAt)
+                    continue
+                }
+                total += 1
+                if entry.runtimeStatus == .completed { completed += 1 }
+                if entry.completedWithIncompleteCoverage { partial += 1 }
+                if lastCheck.map({ entry.runAt > $0.runAt }) ?? true { lastCheck = entry }
+            }
+            var checks: [String: JSONValue] = ["total": .int(Int64(total)), "completed": .int(Int64(completed))]
+            if partial > 0 { checks["completedWithIncompleteCoverage"] = .int(Int64(partial)) }
+            if let lastCheck {
+                row["lastRunAt"] = .string(iso.string(from: lastCheck.runAt))
+                checks["lastStatus"] = .string(lastCheck.runtimeStatus.rawValue)
+                checks["lastHealth"] = .string(lastCheck.runHealth.rawValue)
+                checks["lastCoverage"] = .string(lastCheck.coverageComplete.map { $0 ? "complete" : "partial" } ?? "unreported")
+            }
+            if let lastReply { row["lastReplyAt"] = .string(iso.string(from: lastReply)) }
+            row["checks"] = .object(checks)
             if details, !turn.untrustedSteering, let notebook = bot.notebook { row["notebook"] = try botJSON(notebook) }
             return .object(row)
         })]
@@ -172,7 +193,7 @@ private func botDefinitionJSON(_ bot: BotDefinition, details: Bool = false, oper
     guard case .object(var fields) = try botJSON(bot) else { throw StandingBotsError.invalidValue("bot") }
     if !details {
         let visible: Set<String> = ["id", "name", "personality", "brief", "provider", "model", "modelPinned", "reasoningEffort", "fast",
-                                   "cadence", "paused", "budget", "eventTrigger", "notificationCondition"]
+                                   "cadence", "automaticUntil", "paused", "budget", "eventTrigger", "notificationCondition", "briefAgentWhen"]
         fields = fields.filter { visible.contains($0.key) }
     }
     fields["status"] = .string("ok")
@@ -185,7 +206,8 @@ private func botDefinitionJSON(_ bot: BotDefinition, details: Bool = false, oper
         fields["mac_timezone"] = .string(TimeZone.current.identifier)
         fields["timezone_detail"] = .string("Follows the Mac: \(TimeZone.current.identifier).")
     }
-    fields["scheduler_status"] = .string(bot.paused ? "paused" : bot.eventTrigger != nil ? "on_event" : bot.cadence == .manual ? "manual" : "scheduled")
+    let active = bot.eventTrigger != nil ? "on_event" : bot.cadence == .manual ? "manual" : "scheduled"
+    fields["scheduler_status"] = .string(bot.scheduleEnded ? "ended" : bot.paused ? "paused" : active)
     let reference = JSONValue.string(bot.name)
     var actions: [String: JSONValue] = [
         "talk": .object(["tool": .string("agent_message"),
@@ -201,13 +223,8 @@ private func botDefinitionJSON(_ bot: BotDefinition, details: Bool = false, oper
     if let operation {
         fields["operation"] = .string(operation)
         switch operation {
-        case "created without timing" where bot.paused:
-            fields["operation"] = .string("created")
-            fields["detail"] = .string("""
-                Saved paused as manual; this call did not run the helper. No timing was given: ask the user when it should run, such as daily \
-                at 09:00, weekdays at 08:30 or weekly on monday at 09:00, then set it with bot_update schedule. Manual messages and run once \
-                remain available.
-                """)
+        case "created" where !bot.hasAutomaticWork:
+            fields["detail"] = .string("Saved on demand. Send a message or run once whenever needed.")
         case "created" where bot.paused:
             fields["operation"] = .string("created")
             fields["detail"] = .string("""
@@ -217,12 +234,8 @@ private func botDefinitionJSON(_ bot: BotDefinition, details: Bool = false, oper
         case "created":
             fields["detail"] = .string(
                 "Saved; this call did not run the helper. Send a message or run once when ready. Scheduled turns follow the saved timing.")
-        case "created without timing":
-            fields["operation"] = .string("created")
-            fields["detail"] = .string("""
-                Saved as manual; this call did not run the helper. No timing was given: ask the user when it should run, such as daily at \
-                09:00, weekdays at 08:30 or weekly on monday at 09:00, then set it with bot_update schedule.
-                """)
+        case "updated" where bot.scheduleEnded:
+            fields["detail"] = .string("Saved. Automatic runs ended. Set fields.until to extend them. Direct messages and Run once still work.")
         case "paused":
             fields["detail"] = .string("""
                 Scheduled turns are paused. Any in-flight run is not cancelled. Manual messages and run once remain available; context and saved \

@@ -34,12 +34,14 @@ extension AppActions {
                   read: true, resultSchema: memoryListResultSchema),
         AppAction("memory.rewrite", "memories", "Rewrite, pin, unpin or restore a memory, or restate its roots: how, from whom and since when you know it",
                   [.required("id"), .optional("text"), .optional("pinned", .boolean), .optional("restore", .boolean), .optional("reason"),
-                   .optional("roots", .objects(MemoryRootArguments.self, spelling: MemoryRootArguments.spelling))], subject: ["id"],
+                   .optional("roots", .objects(MemoryRootArguments.self, spelling: MemoryRootArguments.spelling)),
+                   .optional("context_topics", .strings)], subject: ["id"],
                   capabilities: [.memoryWrite, .toolCall], warn: "text is the thing itself, one or two sentences, no date, source, ids or preamble; "
                       + "a restore that matches something forgotten stays archived; roots restates every root of mine in one call, one per telling: "
                       + "by is who told you or where my own past was kept, since is when you "
                       + "first knew it (an ISO-8601 date-time or date). In a peer-steered Ask, each stated root needs how told and by one attested peer "
-                      + "(peer ID, raw ID or unambiguous contact name), without since. Carried roots stay as they are. A rewrite that changes nothing writes nothing",
+                      + "(peer ID, raw ID or unambiguous contact name), without since. Carried roots stay as they are. "
+                      + "context_topics restates the whole set ([] clears it). A rewrite that changes nothing writes nothing",
                   tool: "rewrite_memory"),
         AppAction("memory.pin", "memories", "Pin a fact about the user to the prompt core, in pin order: a memory whose kind is one of "
             + MemoryKindStamp.personKinds.sorted().joined(separator: ", ") + "; other kinds stay in recall",
@@ -68,7 +70,7 @@ extension AppActions {
         AppAction("mind.why", "personality", "Why a felt cue or memory surfaced on a turn (default: latest recorded completed turn)",
                   [.optional("turn")],tool: "mind_run", input: verb("why"), read: true),
         AppAction("mind.night", "personality", """
-            The night's reading of my parts, as numbers and ids: open trials' verdicts, and the parts whose surprise rose above their own record \
+            The night's reading of my parts, with trial verdicts, changes in tool rounds for the same work and candidates for revision \
             (since: a local date word or ISO time, default 24 hours ago)
             """, [.optional("since", .dateTime)], tool: "mind_run", input: verb("night"), read: true),
         AppAction("mind.reject", "personality",
@@ -82,10 +84,12 @@ extension AppActions {
                   tool: "mind_run", input: verb("workspace")),
         AppAction("mind.settle_body", "diagnostics", "Settle the body state (calm down when wound up)", tool: "mind_run", input: verb("settle_body")),
         AppAction("mind.reset_body", "diagnostics", "Reset body", tool: "mind_run", input: verb("reset_body")),
-        AppAction("mind.pin_concern", "diagnostics", """
-            Keep a concern open in the cares: care names the care it belongs to in its own words, omitted it is a care of its own; omitted concern uses what \
-            presses most
-            """, [.optional("concern"), .optional("care")], tool: "mind_run", input: verb("pin_concern")),
+        AppAction("mind.care", "personality", """
+            Move a care of my own from inside my turn, without words: care names it in its own words (omitted, the care this thought \
+            attends, else what presses most); question opens or refines its open question; answered says what answered it and closes \
+            the question; stance, with because, changes where I stand; rest: true lets the question rest unanswered. A steered turn is refused
+            """, [.optional("care"), .optional("question"), .optional("answered"), .optional("stance"), .optional("because"),
+                  .optional("rest", .boolean)], tool: "mind_run", input: verb("care"), argumentNames: ["question": ["concern"]]),
         AppAction("mind.clear", "diagnostics", "Clear the thought store",
                   irreversible: true, capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "mind_run", input: verb("clear")),
         ]

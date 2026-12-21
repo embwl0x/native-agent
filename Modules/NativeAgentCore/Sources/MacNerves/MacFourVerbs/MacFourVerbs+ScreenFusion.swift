@@ -1,11 +1,18 @@
 import Foundation
+import CoreGraphics
 import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacFourVerbs+ScreenFusion.swift` | Call-local AX/pixel fusion binds window identity, targets and read gaps; empty looks grant no act window; `sight` runs in stages over one call's `SightState` |
+// Blueprint: | `MacFourVerbs+ScreenFusion.swift` | Call-local AX/pixel fusion binds window identity, targets and read gaps; empty looks grant no act window; `sight` runs in stages over one call's `SightState`; its reading names the app's other titled windows and which of them the agent opened |
 
 final class MacSightCaptureBinding: Sendable {
+
+    struct Observation: Sendable {
+        let capturedAt: Date
+        let inputFocus: MacAXWindowIdentity.Focus?
+        let handoffGeneration: UInt64
+    }
 
     let frameID: String
     private struct State {
@@ -15,6 +22,10 @@ final class MacSightCaptureBinding: Sendable {
         var capturedForeground: MacForegroundSnapshot?
         var axSessions: [ObjectIdentifier: MacControl.AXSession] = [:]
         var sightedWindow: MacAXWindowIdentity?
+        var maskedImage: CGImage?
+        var viewID: String?
+        var observation: Observation?
+        var nativeTargets: [[Int]: MacFourVerbs.NativeTarget] = [:]
     }
     private let state = Mutex(State())
     var foreground: MacForegroundSnapshot? {
@@ -44,6 +55,22 @@ final class MacSightCaptureBinding: Sendable {
         get { state.withLock { $0.sightedWindow } }
         set { state.withLock { $0.sightedWindow = newValue } }
     }
+    var nativeTargets: [[Int]: MacFourVerbs.NativeTarget] {
+        get { state.withLock { $0.nativeTargets } }
+        set { state.withLock { $0.nativeTargets = newValue } }
+    }
+    var observation: Observation? {
+        get { state.withLock { $0.observation } }
+        set { state.withLock { $0.observation = newValue } }
+    }
+    var viewID: String? {
+        get { state.withLock { $0.viewID } }
+        set { state.withLock { $0.viewID = newValue } }
+    }
+    var maskedImage: CGImage? {
+        get { state.withLock { $0.maskedImage } }
+        set { state.withLock { $0.maskedImage = newValue } }
+    }
     func confirm(validate: @escaping @Sendable () async -> Bool = { true }) {
         state.withLock { $0.validate = validate }
     }
@@ -54,35 +81,47 @@ final class MacSightCaptureBinding: Sendable {
 }
 
 extension MacFourVerbs {
-    @concurrent func sight(part: String?, app: String? = nil, pid: Int32? = nil, seek: String? = nil,
+    @concurrent func sight(part: String?, app: String? = nil, pid: Int32? = nil, window: String? = nil, seek: String? = nil,
                observed: MacSightCaptureBinding? = nil, requiresWindow: Bool = true, turn: Turn, context: MacOperationContext) async -> Sighted {
         let captureBinding = observed ?? MacSightCaptureBinding(frameID: UUID().uuidString)
         let continuation = turn.macContinuation.flatMap { $0.isPending ? $0 : nil }
         let app = continuation?.app?.bundleIdentifier ?? continuation?.app?.name ?? app
         let sighting: SightState
-        switch await lookForSight(captureBinding: captureBinding, app: app, pid: continuation == nil ? pid : nil, part: part, seek: seek,
+        switch await lookForSight(captureBinding: captureBinding, app: app, pid: continuation == nil ? pid : nil, window: window, part: part, seek: seek,
             requiresWindow: requiresWindow, turn: turn, context: context) {
         case .next(let looked): sighting = looked
         case .done(let sighted): return sighted
         }
         collectSightTargets(sighting)
-        if let sighted = await mergeSupplement(sighting, app: app, turn: turn, context: context) { return sighted }
+        if !context.structuralOnlyActRead, let sighted = await mergeSupplement(sighting, app: app, turn: turn, context: context) { return sighted }
         focusSightTarget(sighting)
         let scoped: SightPage
         switch nativeSightPage(sighting, part: part) {
         case .next(let read): scoped = read
-        case .done(let sighted): return sighted
+        case .done(let sighted):
+            let diagnostics = sighting.supplementalDiagnostics
+            if diagnostics["remedy"] != nil {
+                return .blind(.init(ok: false, text: Self.string(diagnostics["message"]) ?? "The screen capture failed.",
+                    detail: diagnostics))
+            }
+            return sighted
         }
-        return renderSighting(sighting, scoped: scoped)
+        let result = renderSighting(sighting, scoped: scoped)
+        if context.observingActResult, case .seen(let seen) = result {
+            context.actAfter?.last = captureBinding
+            context.actAfter?.lastRender = seen.render
+        }
+        return result
     }
 
-    private func lookForSight(captureBinding: MacSightCaptureBinding, app: String?, pid: Int32?, part: String?, seek: String?, requiresWindow: Bool,
-                              turn: Turn, context: MacOperationContext) async -> SightStep<SightState> {
+    private func lookForSight(captureBinding: MacSightCaptureBinding, app: String?, pid: Int32?, window: String?, part: String?, seek: String?,
+                              requiresWindow: Bool, turn: Turn, context: MacOperationContext) async -> SightStep<SightState> {
         let result: MacControlResult
         do {
             var body: [String: JSONValue] = ["grade": .string("look"), "app_map": .bool(true)]
             if let app { body["app"] = .string(app) }
             if let pid { body["pid"] = .int(Int64(pid)) }
+            if let window { body["window"] = .string(window) }
             if let part { body["section"] = .string(part) }
             if let seek = seek ?? part, !seek.isEmpty { body["seek"] = .string(seek) }
             result = try await context.holding(\.capture, captureBinding) { context in
@@ -119,7 +158,7 @@ extension MacFourVerbs {
                     : Self.lookRefusalWords(result.error ?? Self.string(output["status"]) ?? "unknown"))
             return .done(.blind(MacFourVerbsReply(
                 ok: false,
-                text: Self.runningAppsLine(output) + (result.error == "self_inspection_refused" ? "" : "I can't see the screen right now. ") + why,
+                text: (result.error == "self_inspection_refused" ? "" : "I can't see the screen right now. ") + why + "\n" + Self.runningAppsLine(output),
                 detail: Self.operationDetail(result).merging([
                     "error": .string(result.error ?? "look_failed"),
                     "message": .string(why),
@@ -230,6 +269,10 @@ extension MacFourVerbs {
             context in await supplementalSource?.observe(app: app, turn: turn, context: context)
         }
         if let detail = supplement?.diagnostics, detail["remedy"] != nil {
+            if context.observingActResult {
+                sighting.supplementalDiagnostics = detail
+                return nil
+            }
             return .blind(MacFourVerbsReply(ok: false, text: Self.string(detail["message"]) ?? "The requested screen capture failed.", detail: detail))
         }
         if let supplement, await captureBinding.isCurrent(),
@@ -308,6 +351,7 @@ extension MacFourVerbs {
             if Self.sameApp(percept: percept, supplement: supplement), let why = supplement.diagnostics["image_withheld_reason"] {
                 supplementalDiagnostics["image_withheld_reason"] = why
             }
+            supplementalDiagnostics["image_unavailable_reason"] = .string("capture_window_changed")
         }
         sighting.targets = targets
         sighting.visibleFrame = visibleFrame
@@ -496,6 +540,8 @@ extension MacFourVerbs {
         let renderedText = (rendererNote.map { $0 + "\n" } ?? "")
             + coverage.notes
             + Self.runningAppsLine(output)
+            + Self.otherWindowsLine(output)
+            + Self.ownWindowsLine(pid: percept.app?.processIdentifier)
             + (percept.app.flatMap { $0.processIdentifier == 0 ? nil
                 : MacAppActGate.actingLine(name: $0.name, bundleIdentifier: $0.bundleIdentifier, pid: $0.processIdentifier) + "\n" } ?? "")
             + pageText
@@ -525,7 +571,8 @@ extension MacFourVerbs {
         return .seen(Sighting(
             render: renderedText,
             effectRender: ([MacScreenPageCompiler.actLine(frameID: frameId), SenseScreenThings.accessibilityReadLine]
-                .reduce(fullNativeText) { $0.replacingOccurrences(of: "\n" + $1, with: "") } + fullPixelText)
+                .reduce(MacScreenPageCompiler.withoutMenuHint(fullNativeText)) { $0.replacingOccurrences(of: "\n" + $1, with: "") }
+                + fullPixelText)
                 .replacingOccurrences(of: frameId, with: "<frame>"),
             pointer: pointer,
             place: Self.place(percept),
@@ -587,7 +634,14 @@ extension MacFourVerbs {
             }(),
             obstructions: nativeAXSupplement?.obstructions ?? [],
             percept: percept,
-            window: captureBinding.window
+            window: captureBinding.window,
+            maskedImage: sighting.nativeAXSupplement == nil ? nil : captureBinding.maskedImage,
+            observation: captureBinding.observation,
+            supplementConfirmed: nativeAXSupplement != nil && supplementalDiagnostics["image_unavailable_reason"] == nil,
+            viewID: nativeAXSupplement == nil ? nil : captureBinding.viewID,
+            visualFailure: supplementalDiagnostics["remedy"] == nil ? nil : supplementalDiagnostics,
+            nativeTargets: captureBinding.nativeTargets,
+            observedText: Self.observedText(percept, supplement: nativeAXSupplement)
         ))
     }
 

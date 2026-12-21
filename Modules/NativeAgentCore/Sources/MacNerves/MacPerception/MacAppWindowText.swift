@@ -46,10 +46,9 @@ public enum MacAppWindowText {
         case .failure(let failure):
             throw SenseFailure(code: failure.rawValue, message: failure.localizedDescription, remedy: failure.remedy(app: bundleID))
         }
-        guard MacAXWindowIdentity.rectsMatch(shot.bounds, frame), let provenance = shot.capture,
-              provenance.capturedAt >= captureStarted, provenance.capturedAt <= Date(), provenance.windows.count == 1,
-              let capturedWindow = provenance.windows.first, capturedWindow.pid == app.processIdentifier,
-              MacAXWindowIdentity.rectsMatch(capturedWindow.frame, frame) else {
+        guard let provenance = shot.capture,
+              provenance.capturedAt >= captureStarted, provenance.capturedAt <= Date(),
+              provenance.inspected(pid: app.processIdentifier, frame: frame, within: shot.bounds) != nil else {
             throw SenseFailure(code: "source_unavailable", message: "The text capture no longer matches the inspected window frame.")
         }
         let after = try inspect()

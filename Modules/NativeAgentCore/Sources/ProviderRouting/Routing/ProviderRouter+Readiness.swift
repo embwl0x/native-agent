@@ -201,6 +201,7 @@ extension ProviderRouter {
         case "kimi-code": return keyReadiness("Kimi Code")
         case "meta": return keyReadiness("Meta")
         case "google": return keyReadiness("Google")
+        case "deepseek": return keyReadiness("DeepSeek")
         default:
             let config = (cache?.reads[id] ?? readProviderConfig(id)).object ?? [:]
             let credentialKeys = ["api_key", "access_token", "setup_token", "refresh_token", "token", "id_token"]
@@ -243,22 +244,23 @@ extension ProviderRouter {
         case "kimi-code": return "Kimi Code"
         case "meta": return "Meta"
         case "google": return "Google Gemini (API key)"
+        case "deepseek": return "DeepSeek (API key)"
         default: return id.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
     private nonisolated func authModes(for id: String) -> [String] {
         if id.contains("oauth") || id == "codex" { return ["oauth"] }
-        if ["openai", "anthropic", "openrouter", "moonshot", "kimi-code", "meta", "google", "amazon_bedrock"].contains(id) { return ["api_key"] }
+        if ["openai", "anthropic", "openrouter", "moonshot", "kimi-code", "meta", "google", "deepseek", "amazon_bedrock"].contains(id) { return ["api_key"] }
         return ["api_key", "oauth"]
     }
     public func botChoiceRejection(
         provider: String?,
         model: String?,
-        reasoningEffort: String?, preview: Bool = false
+        reasoningEffort: String?
     ) -> String? {
         let routeID = Self.normalizeProviderId(provider ?? "")
         if routeID == "openrouter" {
-            let catalog = catalogRows(routeID, preview: preview)
+            let catalog = catalogRows(routeID)
             if let fault = catalog.fault { return fault }
             guard let model, let row = catalog.rows.first(where: { $0["id"] == .string(model) }),
                   case .array(let efforts)? = row["supported_reasoning_efforts"] else {
@@ -275,15 +277,15 @@ extension ProviderRouter {
         }
         let accountBacked = CodexAccountModelCatalog.isAccountBackedProvider(provider ?? "")
         if accountBacked,
-           let fault = CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot, preview: preview) { return fault }
+           let fault = CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot) { return fault }
         if routeID == "moonshot", let fault = MoonshotModelCatalog.cacheFault(dataRoot: dataRoot) { return fault }
         let moonshotModels = routeID == "moonshot"
             ? MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot) : nil
         let accountModels = accountBacked
             ? CodexAccountModelCatalog.load(
                 providerID: provider ?? "",
-                cacheURL: CodexAccountModelCatalog.chatGPTOAuthCacheCandidate(dataRoot: dataRoot, preview: preview),
-                useDefaultCacheWhenNil: false, dataRoot: dataRoot, preview: preview
+                cacheURL: CodexAccountModelCatalog.chatGPTOAuthCacheCandidate(dataRoot: dataRoot),
+                useDefaultCacheWhenNil: false, dataRoot: dataRoot
             ) : nil
         if let shape = ProviderModelChoice.rejection(
             provider: provider, model: model, reasoningEffort: reasoningEffort,

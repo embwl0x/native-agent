@@ -369,8 +369,9 @@ public struct AgentConversationContinuation: Sendable {
             try await deliverBotResult(row, receipt: receipt, bot: bot)
             return
         }
+        let contacts = try peer.map { _ in try AgentPeerStore(dataRoot: dataRoot).list() } ?? []
         let peer = try peer.map { expected in
-            guard let current = try AgentPeerStore(dataRoot: dataRoot).list().first(where: { $0.id == expected.id }) else {
+            guard let current = contacts.first(where: { $0.id == expected.id }) else {
                 throw StandingBotsError.invalidValue("The contact is no longer connected.")
             }
             return current
@@ -391,16 +392,26 @@ public struct AgentConversationContinuation: Sendable {
         let turnEnvelope: TurnEnvelope
         var origin: ChatMessageOrigin
         let incoming: String
+        let attribution: MessageAttribution
         if let notice {
             turnSurface = "chat"
             turnEnvelope = TurnEnvelope.native("contact.notice").withDeliveryRoute(route.chatToolReplyRoute)
             origin = ChatMessageOrigin(surface: turnSurface, agent: "self", authored: .agent, replyTo: deliveryID)
             incoming = notice.text
+            attribution = MessageAttribution(.body, relay: .init(surface: "contact.notice", replyTo: deliveryID))
         } else if let peer {
             turnSurface = "chat"
             turnEnvelope = TurnEnvelope.native("contact.reply").withDeliveryRoute(route.chatToolReplyRoute)
             origin = ChatMessageOrigin(surface: turnSurface, agent: "self", authored: .agent, replyTo: deliveryID)
             incoming = incomingText(receipt, peer: peer, label: row.label, retainedText: retainedReply?.text)
+            if let fields = receipt.objectValue, AgentConversationExchange.answer(fields).text != nil
+                || (retainedReply != nil && fields["reply_location"]?.objectValue != nil) {
+                attribution = retainedReply.flatMap { MessageAttribution.recorded(in: $0.metadata) }
+                    ?? .reply(from: fields["reply_from"]?.stringValue, through: peer.id, conversationID: row.conversationID,
+                              to: deliveryID, identity: AgentContactIdentity(contacts: contacts))
+            } else {
+                attribution = MessageAttribution(.body, relay: .init(surface: "contact.reply", replyTo: deliveryID))
+            }
         } else { throw StandingBotsError.invalidValue("A reply must have an identified author.") }
         if let peer { origin.peerSources = ["peer:" + peer.id] }
         let steeredOrigin = origin
@@ -424,10 +435,9 @@ public struct AgentConversationContinuation: Sendable {
                 let request = TurnRequest(message: incoming, sessionID: session, surface: turnSurface,
                     suppressUserAppend: retainedReply != nil,
                     envelope: turnEnvelope, verifiedSessionID: session, replyRoute: route.chatToolReplyRoute,
-                    origin: steeredOrigin, pinnedRunID: runID, codexCompletion: binding, threadKind: .agent,
+                    origin: steeredOrigin, attribution: attribution, pinnedRunID: runID, codexCompletion: binding, threadKind: .agent,
                     ownedSessionID: peer.map { ContactThread.session(owner: $0.id, conversation: row.conversationID) })
-                var incomingTurn = request.turn(dataRoot: dataRoot)
-                if notice == nil, let peer { incomingTurn[HeardSpeaker.self] = (incomingTurn.id, "agent:peer:" + peer.id) }
+                let incomingTurn = request.turn(dataRoot: dataRoot)
                 let admitted = try await TurnAdmission.admittedRun(turn: incomingTurn,
                     arrival: request.arrival(retainedReply != nil ? .saved : .shown), dataRoot: dataRoot, waitForCapacity: true) { turn in
                     (try await request.chat(on: client, holding: turn), turn)

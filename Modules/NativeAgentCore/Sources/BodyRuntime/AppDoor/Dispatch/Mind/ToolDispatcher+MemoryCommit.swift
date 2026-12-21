@@ -24,13 +24,13 @@ extension ToolDispatcher {
         let telling = commit.telling, since = commit.since
         let meta = memoryCommitMetadata(turn: turn, input: input, commit: commit)
 
-        let record: MemoryRecord
+        let outcome: MemoryStore.WriteOutcome
         let corrects = input.corrects
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
         let correctionReason = input.correctionReason
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
         do {
-            record = try await memoryV2.store(
+            outcome = try await memoryV2.storeWithOutcome(
                 content: text,
                 source: "chat.commit_memory",
                 metadata: .object(meta),
@@ -44,6 +44,7 @@ extension ToolDispatcher {
             return Self.memoryFailure(error)
         }
 
+        let record = outcome.record
         invocation.reportCommittedID?("commit_memory", record.id)
         await emitMemoryCommitTrace(
             turn: turn,
@@ -52,12 +53,9 @@ extension ToolDispatcher {
             source: "chat.commit_memory",
             textLength: text.count
         )
-        let admitted = Self.memoryMetadataValue(record.extras, key: MemoryStorage.pendingAdmissionKey) != .bool(true)
-        for id in supersedes where admitted {
+        for id in outcome.superseded {
             await invocation.preparedContext?.recordAppliedMemoryCorrection(recordID: id, replacementID: record.id)
         }
-
-        let correctionField = await memoryCorrectionOutcome(invocation: invocation, record: record, corrects: corrects, supersedes: supersedes)
 
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, [record.extras])
         let firstKnown = MemoryDataProvenance.firstKnown(record.extras, trust: trust)
@@ -82,9 +80,31 @@ extension ToolDispatcher {
                 for words no untrusted agent steered.
                 """)
         }
-        if case .object = correctionField { payload["correction"] = correctionField }
+        var archived = false
+        switch outcome.disposition {
+        case .saved: break
+        case .pendingVector(let note): payload[MemoryStore.vectorPendingKey] = .string(note)
+        case .archived:
+            archived = true
+            payload["archived"] = .bool(true)
+        }
+        if let corrects, !supersedes.contains(corrects) {
+            let applied = outcome.superseded.contains(corrects)
+            let pending = outcome.pendingSupersessions.contains(corrects)
+            if applied || pending {
+                payload["correction"] = .object([
+                    "corrected_id": .string(corrects), "applied": .bool(applied), "pending_admission": .bool(pending),
+                    "note": .string(applied
+                        ? "Old memory marked corrected. It leaves ranked recall and what comes to mind; its record stays readable by id as history."
+                        : "Replacement saved pending vector admission. Correction will apply atomically if the target still matches when admitted."),
+                ])
+            }
+        }
         if !supersedes.isEmpty {
-            payload[admitted ? "superseded" : "supersedes_once_admitted"] = .array(supersedes.map(JSONValue.string))
+            let applied = outcome.superseded.filter { supersedes.contains($0) }
+            let pending = outcome.pendingSupersessions.filter { supersedes.contains($0) }
+            if !applied.isEmpty { payload["superseded"] = .array(applied.map(JSONValue.string)) }
+            if !pending.isEmpty { payload["supersedes_once_admitted"] = .array(pending.map(JSONValue.string)) }
         } else if let validatedTopics {
             let agreements = await memoryExistingAgreements(turn: turn, record: record, validatedTopics: validatedTopics)
             payload.merge(agreements) { _, new in new }
@@ -93,15 +113,26 @@ extension ToolDispatcher {
             let matches = await memoryPossibleMatches(turn: turn, record: record, text: text)
             payload.merge(matches) { _, new in new }
         }
-        if let savedKind = record.memoryKind ?? kind, MemoryKindStamp.agreementKinds.contains(savedKind) {
-            if let validatedTopics {
-                payload["comes_to_mind_for"] = .array(validatedTopics)
-            } else {
-                payload["scope_note"] = .string("""
-                    Without context_topics this \(savedKind) comes to mind when a message comes close to its own words. To have it \
-                    surface reliably on a topic, save it with context_topics naming that topic.
-                    """)
+        let savedTopics = Set(JSONValue.trimmedStringArray(Self.memoryMetadataValue(record.extras, key: "context_topics")).map { $0.lowercased() })
+        let savedKind = record.memoryKind ?? kind
+        let isAgreement = savedKind.map { MemoryKindStamp.agreementKinds.contains($0) } == true
+        if let validatedTopics {
+            let supplied = validatedTopics.compactMap(\.stringValue)
+            let unsaved = supplied.filter { !savedTopics.contains($0.lowercased()) }
+            if !unsaved.isEmpty {
+                if isAgreement { payload["unsaved_context_topics"] = .array(unsaved.map(JSONValue.string)) }
+                else { payload["unsaved_context_topic_count"] = .int(Int64(unsaved.count)) }
             }
+            if isAgreement {
+                let accepted = supplied.filter { savedTopics.contains($0.lowercased()) }
+                payload["comes_to_mind_for"] = .array(accepted.map(JSONValue.string))
+            }
+        }
+        if let savedKind, isAgreement, savedTopics.isEmpty, !archived {
+            payload["scope_note"] = .string("""
+                Without context_topics this \(savedKind) comes to mind when a message comes close to its own words. To have it \
+                surface reliably on a topic, save it with context_topics naming that topic.
+                """)
         }
         if let kind, MemoryKindStamp.agreementKinds.contains(kind), let savedKind = record.memoryKind, savedKind != kind,
            Self.memoryMetadataValue(record.extras, key: "pinned") == .bool(true) {
@@ -195,39 +226,6 @@ extension ToolDispatcher {
             meta["lesson"] = .string(MemoryRecoveryReadout.lesson(metadata: .object(meta), text: text))
         }
         return meta
-    }
-
-    private func memoryCorrectionOutcome(invocation: ChatToolInvocation, record: MemoryRecord, corrects: String?, supersedes: [String]) async
-        -> JSONValue {
-        guard let corrects, !supersedes.contains(corrects) else { return .null }
-        do {
-            let pending = try MemoryStorage.owedSupersessions(record.extras).contains { $0.targetId == corrects }
-            let target = try await memoryV2.authorityRecord(id: corrects)
-            let marked = target.map { Self.memoryMetadataValue($0.extras, key: "corrected_by") == .string(record.id) } ?? false
-            if marked {
-                await invocation.preparedContext?.recordAppliedMemoryCorrection(
-                    recordID: corrects, replacementID: record.id
-                )
-            }
-            return .object([
-                "corrected_id": .string(corrects),
-                "applied": .bool(marked),
-                "pending_admission": .bool(pending && !marked),
-                "note": .string(marked
-                    ? "Old memory marked corrected; it no longer surfaces in recall."
-                    : (pending ? """
-                        Replacement saved pending vector admission; correction will apply atomically if the target still matches when admitted.
-                        """
-                        : "Correction was not applied: the old memory was missing or no longer eligible.")),
-            ])
-        } catch {
-            return .object([
-                "corrected_id": .string(corrects),
-                "applied": .null,
-                "read_error": .string(String(describing: error)),
-                "note": .string("The save completed; reading its correction outcome failed (\(error)). Inspect the canonical records before retrying."),
-            ])
-        }
     }
 
     private func memoryExistingAgreements(turn: Turn, record: MemoryRecord, validatedTopics: [JSONValue]) async -> [String: JSONValue] {

@@ -4,16 +4,16 @@ import NativeAgentShared
 import PersistenceCore
 import MindCore
 import Synchronization
-// Blueprint: | `AgentJobs+Await.swift` | Hold a read on the agent's own lines until one's flight lands with its line ended; return each ended line's answer and evidence while the whole result fits its receipt, the rest behind their read_with; a turn's kept read marks the lines it returned whole received. |
+// Blueprint: | `AgentJobs+Await.swift` | Await own lines, reserve each read_with, fit whole answers before next steps and mark only answers kept whole as received |
 
 extension AgentJobs {
-    static let answerFields: Set<String> = ["job", "state", "as", "detail", "report", "value", "value_error", "check", "deliverables", "read_with", "continue_with"]
+    static let answerFields: Set<String> = ["as", "detail", "report", "value", "value_error", "check", "deliverables"]
     static let receiptRoom = 7_000
 
     package static func awaitEnd(_ given: JSONValue, input: [String: JSONValue], turn: Turn, session: String, dataRoot: URL) async throws -> JSONValue {
         let accepted = "app {action:\"agent.read\",args:{await_jobs:[\"<job id>\"]}}"
         let conflicting = input.filter { key, value in
-            key != "await_jobs" && key != "session_id" && !key.hasPrefix("__") && value != .null && value.stringValue?.trimmingCharacters(in: .whitespaces) != ""
+            key != "await_jobs" && key != "wait_seconds" && key != "session_id" && !key.hasPrefix("__") && value != .null && value.stringValue?.trimmingCharacters(in: .whitespaces) != ""
         }.keys.sorted()
         guard conflicting.isEmpty else {
             throw ToolFailureError("await_jobs reads only the lines it names; \(conflicting.joined(separator: ", ")) belongs in a read of its own. Nothing was read.",
@@ -22,6 +22,14 @@ extension AgentJobs {
         guard case .array(let items) = given, !items.isEmpty else {
             throw ToolFailureError("await_jobs is a list of job ids from agent.job. Nothing was read.", argumentPath: "await_jobs",
                 accepted: accepted, effects: .none)
+        }
+        let bound: Int?
+        switch input["wait_seconds"] {
+        case nil, .null?: bound = nil
+        case .int(let seconds)? where (1...300).contains(seconds): bound = Int(seconds)
+        default:
+            throw ToolFailureError("wait_seconds must be an integer from 1 to 300. Nothing was read.", argumentPath: "wait_seconds",
+                accepted: "app {action:\"agent.read\",args:{await_jobs:[\"<job id>\"],wait_seconds:60}}", effects: .none)
         }
         var named: [String] = []
         for item in items {
@@ -49,6 +57,8 @@ extension AgentJobs {
         let (landings, landed) = AsyncStream.makeStream(of: String.self)
         let flying = await flights.listen(wait, to: named, dataRoot: dataRoot, landed: landed)
         var gone = Set(named.filter { !flying.contains($0) })
+        let timer = bound.map { seconds in Task { try? await Task.sleep(for: .seconds(seconds)); landed.finish() } }
+        defer { timer?.cancel() }
         let read: Result<[AgentJob], Error>
         do {
             jobs = try store.jobs()
@@ -81,23 +91,37 @@ extension AgentJobs {
                 return .object(row)
             })
         }
-        func size(_ answers: [JSONValue]) -> Int {
-            var whole = fields
-            whole["ended"] = .array(answers)
-            return (try? JSONValue.object(whole).serialize(pretty: false))?.count ?? .max
+        var answers: [[String: JSONValue]] = ended.map {
+            ["job": .string($0.id), "state": .string($0.state.rawValue), "read_with": $0.readWith]
         }
-        var answers: [JSONValue] = [], returned: [AgentJob] = []
-        for job in ended {
-            let answer = view(job, jobs: .success(jobs), dataRoot: dataRoot, reading: turn, whole: true).filter { answerFields.contains($0.key) }
-            guard size(answers + [.object(answer)]) <= receiptRoom else {
-                answers.append(.object(["job": .string(job.id), "state": .string(job.state.rawValue), "read_with": answer["read_with"] ?? .null,
-                    "detail": .string("Its answer does not fit in this read; read_with reads it whole, and its return still comes.")]))
-                continue
+        fields["ended"] = .array(answers.map(JSONValue.object))
+        var room = receiptRoom - (try JSONValue.object(fields).serialize(pretty: false).count)
+        guard room >= 0 else {
+            throw ToolFailureError("These lines cannot all be named in one receipt. Read await_jobs in smaller groups. No answer was marked received.",
+                argumentPath: "await_jobs", accepted: accepted, effects: .none, code: "receipt_too_large", status: .refused, recovery: .correctArguments)
+        }
+        func fit(_ part: [String: JSONValue], at index: Int) throws -> Bool {
+            let cost = try JSONValue.object(part).serialize(pretty: false).count
+            guard cost <= room else { return false }
+            answers[index].merge(part) { _, value in value }
+            room -= cost
+            return true
+        }
+        var returned: [AgentJob] = []
+        var steps: [(Int, String, JSONValue)] = []
+        for (index, job) in ended.enumerated() {
+            let receipt = view(job, jobs: nil, dataRoot: dataRoot, reading: turn, whole: true)
+            let evidence = receipt.filter { answerFields.contains($0.key) }
+            guard !evidence.isEmpty, try fit(evidence, at: index) else { continue }
+            if receipt["report"]?.objectValue?["truncated"] != .bool(true) {
+                returned.append(job)
+                if let accept = receipt["accept_with"] { steps.append((index, "accept_with", accept)) }
+                else if let judgment = job.judgment { steps.append((index, "judgment", .string(judgment))) }
             }
-            answers.append(.object(answer))
-            if answer["report"]?.objectValue?["truncated"] != .bool(true) { returned.append(job) }
+            if let next = receipt["continue_with"] { steps.append((index, "continue_with", next)) }
         }
-        fields["ended"] = .array(answers)
+        for (index, key, value) in steps { _ = try fit([key: value], at: index) }
+        fields["ended"] = .array(answers.map(JSONValue.object))
         if let invocation = turn.invocationID {
             turn[ReadWhole.self]?.note(returned.map { (id: $0.id, once: $0.returnOnce) }, invocation: invocation)
         }

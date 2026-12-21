@@ -10,6 +10,7 @@ extension ResearchFetchRecord {
             throw ResearchClientError.malformedResponse("find needs words and around must be from 0 through 3")
         }
         guard case .object(var fields) = toJSON() else { return toJSON() }
+        fields["receipt_retention"] = ResearchClient.receiptRetentionFailure(in: retentionDirectory)
         let complete = coverage?.objectValue?["complete"] == .bool(true)
         if full {
             fields["selection"] = .object(["mode": .string("full"), "whole_text_returned": .bool(complete)])

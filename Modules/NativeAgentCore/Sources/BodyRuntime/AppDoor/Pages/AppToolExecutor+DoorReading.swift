@@ -159,17 +159,6 @@ extension AppToolExecutor {
                     .merging(file.kind == .sense ? record.filter { ["reach", "mode"].contains($0.key) } : file.part) { _, value in value })
             }
         }
-        for skill in try InstalledSkillInventory.entries(dataRoot: root) {
-            let path = skill.bodyPath ?? ""
-            let header = try AbilityStore.File(id: skill.id, kind: .part, metadata: try AbilityStore.partHeader([:]), body: "", pathExtension: "md")
-            rows.append(["kind": .string("skill"), "id": .string(skill.id), "name": .string(skill.name),
-                "role": .string("built_in"), "language": .string("guidance"), "status": skill.status.map(JSONValue.string) ?? .null,
-                "source": .string(path), "source_digest": skill.bodyRevision.map(JSONValue.string) ?? .null,
-                "description": .string(skill.description),
-                "validation": .string(skill.status == "unavailable" ? "unavailable" : "bundled"),
-                "counterpart": .null, "blocks_cutover": .array([]), "part": .string(header.partLine)]
-                .merging(header.part) { _, value in value })
-        }
         for sense in try await senses.allChecked() where !files.contains(where: { $0.id == sense.id }) {
             let sources = sense.language == .native ? [:] : try senses.sourceFiles(sense)
             let body = sense.entry.flatMap { sources[$0] }
@@ -195,27 +184,18 @@ extension AppToolExecutor {
         return .object(census)
     }
     @concurrent private static func doorStoredParts(page: QuietToolPage, item: String, offset: Int, root: URL) async throws -> JSONValue {
-        if page.id == "tools", item.isEmpty {
-            var list = JSONValue.objectOrEmpty(try Parts(root: root).list(offset: offset))
-            list["page"] = .string(page.id)
-            list["title"] = .string(page.title)
-            if list["has_more"] == .bool(true) {
-                list["next_call"] = .object(["page": .string("tools"), "args": .object(["offset": list["next_offset"] ?? .int(0)])])
-            }
-            return .object(list)
-        }
         if !item.isEmpty {
             let read = try await Parts(root: root).read(item, offset: offset)
             guard case .object(let fields) = read, fields["status"] == .string("ok") else { return ChatToolOutcome.refusedBeforeRunning(read) }
             return .object(["status": .string("ok"), "page": .string(page.id), "item": read])
         }
-        let items = try InstalledSkillInventory.entries(dataRoot: root, includingSource: false).map { entry in
-            JSONValue.object(["id": .string(entry.id), "name": .string(entry.name), "description": .string(entry.description),
-                "status": entry.status.map(JSONValue.string) ?? .null,
-                "next_call": .object(["action": .string("ability.read"), "args": .object(["id": .string(entry.id)])])])
+        var list = JSONValue.objectOrEmpty(try Parts(root: root).list(offset: offset))
+        list["page"] = .string(page.id)
+        list["title"] = .string(page.title)
+        if list["has_more"] == .bool(true) {
+            list["next_call"] = .object(["page": .string("tools"), "args": .object(["offset": list["next_offset"] ?? .int(0)])])
         }
-        return .object(["status": .string("ok"), "page": .string(page.id), "title": .string(page.title), "items": .array(items),
-            "note": .string("Built-in guidance from the persona: read it with ability.read. What you write is an ability, on the tools page.")])
+        return .object(list)
     }
     static func previewPage(_ page: String, item: String) -> JSONValue {
         .object(["status": .string("preview"), "execution": .string("preview"), "effects": .string("none"),
@@ -224,6 +204,17 @@ extension AppToolExecutor {
     @MainActor
     func doorRead(page: QuietToolPage, item: String, offset: Int = 0, surface: String, turn: Turn, execution: AppActionExecution,
                   following: Bool = false) async throws -> JSONValue {
+        if page.id == "diagnostics", item.lowercased().hasPrefix("doctor:") {
+            let selector = item.dropFirst("doctor:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard offset == 0, !selector.isEmpty, selector.rangeOfCharacter(from: .controlCharacters) == nil else {
+                return Self.doorRefusal("bad_input", "A saved Doctor finding takes a check ID or title and no cursor. Nothing was read.",
+                    remedy: "correct_arguments", "Use item doctor:<check ID or exact title> on the diagnostics page.")
+            }
+            if turn.doorPreview != nil { return Self.previewPage(page.id, item: item) }
+            let result = try await doctorStatusProvider(nil, selector, turn)
+            guard case .object(let read) = result, case .object? = read["check"], let status = read["status"] else { return result }
+            return .object(["status": status, "page": .string(page.id), "item": result])
+        }
         let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         var item = item
         var inboxFailure: (any Error)?
@@ -253,12 +244,24 @@ extension AppToolExecutor {
                                                           execution: execution, following: true), at: place)
             }
         }
+        if page.id == "memories", case .memory(let id)? = MemoriesFaceTarget(row: item), PresentationChoice.isMemory(id) {
+            if turn.doorPreview != nil { return Self.previewPage(page.id, item: item) }
+            guard let host = quietHost() else { return Self.unattachedFailure() }
+            let text = try await host.readDocument(.memory(id: id, rejected: false), surface: surface)
+            return .object(["status": .string("ok"), "page": .string(page.id), "item": .string(item), "content": .string(text)])
+        }
         if !item.isEmpty, offset == 0, let host = quietHost(), let words = await host.pageItemText(page: page.id, item: item, rows: false, turn: turn) {
-            return .object(["status": .string("ok"), "page": .string(page.id), "item": .string(item), "content": .string(words)])
+            var read: [String: JSONValue] = ["status": .string("ok"), "page": .string(page.id), "item": .string(item), "content": .string(words)]
+            if page.id == "diagnostics", item == "doctor", turn.doorPreview == nil {
+                read["backup_now"] = await OffDiskBackupRunner.currentReading(dataRoot: root)
+                let items = await host.doctorItemReads
+                if !items.isEmpty { read["item_reads"] = .array(items.map(JSONValue.string)) }
+            }
+            return .object(read)
         }
         if turn.doorPreview != nil, Self.doorItemReads[page.id]?[item.lowercased()] == nil,
            !item.hasPrefix("guide:"), !(page.id == "inbox" && !item.isEmpty && item != "earlier"),
-           !["tools", "skills", "make"].contains(page.id) {
+           !["tools", "make"].contains(page.id) {
             return Self.previewPage(page.id, item: item)
         }
         do {
@@ -279,11 +282,11 @@ extension AppToolExecutor {
             if !item.isEmpty, let host = quietHost(), let body = try await host.pageBody(page: page.id, item: item, offset: offset, turn: turn) {
                 return .object(["status": .string("ok"), "page": .string(page.id), "item": .string(item), "content": .string(body)])
             }
-            if ["tools", "skills"].contains(page.id), item.lowercased() == "census" {
+            if page.id == "tools", item.lowercased() == "census" {
                 return try await Self.doorAbilityCensus(root: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(), jobStore: agentJobs.store,
                                                       surface: surface, turn: turn, execution: execution)
             }
-            if ["tools", "skills"].contains(page.id) {
+            if page.id == "tools" {
                 return try await Self.doorStoredParts(page: page, item: item, offset: offset, root: root)
             }
             if page.id == "inbox", item == "earlier" {
@@ -587,7 +590,7 @@ extension AppToolExecutor {
                     return permissions?.allows(gate.integration, mode: gate.mode) == true
                 }
             } else {
-                let pages = AppActions.namedPages(destination.joined(separator: " "), actions: discoveryActions, pages: pageIndex)
+                let pages = AppActions.namedPages(destination.joined(separator: " "), actions: discoveryActions, pages: pageIndex).pages
                 preferred = ranked.filter { !$0.isItemRead && pages.contains($0.page) }
             }
             let first = ranked.prefix { named.contains($0.id.lowercased()) }

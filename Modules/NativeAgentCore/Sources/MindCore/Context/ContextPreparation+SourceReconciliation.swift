@@ -45,7 +45,8 @@ extension ContextPreparation {
                 ? provider.projectionIdentifier
                 : nil
         })
-        let projectionNamespaces = Set(compiledProjectionProviders.flatMap(\.invalidationNamespaces))
+        let mirrorNamespaces = mirrorProvider.invalidationNamespaces
+        let projectionNamespaces = Set(compiledProjectionProviders.flatMap(\.invalidationNamespaces)).subtracting(mirrorNamespaces)
         let registrationChanges = semanticChanges.filter {
             !projectionNamespaces.contains($0.namespace)
         }
@@ -58,7 +59,16 @@ extension ContextPreparation {
                 compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges
             )
         }
-        guard await refreshDiscoveredSources() else { return false }
+        guard await refreshDiscoveredSources() else {
+            if !invalidatedProjectionIDs.isEmpty {
+                _ = await reconcile(
+                    registrations: [],
+                    reason: "compiled_projection_invalidation",
+                    compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges
+                )
+            }
+            return false
+        }
         let all = await registry.allRegistrations()
         guard isCurrent(lifecycleID) else { return false }
         let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.descriptor.id.rawValue, $0) })
@@ -69,12 +79,11 @@ extension ContextPreparation {
                 requiresFullReconciliation = true
                 continue
             }
-            if let registration = byID[change.stableID] {
+            if mirrorNamespaces.contains(change.namespace) {
+                selected.append(contentsOf: all)
+            } else if let registration = byID[change.stableID] {
                 selected.append(registration)
-            } else if let locator = change.canonicalLocator {
-                let standardized = URL(fileURLWithPath: locator).standardizedFileURL
-                selected.append(contentsOf: all.filter { $0.fileURL.standardizedFileURL == standardized })
-            } else {
+            } else if change.canonicalLocator == nil {
                 requiresFullReconciliation = true
             }
         }
@@ -95,7 +104,6 @@ extension ContextPreparation {
             )
         }
         guard isCurrent(lifecycleID) else { return false }
-        await refreshWatchedDirectories()
         return completed && !Task.isCancelled
     }
 
@@ -107,34 +115,6 @@ extension ContextPreparation {
             invalidateGenerationDerivedCache()
         }
         activeStoredGeneration = stored
-    }
-
-    func reconcile(dirtyDirectories: Set<URL>) async {
-        let lifecycleID = self.lifecycleID
-        guard await refreshDiscoveredSources() else {
-            await refreshWatchedDirectories()
-            return
-        }
-        guard isCurrent(lifecycleID) else { return }
-        var affected: [ContextSourceRegistration] = []
-        for directory in dirtyDirectories.sorted(by: { $0.path < $1.path }) {
-            do {
-                let rows = try await registry.registrations(affectedBy: directory)
-                guard isCurrent(lifecycleID) else { return }
-                affected.append(contentsOf: rows)
-            } catch {
-                recordReconciliationFailure(error)
-                return
-            }
-        }
-        guard isCurrent(lifecycleID) else { return }
-        await reconcile(
-            registrations: Self.unique(affected),
-            reason: "directory_event",
-            compiledProjectionIdentifiers: []
-        )
-        guard isCurrent(lifecycleID) else { return }
-        await refreshWatchedDirectories()
     }
 
     @discardableResult
@@ -507,14 +487,6 @@ extension ContextPreparation {
     private func recordReconciliationFailure(_ error: any Error) {
         lastError = String(describing: error)
         nextReconciliationRequestID &+= 1
-    }
-
-    func refreshWatchedDirectories() async {
-        let lifecycleID = self.lifecycleID
-        guard mode != .off, isCurrent(lifecycleID) else { return }
-        let directories = await registry.watchedDirectories()
-        guard isCurrent(lifecycleID) else { return }
-        await monitor?.setDirectories(directories)
     }
 
     private func refreshDiscoveredSources() async -> Bool {

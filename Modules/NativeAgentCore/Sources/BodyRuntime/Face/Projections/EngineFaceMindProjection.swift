@@ -118,7 +118,7 @@ public enum EngineFaceMindProjection {
                 row("inference", "Model inference", snapshot.coreMLLoaded ? "Loaded · \(snapshot.coreMLLoadCount) loads" : "Not loaded"),
                 row("spotlight", "Spotlight", spotlight ?? "Unavailable"),
                 row("cloudkit", "iCloud", snapshot.cloudKitAccountStatus),
-                row("profile", "Long-term memory profile", "USER.md"),
+                row("profile", "Long-term memory profile", "USER, held in mind"),
                 row("model.dimensions", "Model dimensions", String(snapshot.embedderDimensions)),
                 row("runtime.dimensions", "Runtime dimensions", snapshot.runtimeEmbedderDimensions.map(String.init) ?? "Unavailable"),
                 row("location", "Data root", "Private location hidden"),

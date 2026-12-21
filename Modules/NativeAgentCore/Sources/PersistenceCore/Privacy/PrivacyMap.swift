@@ -46,7 +46,7 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
         }
         let specs: [Spec] = [
             Spec(id: "persona", title: "Persona", relativePath: "persona",
-                detail: "agent identity, voice, instructions, optional persona inputs, and document recovery copies"),
+                detail: "persona documents an earlier version kept here, which the agent no longer reads"),
             Spec(id: "onboarding", title: "Onboarding", relativePath: "onboarding",
                 detail: "pending completion/reset transactions; excluded from local backup, export, and phone sync"),
             Spec(id: "onboarded", title: "Setup Completion", relativePath: ".onboarded",
@@ -82,7 +82,7 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
                 stable screen names, touched items, last-seen marks, acknowledgement stamps, app maps and retained quarantine bytes; off-disk backup \
                 only; no local backup, production export, or phone sync
                 """),
-            Spec(id: "memory", title: "Memory", relativePath: "memory", detail: "semantic memories, recall indexes, and knowledge graph state"),
+            Spec(id: "memory", title: "Memory", relativePath: "memory", detail: "the agent's self, semantic memories, recall indexes, knowledge graph state, and dreams with the night's boundary; a production export carries no dreams"),
             Spec(id: "chat", title: "Chat", relativePath: "chat", detail: """
                 chat sessions, messages, archives, retained tool results, pins, prefix replay and session scratch with private working memory; \
                 local backups also carry turn lifecycle and attachments; separate per-session Markdown export
@@ -96,9 +96,9 @@ public struct PrivacyMap: Codable, Hashable, Sendable {
                 operation records, operator-provisioned trusted nodes and retained remote receipts; off-disk backup only; no local backup, export or \
                 phone copy
                 """),
-            Spec(id: "dream_diary", title: "Dream Diary", relativePath: "dream_diary",
+            Spec(id: "dream_diary", title: "Dream Work", relativePath: "dream_diary",
                 detail: """
-                    dream Markdown, archived entries and consolidation boundary state; \
+                    pending dream work journals and the dream run lock, and any diary Markdown the earlier form left, never read again; \
                     local/off-disk backup; no production export or diary phone snapshot
                     """),
             Spec(id: "desk", title: "Desk", relativePath: "desk", detail: """

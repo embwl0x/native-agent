@@ -346,8 +346,6 @@ public final class ContactThreadReadouts {
         NotificationCenter.default.removeObserver(dotChanged)
     }
 
-    public nonisolated static func bridgedText(_ content: String) -> String { ContactThread.bridgedText(content) }
-
     public nonisolated static func firstLine(_ text: String) -> String {
         let line = text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }

@@ -54,7 +54,7 @@ extension DelegationReadout {
     }
     public var terminalOutcome: DelegationOutcome? {
         guard isTerminal else { return nil }
-        if deliveryOutcome == "let_go" || deliveryOutcome == "dry_run" { return nil }
+        if ["let_go", "dry_run", "stopped"].contains(deliveryOutcome ?? "") { return nil }
         if deliveryLost == true || deliveryOutcome == "lost" { return .deliveryLost }
         if deliveryOutcome == "blocked" { return .unknown }
         if deliveryOutcome == "delivered" { return .succeeded }

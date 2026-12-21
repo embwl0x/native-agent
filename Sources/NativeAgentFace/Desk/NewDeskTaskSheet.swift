@@ -10,18 +10,19 @@ enum NewDeskTaskOutcome {
 
 struct NewDeskTaskSheet: View {
     @Environment(AppModel.self) private var appModel
-    @Environment(\.dismiss) private var dismiss
+    @SheetDismiss private var dismiss
     private var session: FacePageSession { appModel.pageSessions.page("desk-task/new") }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ShellSheetHeader(title: "New Desk task", onDone: { dismiss() })
             FaceView(face: page, door: door, session: session)
-                .padding(NativeAgentSpacing.xl)
+                .padding(NativeAgentSpacing.lg)
+                .scrollsInPlace()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .shellSheetFrame(.form)
-        .macFaceStyle()
+        .sheetFaceStyle()
     }
 
     private var page: PartFace {

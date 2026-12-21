@@ -1,11 +1,12 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `ChatStore+PendingExchanges.swift` | Durable reply observation; unknown delivery retains its exact request and late replies |
+// Blueprint: | `ChatStore+PendingExchanges.swift` | Durable reply observation; unknown delivery retains its exact request and late replies; each own message's sending state |
 
 enum ChatWaitStatusPresentation {
     static let unacknowledged = "Waiting for your Mac to receive this"
     static let deliveryUnconfirmed = "Couldn't confirm it arrived — Retry"
     static let deliveryUnconfirmedWithoutRetry = "Couldn't confirm it arrived. Still watching for a reply."
+    static let macHasIt = "Mac received it"
 
     static func ageText(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, let minutes = Int(exactly: (max(0, seconds) / 60).rounded(.towardZero)) else { return "age unavailable" }
@@ -23,6 +24,24 @@ enum ChatWaitStatusPresentation {
         }
         return "\(clean) · \(ageText(age))"
     }
+}
+
+enum OwnMessageState: Equatable, Sendable {
+    case sending, sent, waitingToSend, notSent, unconfirmed, awaitingMac
+
+    var line: String {
+        switch self {
+        case .sending: "Sending…"
+        case .sent: "Sent · waiting for your Mac"
+        case .waitingToSend: "Waiting to send"
+        case .notSent: "Not sent"
+        case .unconfirmed: "Couldn't confirm it arrived"
+        case .awaitingMac: "Waiting for your Mac"
+        }
+    }
+
+    var isTrouble: Bool { self == .notSent || self == .unconfirmed }
+    var saysMacLacksIt: Bool { self == .sent || self == .awaitingMac }
 }
 
 struct ChatPendingExchange: Codable, Equatable, Sendable {
@@ -55,11 +74,13 @@ struct ChatPendingExchange: Codable, Equatable, Sendable {
 
     var isExpired: Bool { expiredRequest != nil }
 
+    var hasWords: Bool { !partialText.isEmpty || partialSequence != nil }
+
     func statusLine(now: Date = Date()) -> String {
         if deliveryUnconfirmed { return ChatWaitStatusPresentation.deliveryUnconfirmed }
         if !deliveryAccepted, !acknowledged { return ChatWaitStatusPresentation.unacknowledged }
         return ChatWaitStatusPresentation.line(
-            activity: acknowledged ? (activity ?? "Mac received it") : nil,
+            activity: acknowledged ? (activity ?? ChatWaitStatusPresentation.macHasIt) : nil,
             age: now.timeIntervalSince(updatedAt)
         )
     }
@@ -84,7 +105,14 @@ extension ChatStore {
     var activeTurnRunIDs: Set<String> {
         let session = Self.cleanSessionID(selectedSessionID)
         let handedOver = pendingExchanges.values.filter { $0.sessionID == session && !$0.isExpired }.map(\.correlationID)
-        let messageIDs = Set(messages.map(\.id))
+        let wanted = Set(liveTurnBubbles.values).union(pendingICloudPlaceholders.values)
+        var messageIDs = Set<UUID>()
+        if !wanted.isEmpty {
+            for message in messages.reversed() where wanted.contains(message.id) {
+                messageIDs.insert(message.id)
+                if messageIDs.count == wanted.count { break }
+            }
+        }
         let live = liveTurnBubbles.filter { messageIDs.contains($0.value) }.keys
         let queued = queuedSends.filter { Self.cleanSessionID($0.sessionID) == session && inFlightSendIDs.contains($0.id.uuidString) }.map { $0.id.uuidString }
         let visible = pendingICloudPlaceholders.filter { messageIDs.contains($0.value) }.keys
@@ -95,6 +123,44 @@ extension ChatStore {
         let runs = activeTurnRunIDs
         guard !runs.isEmpty else { return nil }
         return runs.contains { liveTurnBubbles[$0] != nil || pendingExchanges[$0]?.acknowledged == true }
+    }
+
+    func ownMessageStates(_ messages: [ChatMessage]) -> [UUID: OwnMessageState] {
+        let transcript = iCloudSyncEngine.shared.chatTranscripts[transcriptSessionKey]
+        let published = transcript?.recordMessageIDs ?? []
+        let own = messages.filter { $0.role == .user && !published.contains($0.id) }
+        guard !own.isEmpty else { return [:] }
+        let publishedRuns = Set((transcript?.messages ?? []).filter { published.contains($0.id) }.compactMap(\.runId))
+        let steeredRuns = Set(messages.filter { $0.role == .assistant && $0.completionState == "steered" }.compactMap(\.runId))
+        let failedRuns = Set(messages.filter { $0.role == .assistant && $0.completionState == "failed" }.compactMap(\.runId))
+        var states: [UUID: OwnMessageState] = [:]
+        for message in own {
+            let run = message.runId ?? message.id.uuidString
+            let pending = pendingExchanges[run]
+            let macHasIt = publishedRuns.contains(run) || macHeardRuns.contains(run) || steeredRuns.contains(run)
+                || pending?.acknowledged == true
+            guard !macHasIt else { continue }
+            let queued = queuedSends.first { $0.id == message.id || $0.userMessageID == message.id || $0.id.uuidString == run }
+            let sending = inFlightSendIDs.contains(run) || queued.map { inFlightSendIDs.contains($0.id.uuidString) } == true
+            states[message.id] = ownState(pending: pending, queued: queued, sending: sending, failed: failedRuns.contains(run))
+        }
+        return states
+    }
+
+    private func ownState(pending: ChatPendingExchange?, queued: QueuedChatSend?, sending: Bool, failed: Bool) -> OwnMessageState {
+        if sending { return .sending }
+        if let pending {
+            if pending.deliveryUnconfirmed { return .unconfirmed }
+            if pending.deliveryAccepted { return .sent }
+        }
+        if let queued {
+            if queued.awaitingSteerOutcome == true { return .awaitingMac }
+            if !canDeliverQueuedSend(queued) || failed { return .notSent }
+            return .waitingToSend
+        }
+        if pending != nil { return .unconfirmed }
+        if failed { return .notSent }
+        return .awaitingMac
     }
 
 
@@ -153,6 +219,7 @@ extension ChatStore {
             }
             record.partialText = text
             record.partialSequence = sequence
+            record.activity = nil
             pendingExchanges[correlationID] = record
         } else {
             if let previous = maxDeltaSeqByCorrelation[correlationID], sequence <= previous { return false }
@@ -162,11 +229,12 @@ extension ChatStore {
     }
 
     func noteEvidencedActivity(correlationID: String, activity: String?) {
+        macHeardRuns.insert(correlationID)
         noteDeliveryAccepted(correlationID)
         guard var record = pendingExchanges[correlationID] else { return }
         record.acknowledged = true
         record.updatedAt = Date()
-        if let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines), !activity.isEmpty {
+        if !record.hasWords, let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines), !activity.isEmpty {
             record.activity = activity
         }
         pendingExchanges[correlationID] = record
@@ -219,6 +287,10 @@ extension ChatStore {
         guard let record = pendingExchanges[correlationID],
               let placeholderId = pendingICloudPlaceholders[correlationID]
         else { return }
+        guard !record.hasWords else {
+            streamingHintsByMessageId.removeValue(forKey: placeholderId)
+            return
+        }
         streamingHintsByMessageId[placeholderId] = record.statusLine()
     }
 

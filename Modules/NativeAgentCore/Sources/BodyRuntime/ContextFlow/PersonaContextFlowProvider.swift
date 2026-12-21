@@ -5,13 +5,12 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `PersonaContextFlowProvider.swift` | `PersonaContextFlowProvider`: persona mirrors and file watches with provenance |
+// Blueprint: | `PersonaContextFlowProvider.swift` | `PersonaContextFlowProvider`: persona mirrors built from mind, with provenance |
 
 actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
     private struct Build: Sendable {
         let mirrors: [RequiredDocumentMirror]
         let registrations: [ContextSourceRegistration]
-        let allowedRoots: [URL]
     }
 
     private static let owner = ContextPersonaSourceNaming.owner
@@ -19,8 +18,11 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
         .chat, .telegram, .ios, .slack, .workshop, .bridge, .bot,
     ]
 
+    private let persona: PersonaEngine
     private let compiler: PersonaCompiler
     private var cachedBuild: Build?
+
+    nonisolated let invalidationNamespaces: Set<String> = ["persona"]
 
     init(
         dataRoot: URL = PersistenceCore.defaultDataRoot()
@@ -30,14 +32,12 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
             == PersistenceCore.defaultDataRoot().standardizedFileURL
             ? PersonaEngine(dataRoot: standardizedRoot)
             : PersonaEngine.isolated(dataRoot: standardizedRoot)
+        self.persona = persona
         self.compiler = PersonaCompiler(engine: persona)
     }
 
     func refreshContextSources(in registry: ContextSourceRegistry) async throws {
         let build = try await makeBuild()
-        for root in build.allowedRoots {
-            try await registry.addAllowedRoot(root)
-        }
         let owners = Set(build.registrations.map(\.descriptor.owner)).union([
             Self.owner,
             "nativeagent.markdown.skill-bodies",
@@ -58,15 +58,15 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
     private func makeBuild() async throws -> Build {
         let requestedOverride = PersonaSelection.current()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedOverride = requestedOverride?.isEmpty == false ? requestedOverride : nil
+        let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: await persona.dataRootURL).selfInMind())
         let snapshots = try await compiler.contextSourceSnapshots(
             surfaces: Self.surfaces.map(\.rawValue),
-            personaOverrides: selectedOverride.map { ["chat": $0] } ?? [:]
+            personaOverrides: selectedOverride.map { ["chat": $0] } ?? [:],
+            held: held
         )
 
         var registrations: [ContextSourceID: ContextSourceRegistration] = [:]
-        var allowedRoots = Set<URL>()
         for snapshot in snapshots {
-            allowedRoots.insert(snapshot.personaRoot)
             for document in snapshot.documents {
                 let locator = Self.locator(
                     personaID: snapshot.packet.personaId,
@@ -86,12 +86,7 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
                     permittedSurfaces: surface.map { [$0] } ?? Set(Self.surfaces),
                     injectionPolicy: Self.injectionPolicy(for: document.id)
                 )
-                let registration = ContextSourceRegistration(
-                    descriptor: descriptor,
-                    fileURL: document.fileURL,
-                    allowedRoot: snapshot.personaRoot
-                )
-                registrations[sourceID] = registration
+                registrations[sourceID] = ContextSourceRegistration(descriptor: descriptor)
             }
         }
 
@@ -105,8 +100,7 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
         }
         return Build(
             mirrors: mirrors,
-            registrations: registrations.values.sorted { $0.descriptor.id < $1.descriptor.id },
-            allowedRoots: allowedRoots.sorted { $0.path < $1.path }
+            registrations: registrations.values.sorted { $0.descriptor.id < $1.descriptor.id }
         )
     }
 
@@ -149,32 +143,24 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
                 !$0.surfaceOverride && ($0.id == "SOUL" || $0.id == "VOICE")
             }.sorted { $0.canonicalOrder < $1.canonicalOrder }
             let includedIDs = activeKernelDocuments.map { RequiredDocumentID(rawValue: "\($0.id).md") }
-            let renderedPrompt = PersonaCompiler.renderPrompt(
-                documents: snapshot.packet.activeDocs.filter {
-                    $0.key == "SOUL" || $0.key == "VOICE"
-                },
-                surface: snapshot.packet.surface
-            )
-            let surfaceGuidance = PersonaCompiler.renderPrompt(
-                documents: snapshot.packet.activeDocs.filter { $0.key == "surface:\(snapshot.packet.surface)" },
-                surface: snapshot.packet.surface
-            )
-            guard !ContextSecretContentPolicy.containsSecretLikeContent(renderedPrompt),
-                  !ContextSecretContentPolicy.containsSecretLikeContent(surfaceGuidance) else {
-                throw RequiredDocumentMirrorError.secretLikeContent
-            }
             let key = try StablePromptKernelKey(
                 personaID: contextPersonaID,
                 surfaceVariant: ContextSurfaceVariant(rawValue: snapshot.packet.surface),
                 sourceFingerprint: fingerprint
             )
+            let surfaceID = "surface:\(snapshot.packet.surface)"
+            guard !ContextSecretContentPolicy.containsSecretLikeContent(
+                      PersonaCompiler.render(snapshot.packet.activeDocs, .init(documents: ["SOUL", "VOICE"]))),
+                  !ContextSecretContentPolicy.containsSecretLikeContent(
+                      PersonaCompiler.render(snapshot.packet.activeDocs, .init(documents: [surfaceID]))) else {
+                throw RequiredDocumentMirrorError.secretLikeContent
+            }
             return try StablePromptKernel(
                 key: key,
-                renderedPrompt: renderedPrompt,
                 includedDocumentIDs: includedIDs,
                 requestedPersonaOverride: snapshot.packet.surface == ContextSurface.chat.rawValue
                     ? requestedPersonaOverride : nil,
-                surfaceGuidance: surfaceGuidance
+                surfaceGuidance: snapshot.packet.activeDocs[surfaceID]
             )
         }
         return try RequiredDocumentMirror(

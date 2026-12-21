@@ -1,11 +1,15 @@
 import Darwin
 import Foundation
-// Blueprint: | `VolumeIO.swift` | Serial off-pool filesystem work; issued writes own physical completion |
+// Blueprint: | `VolumeIO.swift` | Serial off-pool filesystem work, with whole-archive hashing on its own lane; issued writes own physical completion |
 
 public enum VolumeIO {
-    private static let queue = DispatchQueue(label: "NativeAgent.volume-io", qos: .utility)
+    public enum Lane: Sendable { case shared, archives }
+
+    private static let shared = DispatchQueue(label: "NativeAgent.volume-io", qos: .utility)
+    private static let archives = DispatchQueue(label: "NativeAgent.volume-io.archives", qos: .utility)
 
     public static func run<T: Sendable>(
+        on lane: Lane = .shared,
         budget: OperationWaitBudget = .init(),
         onFinish: @escaping @Sendable () -> Void = {},
         _ body: @escaping @Sendable () throws -> T
@@ -14,7 +18,7 @@ public enum VolumeIO {
         if Task.isCancelled || budget.expired {
             result.resume(.failure(budget.cancellationError))
         }
-        queue.async {
+        (lane == .shared ? shared : archives).async {
             defer { onFinish() }
             guard result.isPending else { return }
             let outcome = Result { try body() }

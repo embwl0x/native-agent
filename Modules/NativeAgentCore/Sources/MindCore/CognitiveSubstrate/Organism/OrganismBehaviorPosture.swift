@@ -143,9 +143,6 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         if chemicalState.curiosity >= 0.35 || chemicalState.novelty >= 0.35 {
             return "curious"
         }
-        if chemicalState.coherence >= 0.58 && chemicalState.confidence >= 0.56 {
-            return "steady"
-        }
         return "steady"
     }
 
@@ -222,7 +219,7 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
             .replacingOccurrences(of: "\r", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return fallback }
-        return String(trimmed.prefix(limit))
+        return trimmed.count > limit ? String(trimmed.prefix(limit - 1)) + "…" : trimmed
     }
 }
 

@@ -41,6 +41,7 @@ extension AppToolExecutor {
                 &destination, turn: turn, execution: execution) { return refusal }
             input["target_node_id"] = destination["node_id"]
             input["snapshot_id"] = destination["snapshot_id"]
+            if actionId == "browser.chrome_scroll" { input["tab_id"] = destination["tab_id"] }
             return nil
         }
         return resolveChromeRow(actionId, &input, turn: turn, execution: execution)

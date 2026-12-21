@@ -47,9 +47,9 @@ struct ConnectorWizardView: View {
                     } else {
                         Text("This connector has its own setup page. Close this and open it from Connectors.")
                             .font(ShellType.label)
-                            .foregroundStyle(NativeAgentShell.secondary)
+                            .foregroundStyle(ShellInk.quiet)
                     }
-                    if let portalOutcome { Text(portalOutcome).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+                    if let portalOutcome { Text(portalOutcome).font(ShellType.label).foregroundStyle(ShellInk.quiet) }
                     if let readIssue { Text(readIssue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
                     Button("Read setup again") { Task { await refresh() } }
                         .font(ShellType.label)

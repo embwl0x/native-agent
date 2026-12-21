@@ -108,16 +108,15 @@ struct DiagnosticsRailPage: View {
         ) { key in
             switch key {
             case "diagnostics":
-                FacePageView(page: "diagnostics", isReading: appModel.panelIsReading(.diagnostics))
+                FacePageView(page: "diagnostics", reading: .diagnostics)
             case "Cognition":
                 CognitionObservatoryView()
             case "Inspector": InspectorView()
             default: EmptyView()
             }
         }
-        .sheet(item: Binding(get: { appModel.diagnosticsRunID.map(RunSelection.init) },
-                            set: { if $0 == nil { appModel.diagnosticsRunID = nil } }),
-               onDismiss: { ApplicationLifetime.shared.detailDismissed(parent: "diagnostics") }) { run in
+        .pageSheet(item: Binding(get: { appModel.diagnosticsRunID.map(RunSelection.init) },
+                            set: { if $0 == nil { appModel.diagnosticsRunID = nil } })) { run in
             ShellRunDetail(id: run.id)
         }
         .keepsShownTab(ShellRailTab.diagnostics, tab)
@@ -128,6 +127,7 @@ struct DiagnosticsRailPage: View {
 private struct ShellRunDetail: View {
     let id: String
     @Environment(AppModel.self) private var appModel
+    @State private var openedFor: UUID?
     var body: some View {
         let detail = appModel.face.slot(.run(id)).value(as: RunFace.self)
         Group {
@@ -149,6 +149,8 @@ private struct ShellRunDetail: View {
             }
         }
         .modifier(FaceObservation(demand: .key(.run(id))))
+        .onAppear { openedFor = ApplicationLifetime.shared.navigationReadID }
+        .onDisappear { ApplicationLifetime.shared.detailDismissed(parent: "diagnostics", readID: openedFor) }
     }
 
     private func landing(failure: String?) -> some View {

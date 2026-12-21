@@ -18,6 +18,7 @@ public protocol MacAXElementSource: Sendable {
     func frontmostWindowRoot(context: MacOperationContext) -> MacAXElementRef?
     func documentScrollTargetIsCurrent(window: MacAXElementRef, container: MacAXElementRef, frame: MacAXFrame, pid: Int32, context: MacOperationContext) -> Bool
     func windowRoot(pid: Int32, context: MacOperationContext) -> MacAXElementRef?
+    func windowRoot(pid: Int32, titled title: String, context: MacOperationContext) -> MacAXElementRef?
     func windowRoots(pid: Int32, context: MacOperationContext) -> [MacAXWindowHandle]
     func appInfo(pid: Int32) -> MacAXAppInfo?
     func runningApps() -> [MacAXAppInfo]

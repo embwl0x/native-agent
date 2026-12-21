@@ -83,12 +83,12 @@ public final class AppToolExecutor: Sendable {
             let memory = await Self.memoryOwner(dataRoot: root)
             let paths = ["agents/peers.json", "config/embeddings.json", "ui/layout.json"]
                 .map { root.appendingPathComponent($0) }
-                + [defaultPersonaRoot(dataRoot: root).appendingPathComponent("skills/bodies")]
             await memory.installActionIndex(paths: paths,
                 notifications: [AbilityStore.DidChange.name, BotRunQueue.DidChange.name, PageCatalogPublished.name]) {
                     let pages = try await pages()
                     let inventory = try await AppActions.inventory(dataRoot: root, turn: nil)
-                    return try AppActions.actionTexts(AppActions.discoveryActions(inventory.actions), pages: pages, dataRoot: root)
+                    let known = try AppActions.actionNames(dataRoot: root)
+                    return AppActions.actionTexts(AppActions.discoveryActions(inventory.actions), pages: pages, known: known)
                         + pages.values.map(AppActions.pageText)
                 }
         }

@@ -16,6 +16,7 @@ public struct MemoryPatch: Sendable {
     public var metadata: JSONValue?
     public var metadataMerge: [String: JSONValue]?
     public var restating: [MemoryRoot.Telling]?
+    var contextTopics: JSONValue?
 
     public init(
         content: String? = nil,

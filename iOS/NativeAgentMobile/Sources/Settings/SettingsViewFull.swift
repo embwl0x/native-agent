@@ -3,7 +3,7 @@ import SwiftUI
 import Foundation
 import UIKit
 import NativeAgentShared
-// Blueprint: | `SettingsViewFull.swift` | Device settings, appearance and release version; shared refresh/availability; push diagnostics in Status |
+// Blueprint: | `SettingsViewFull.swift` | Device settings, appearance and release version; shared refresh/availability; push diagnostics in Status; a phone setting whose write throws while its readback still shows the earlier value is answered as a refusal, said once |
 
 enum SettingsMacHealthPresentation {
     static func versionText(_ version: String) -> String {
@@ -60,6 +60,7 @@ struct SettingsViewFull: View {
     private let turnActivity = PhoneTurnActivity.shared
     @State private var showRePairSheet = false
     @State private var pushedFace: MobileFaceDestination?
+    @State private var refusedSetting: String?
     @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
     @AppStorage(HazeColor.key) private var hazeRawValue = HazeColor.defaultValue.rawValue
     private var session: FacePageSession { store.sync.pageSessions.page("phone-settings") }
@@ -71,7 +72,7 @@ struct SettingsViewFull: View {
         ScrollViewReader { proxy in
             AlivePage(
                 title: presentation == .root ? ShellSurface.control.title(agentName: "") : "Settings",
-                line: "This iPhone, its link to the Mac, and the Mac's own settings.",
+                line: presentation == .root ? nil : "This iPhone, its link to the Mac, and the Mac's own settings.",
                 style: presentation == .root ? .root : .pushed
             ) {
                 if let showAdvanced {
@@ -81,6 +82,7 @@ struct SettingsViewFull: View {
                         NavigationLink("Connectors") { MobileFacePage(page: "connectors") }
                         Button("Advanced", action: showAdvanced)
                     }
+                    .listRowInsets(AliveMetrics.rowInsets)
                 }
                 FaceView(face: appearanceFace, door: localDoor, session: session)
                 FaceView(face: connectionFace, door: localDoor, session: session).id("connection")
@@ -114,6 +116,10 @@ struct SettingsViewFull: View {
         }
     }
 
+    private var activityError: String? {
+        turnActivity.errorMessage.flatMap { $0 == refusedSetting ? nil : $0 }
+    }
+
     private var appearanceFace: PartFace {
         let rows = localControls.map { control -> PartFace.Row in
             let row = control.row()
@@ -132,8 +138,8 @@ struct SettingsViewFull: View {
                 rows: Array(rows.prefix(2))),
             .init(id: "live-activities", title: "Live Activities", footer: """
                 Task names include work from Mac, Telegram, helpers and bridges and may be visible while this iPhone is locked. \
-                Without a Mac APNs key, activities start when this app opens or wakes; updates can be delayed while it is asleep.
-                """, rows: Array(rows.dropFirst(2)) + (turnActivity.errorMessage.map { [.init(id: "activity-error", title: $0, tone: .failed)] } ?? []))
+                Unless your Mac can wake this iPhone directly, Lock Screen tasks appear when NativeAgent opens or wakes and can lag while it sleeps.
+                """, rows: Array(rows.dropFirst(2)) + (activityError.map { [.init(id: "activity-error", title: $0, tone: .failed)] } ?? []))
         ])
     }
 
@@ -197,15 +203,25 @@ struct SettingsViewFull: View {
                 if submission.expectedCall.action == "phone.setting" {
                     guard let id = submission.expectedCall.args["id"]?.stringValue,
                           let control = localControls.first(where: { $0.id == id }), let write = control.write else {
-                        throw PhoneLocalSetting.failure("Read this iPhone setting before changing it.")
+                        throw PhoneLocalSetting.refusal("Read this iPhone setting before changing it.")
                     }
                     if !submission.checking {
-                        guard let value = submission.value else { throw PhoneLocalSetting.failure("The setting needs its new value.") }
-                        if control.type == "boolean" {
-                            guard ["on", "off"].contains(value) else { throw PhoneLocalSetting.failure("The switch takes on or off.") }
-                            let wanted = value == "on" ? "true" : "false"
-                            if try control.read() != wanted { try await write(wanted, .person) }
-                        } else if try control.read() != value { try await write(value, .person) }
+                        let before = try control.read()
+                        do {
+                            guard let value = submission.value else { throw PhoneLocalSetting.failure("The setting needs its new value.") }
+                            if control.type == "boolean" {
+                                guard ["on", "off"].contains(value) else { throw PhoneLocalSetting.failure("The switch takes on or off.") }
+                                let wanted = value == "on" ? "true" : "false"
+                                if try control.read() != wanted { try await write(wanted, .person) }
+                            } else if try control.read() != value { try await write(value, .person) }
+                        } catch where (try? control.read()) == before {
+                            let words: String
+                            if case DeviceSyncError.underlying(message: let reason) = error { words = reason } else { words = error.localizedDescription }
+                            refusedSetting = words
+                            return .init(failure: WireFailure(code: "phone_setting_refused", message: words,
+                                                              cause: nil, effects: .none), effects: .none)
+                        }
+                        refusedSetting = nil
                     }
                     let saved = try control.read()
                     let readback = control.type == "boolean" ? (saved == "true" ? "on" : "off") : saved
@@ -228,7 +244,7 @@ struct SettingsViewFull: View {
                     if let error = result.feedbackMessage { throw SyncError.unsupported(error) }
                     let words = pairing.materialChanged ? "Updated from your Mac." : "Already up to date."
                     return .init(words: words, effects: .known, accepted: true)
-                default: throw PhoneLocalSetting.failure("This Settings action is unavailable.")
+                default: throw PhoneLocalSetting.refusal("This Settings action is unavailable.")
                 }
                 return .init(effects: .none, accepted: true)
             } catch { return .phoneFailure(error) }

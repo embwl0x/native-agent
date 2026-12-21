@@ -52,6 +52,27 @@ extension NativeAgentEngine {
         }
         func unavailable(_ reason: String) -> JSONValue { .object(["state": .string("unavailable"), "reason": .string(reason)]) }
 
+        if PresentationMemory.permits(surface) {
+            do {
+                let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
+                let choices = try await storage.presentationMemories()
+                let matches = choices.filter { choice in
+                    guard let query, query.count >= 3 else { return true }
+                    return choice.matches(query)
+                }
+                facts["hands"] = .object(["state": .string("available"), "total": .int(Int64(choices.count)),
+                    "memories": .array(matches.map { choice -> JSONValue in
+                        let row = MemoriesFaceTarget.memory(choice.id)
+                        keys[row.row] = .object(["open": .string(row.link)])
+                        memoryOrder.append(choice.id)
+                        memoryLevers[choice.id] = .init(id: row.row, title: ContextSecretContentPolicy.redactedFragment(choice.title),
+                            actions: [.init(id: "forget", label: "Forget this…", role: .destructive,
+                                           call: PartFace.Call("memory.forget", ["id": .string(choice.id)]))])
+                        return .object(["id": .string(row.row), "title": .string(choice.title), "detail": .string(choice.detail)])
+                    })])
+            } catch is CancellationError { throw CancellationError() }
+            catch { facts["hands"] = unavailable(error.localizedDescription) }
+        }
         if let kept { facts["kept"] = .object(["state": .string("available"), "memories": memories(kept)]) }
         do {
             let waiting = try await memory.proposals(status: "pending").filter { permitsProposal($0, surface: surface) }

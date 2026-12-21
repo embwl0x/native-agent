@@ -3,9 +3,8 @@ import PersistenceCore
 
 struct SearchChatHistoryArgs: DoorArgs {
     static let queryField = DoorFieldDescriptor.string("query", """
-        Words or phrase to search for in prior conversation transcripts. Omit with after/before for a conversation digest with \
-        activity times, message counts and bounded excerpts of the user's own messages; omit with session_id to list that \
-        conversation.
+        Words or phrase to find in messages. A time bound alone gives one digest per conversation. With no query, \
+        session_id (with or without a time bound) or a speaker, relay or attribution filter gives messages in time order.
         """)
     static let sessionIDField = DoorFieldDescriptor.string("session_id", """
         Optional conversation id to restrict search to one conversation, e.g. a Mac, iOS, or telegram conversation id.
@@ -25,8 +24,8 @@ struct SearchChatHistoryArgs: DoorArgs {
         search excludes them.
         """)
     static let authorField = DoorFieldDescriptor.string("author", """
-        Optional recorded author, e.g. owner or an agent's name. Use owner for what the user said; bridge/wake and unknown \
-        authors are excluded. User-role hits include author and author_route.
+        Filter by the existing author label, such as owner or an agent's name. User-role hits include author and author_route. \
+        Use speaker for recorded authorship.
         """)
     static let modeField = DoorFieldDescriptor.choice("mode", ["hybrid", "exact", "continuity"], """
         hybrid (default), exact substring or continuity. For requested conversation resumption/revisiting, continuity returns \
@@ -50,13 +49,14 @@ struct SearchChatHistoryArgs: DoorArgs {
         bound applies.
         """, format: "date-time")
     static let sortField = DoorFieldDescriptor.suggestedString("sort", ["relevance", "oldest", "newest"], """
-        Default relevance; oldest/newest sorts matches chronologically regardless of relevance, and their other spellings (latest, \
+        Default relevance, or newest when there is no query and a role, author, speaker, relay or attribution filter; oldest/newest sorts matches chronologically regardless of relevance, and their other spellings (latest, \
         recent, desc, earliest, asc) read the same. all_sessions + oldest finds \
         earliest matches. Use mode exact for whole phrases; hybrid may match individual words. Chronology does not prove \
         original authorship.
         """)
     static let doorFields = [
-        queryField, sessionIDField, currentSessionIDField, scopeField, roleField, authorField, modeField,
+        queryField, sessionIDField, currentSessionIDField, scopeField, roleField, authorField,
+        speakerField, relayField, attributionField, modeField,
         limitField, offsetField, beforeField, afterField, sinceField, sortField,
     ]
     let query: String?
@@ -65,6 +65,7 @@ struct SearchChatHistoryArgs: DoorArgs {
     let scope: String?
     let role: String?
     let author: String?
+    let attributionFilter: AttributionFilter?
     let mode: String?
     let limit: DoorNumberLiteral?
     let offset: DoorNumberLiteral?
@@ -80,6 +81,7 @@ struct SearchChatHistoryArgs: DoorArgs {
         scope = "all_sessions"
         role = nil
         author = nil
+        attributionFilter = nil
         mode = "continuity"
         self.limit = .int(Int64(limit))
         self.offset = .int(Int64(offset))
@@ -96,6 +98,7 @@ struct SearchChatHistoryArgs: DoorArgs {
         scope = try door.string(Self.scopeField)
         role = try door.string(Self.roleField)
         author = try door.string(Self.authorField)
+        attributionFilter = try AttributionFilter(door: &door)
         mode = try door.string(Self.modeField)
         limit = try door.numberLiteral(Self.limitField)
         offset = try door.numberLiteral(Self.offsetField)
@@ -106,7 +109,7 @@ struct SearchChatHistoryArgs: DoorArgs {
     }
 
     var wire: [String: JSONValue] {
-        var fields: [String: JSONValue] = [:]
+        var fields = attributionFilter?.wire ?? [:]
         fields[Self.queryField.name] = query.map(JSONValue.string)
         fields[Self.sessionIDField.name] = sessionID.map(JSONValue.string)
         fields[Self.currentSessionIDField.name] = currentSessionID.map(JSONValue.string)

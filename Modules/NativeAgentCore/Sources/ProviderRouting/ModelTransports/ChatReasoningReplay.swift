@@ -2,16 +2,18 @@ import CryptoKit
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ChatReasoningReplay.swift` | Admitted reasoning profile and call-bound reasoning replay |
+// Blueprint: | `ChatReasoningReplay.swift` | Call-bound reasoning replay, request sizing and required assistant reasoning fields |
 
 protocol ChatReasoningProfile: HTTPProviderProfile {
     var reasoningMode: ChatCompletionsStreamDecoder.ReasoningMode { get }
     var reasoningLedger: ToolCallReplayLedger<JSONValue> { get }
     var extendsWholeRequest: Bool { get }
+    var owesReasoningOnEveryAssistantRow: Bool { get }
 }
 
 extension ChatReasoningProfile {
     var extendsWholeRequest: Bool { false }
+    var owesReasoningOnEveryAssistantRow: Bool { false }
 }
 
 package enum AdmittedReasoningCharacters: LLMCallPart { package static let unset: Int? = nil }
@@ -26,16 +28,19 @@ struct ChatReasoningReplay: Sendable {
     init(_ profile: any ChatReasoningProfile, body: inout [String: Any], input: ProviderStreamInput) async throws {
         mode = profile.reasoningMode
         ledger = profile.reasoningLedger
+        let owesReasoning = profile.owesReasoningOnEveryAssistantRow && mode == .content
         let call = input.call
-        let session = call.session
+        let session = call.cacheScope ?? call.session
         let localTurn = call.turn?.session == nil ? call.turn?.id : nil
         guard session?.isEmpty == false || localTurn?.isEmpty == false else {
-            body["messages"] = try OpenAITransport.chatMessages(messages: input.messages, system: input.system)
+            var rows = try OpenAITransport.chatMessages(messages: input.messages, system: input.system)
+            if owesReasoning { Self.fillMissingReasoning(in: &rows) }
+            body["messages"] = rows
             return
         }
         let messages = try OpenAITransport.chatMessages(messages: [], system: input.system)
         let identity: [String: Any] = ["provider": profile.providerId, "session": session ?? "", "localTurn": localTurn ?? "",
-            "verified": call.turn?.verifiedSessionID ?? "", "scope": call.session ?? "", "root": call.turn?.dataRoot.path ?? "",
+            "verified": call.cacheScope ?? call.turn?.verifiedSessionID ?? "", "scope": session ?? "", "root": call.turn?.dataRoot.path ?? "",
             "model": input.model, "tools": body["tools"] ?? [], "system": messages]
         var hash = SHA256()
         let identityBytes = try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys])
@@ -77,6 +82,7 @@ struct ChatReasoningReplay: Sendable {
                     rows[0][mode.rawValue] = field[mode.rawValue]
                 }
             }
+            if owesReasoning { Self.fillMissingReasoning(in: &rows) }
             for row in rows { hash.update(data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])) }
             perMessage.append(rows)
         }
@@ -101,6 +107,12 @@ struct ChatReasoningReplay: Sendable {
         for row in plan.next.wire { rows.append(try JSONSerialization.jsonObject(with: row)) }
         body["messages"] = rows
         sent = (key, plan.next, root)
+    }
+
+    private static func fillMissingReasoning(in rows: inout [[String: Any]]) {
+        for index in rows.indices where rows[index]["role"] as? String == "assistant" && rows[index]["reasoning_content"] == nil {
+            rows[index]["reasoning_content"] = ""
+        }
     }
 
     private static let unsignedCall: [String: [String: String]] = ["google": ["thought_signature": "skip_thought_signature_validator"]]

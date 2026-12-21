@@ -7,7 +7,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `FaceActRouter.swift` | Body act dispatch, renderer-call attachment and connection-owned observation lifetimes |
+// Blueprint: | `FaceActRouter.swift` | Body act dispatch, explicit Trust watch refresh, renderer-call attachment and connection-owned observation lifetimes |
 
 public actor FaceActRouter: FaceActHandler {
     let engine: NativeAgentEngine
@@ -247,8 +247,9 @@ public actor FaceActRouter: FaceActHandler {
         guard observationKeys[id] == nil, platformObservations[id] == nil else {
             throw Self.failure("observation_exists", "That observation is already open.")
         }
-        if demand == .key(.page("connectors")) {
+        if demand == .key(.page("connectors")) || demand == .pageAhead("connectors") {
             await AgentContactHealth.shared.refresh(dataRoot: engine.dataRoot)
+            try Task.checkCancellation()
         }
         if !EngineFaceProjection.owns(demand) {
             guard let platform else { throw Self.failure("body_adapter_unavailable", "The body presentation adapter has not been installed.") }
@@ -461,7 +462,7 @@ public actor FaceActRouter: FaceActHandler {
     func refresh(_ scope: FaceRefreshScope) async throws {
         switch scope {
         case .page(let page):
-            if page == "trust" { await engine.macIntegration.refresh(refreshWatches: false) }
+            if page == "trust" { await engine.macIntegration.refreshWatches() }
             if page == "connectors" { await AgentContactHealth.shared.refresh(dataRoot: engine.dataRoot) }
             guard let snapshot = await engine.pages.refresh(page: page) else { throw Self.failure("unknown_page", "That page is not registered.") }
             if let error = snapshot.error { throw error }

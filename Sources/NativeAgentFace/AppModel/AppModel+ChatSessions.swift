@@ -1,7 +1,8 @@
 import Foundation
 import OSLog
+import Observation
 import NativeAgentShared
-// Blueprint: | `AppModel+ChatSessions.swift` | Local drafts with attachments held from the moment they arrive, one submission per session, each sent message shown from Enter until its conversation carries it or the body refuses it, body-confirmed selection and composer compare-and-set calls |
+// Blueprint: | `AppModel+ChatSessions.swift` | Local drafts with attachments held from the moment they arrive, one submission per session, each sent message shown from Enter until its conversation carries it or the body refuses it, a conversation spoken in from here never the empty room until the body refuses every send in it before accepting one or counts its messages, and a cleared conversation's marks and unsent bubbles from before the clear forgotten, body-confirmed selection and composer compare-and-set calls |
 
 @MainActor
 extension AppModel {
@@ -51,11 +52,14 @@ extension AppModel {
 
     func sendComposer(_ submitted: ComposerSnapshot, text: String, refused: @escaping @MainActor (String) -> Void) {
         let session = submitted.session
+        if session == activeChatSessionId { WorkPaneState.shared.endPreviewChoice() }
         _ = clearFaceAcceptedComposer(.init(submitted))
         let messageID = UUID().uuidString
+        let submittedAt = Date()
         chatSent[session, default: []].append(SendRequest(session: session, text: text, attachments: submitted.attachments,
                                                           expectedSelection: nil, options: FaceSendOptions(hideUserBubble: false),
-                                                          messageID: messageID))
+                                                          messageID: messageID, submittedAt: submittedAt))
+        chatSpoken[session] = submittedAt
         let earlier = chatSendTails[session]?.task
         let id = UUID()
         chatSubmittingSessions.insert(session)
@@ -66,14 +70,52 @@ extension AppModel {
                 chatSendTails[session] = nil
                 chatSubmittingSessions.remove(session)
             }
-            guard case .rejected(let message) = acceptance else { return }
+            guard case .rejected(let message) = acceptance else {
+                if chatSpoken[session] != nil { chatAccepted[session] = submittedAt }
+                return
+            }
             chatSent[session]?.removeAll { $0.messageID == messageID }
+            if chatAccepted[session] == nil, chatSent[session]?.isEmpty != false { chatSpoken[session] = nil }
             let now = readFaceComposer(session: session)
             composerDraft(for: session).edit(now.text.isEmpty ? submitted.text : submitted.text + "\n" + now.text)
             let kept = Set(now.attachments.map(\.id))
             chatPendingAttachments[session] = submitted.attachments.filter { !kept.contains($0.id) } + now.attachments
             refused(message)
         })
+    }
+
+    func hearSessionCounts() {
+        let feed = client.face
+        let lists = Observations { feed.slot(.sessions).value(as: SessionListFace.self) }
+        Task { [weak self] in
+            for await list in lists {
+                guard let self else { return }
+                if let list { sessionsCounted(list) }
+            }
+        }
+    }
+
+    private func sessionsCounted(_ list: SessionListFace) {
+        let now = Date()
+        let empty = Set(list.emptyIDs)
+        let counted = Set(list.allIDs).subtracting(empty).subtracting(list.uncountedIDs)
+        for (session, at) in chatLastCounted where empty.contains(session) {
+            forgetSpoken(session, before: at)
+            chatLastCounted[session] = nil
+        }
+        for session in counted {
+            chatLastCounted[session] = now
+            if chatSpoken[session] != nil { chatSpoken[session] = nil; chatAccepted[session] = nil }
+        }
+    }
+
+    func forgetSpoken(_ session: String, before cutoff: Date) {
+        if let sent = chatSent[session] {
+            let kept = sent.filter { ($0.submittedAt ?? .distantPast) >= cutoff }
+            if kept != sent { chatSent[session] = kept.isEmpty ? nil : kept }
+        }
+        if let at = chatSpoken[session], at < cutoff { chatSpoken[session] = nil }
+        if let at = chatAccepted[session], at < cutoff { chatAccepted[session] = nil }
     }
 
     @discardableResult
@@ -88,7 +130,7 @@ extension AppModel {
     private func moveUnassignedDraft(to session: String) {
         guard !session.isEmpty else { return }
         if let source = chatComposerDrafts[""], !source.text.isEmpty {
-            if chatComposerDrafts[session]?.text.isEmpty ?? true {
+            if chatComposerDrafts[session]?.dictating != true, chatComposerDrafts[session]?.text.isEmpty ?? true {
                 source.adopt(session: session)
                 chatComposerDrafts[session] = source
                 chatComposerDrafts[""] = nil
@@ -146,6 +188,10 @@ extension AppModel {
     }
 
     func commitChatSessionSelection(_ requestedId: String) {
+        if requestedId != activeChatSessionId {
+            WorkPaneState.shared.endPreviewChoice()
+            FaceFollows.shared.endChoice()
+        }
         activeChatSessionId = requestedId
         chatRestoreIssue = nil
         moveUnassignedDraft(to: requestedId)

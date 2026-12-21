@@ -21,14 +21,14 @@ struct SimpleThreadHeader<Mark: View>: View {
     var body: some View {
         HStack(spacing: NativeAgentSpacing.md) {
             mark()
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.hair) {
                 Text(title)
                     .font(ShellType.title)
-                    .foregroundStyle(NativeAgentShell.text)
+                    .foregroundStyle(ShellInk.text)
                     .accessibilityAddTraits(.isHeader)
                 Text(subtitle)
                     .font(ShellType.label)
-                    .foregroundStyle(NativeAgentShell.secondary)
+                    .foregroundStyle(ShellInk.quiet)
             }
             .lineLimit(1)
             Spacer(minLength: 0)
@@ -50,16 +50,16 @@ struct SimpleTranscriptEntry: View, Equatable {
             HStack(spacing: NativeAgentSpacing.sm) {
                 Text(speaker)
                     .font(ShellType.labelSemibold)
-                    .foregroundStyle(NativeAgentShell.text)
+                    .foregroundStyle(ShellInk.text)
                 if let at {
                     Text(at.formatted(date: .abbreviated, time: .shortened))
                         .font(ShellType.caption)
-                        .foregroundStyle(NativeAgentShell.secondary)
+                        .foregroundStyle(ShellInk.quiet)
                 }
             }
             SimpleLiveText(text: text)
                 .transcriptFont()
-                .foregroundStyle(NativeAgentShell.text)
+                .foregroundStyle(ShellInk.text)
                 .lineSpacing(NativeAgentShellLayout.replyLineSpacing)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)

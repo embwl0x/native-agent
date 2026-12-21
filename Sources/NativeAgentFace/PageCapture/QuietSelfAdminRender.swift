@@ -94,6 +94,7 @@ enum QuietSelfAdminRender {
         .environment(\.colorScheme, AppearanceController.shared.colorScheme)
         .environment(\.quietOffscreenRead, true)
         .environment(\.faceHoldsDocuments, false)
+        .environment(\.faceDrawnOnce, true)
         .macFaceStyle()
         .frame(width: size.width, height: size.height)
         .background(NativeAgentShell.room.ignoresSafeArea())

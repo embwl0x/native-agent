@@ -7,12 +7,10 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `OnboardingClient.swift` | Onboarding client roots, start verdict and ability catalog |
 public struct OnboardingClient: Sendable {
-    let personaRoot: URL
     let dataRoot: URL
     let profileJSONPath: URL
-    public init(personaRoot: URL? = nil, dataRoot: URL? = nil) {
+    public init(dataRoot: URL? = nil) {
         let resolvedDataRoot = dataRoot ?? PersistenceCore.defaultDataRoot()
-        self.personaRoot = personaRoot ?? PersistenceCore.defaultPersonaRoot(dataRoot: resolvedDataRoot)
         self.dataRoot = resolvedDataRoot
         self.profileJSONPath = resolvedDataRoot
             .appendingPathComponent("memory", isDirectory: true)
@@ -21,37 +19,32 @@ public struct OnboardingClient: Sendable {
     public func startOnboarding() async throws -> OnboardingStartResult {
         return try await DurableFiles.withFileLock(transactionManifestPath) {
             try await reconcilePendingResetLocked()
-            return try inspectOnboardingLocked()
+            return try await inspectOnboardingLocked()
         }
     }
 
     @concurrent public func readOnboarding() async throws -> OnboardingStartResult {
         try await DurableFiles.withFileLock(transactionManifestPath) {
-            guard try Self.loadResetTransactionIfPresent(at: resetTransactionManifestPath,
-                personaRoot: personaRoot, dataRoot: dataRoot) == nil else {
+            guard try Self.loadResetTransactionIfPresent(at: resetTransactionManifestPath, dataRoot: dataRoot) == nil else {
                 throw OnboardingError.ioFailure("A pending persona reset must settle before its identity can be presented.")
             }
-            return try inspectOnboardingLocked()
+            return try await inspectOnboardingLocked()
         }
     }
 
-    private func inspectOnboardingLocked() throws -> OnboardingStartResult {
-        let fm = FileManager.default
-        let documents = PersonaEngine.onboardingPersonaDocuments
-        guard let userDocument = documents.first(where: { $0.role == "user" }) else {
-            throw OnboardingError.ioFailure("The persona target catalog is incomplete.")
+    func selfHeldInMind() async throws -> Bool {
+        let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+        return SelfInMind.texts(try await storage.selfInMind()).values.contains { documents in
+            documents.contains { $0.key != "USER" || Self.userAuthored($0.value) }
         }
-        let userPath = personaRoot.appendingPathComponent(userDocument.filename)
-        let personaPaths = documents.filter { $0.role != "user" }.map { personaRoot.appendingPathComponent($0.filename) }
-        let pending = try Self.loadTransactionIfPresent(
-            at: transactionManifestPath,
-            personaRoot: personaRoot,
-            profilePath: profileJSONPath
-        )
+    }
+
+    private func inspectOnboardingLocked() async throws -> OnboardingStartResult {
+        let held = try await selfHeldInMind()
+        let fm = FileManager.default
+        let pending = try Self.loadTransactionIfPresent(at: transactionManifestPath, profilePath: profileJSONPath)
         let hasCompletionAnchor = try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: dataRoot)
-        let hasExisting = try pending != nil || hasCompletionAnchor
-            || personaPaths.contains { fm.fileExists(atPath: $0.path) }
-            || Self.classifyUserDoc(at: userPath) == .authored
+        let hasExisting = pending != nil || hasCompletionAnchor || held
         let resetRequired = pending == nil && !hasCompletionAnchor && hasExisting
         let profileRepairRequired = pending == nil
             && hasCompletionAnchor

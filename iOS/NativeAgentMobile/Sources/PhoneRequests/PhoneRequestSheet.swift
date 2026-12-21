@@ -125,8 +125,6 @@ struct PhoneRequestSheet: View {
 
     nonisolated private static func consentLabel(_ title: LocalizedStringKey) -> some View {
         Text(title)
-            .font(.body.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity)
     }
 }

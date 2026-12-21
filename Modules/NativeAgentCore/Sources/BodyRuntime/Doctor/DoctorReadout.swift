@@ -70,10 +70,9 @@ public enum DoctorReadout {
     }
 
     public static func persistDoctorSnapshot(
-        _ results: [CheckResult], to path: URL, runAt: String, measuredAt: String
+        _ rows: [CheckResult], to path: URL, runAt: String, measuredAt: String
     ) async throws {
         try await DurableFiles.withFileLock(path) {
-            let rows = await repairProjection(results, dataRoot: path.deletingLastPathComponent().deletingLastPathComponent())
             let enc = JSONEncoder()
             enc.outputFormatting = [.sortedKeys]
             try await DurableFiles.writeJSON(.object([

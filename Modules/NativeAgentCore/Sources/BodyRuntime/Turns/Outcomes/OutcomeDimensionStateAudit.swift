@@ -66,11 +66,11 @@ public struct OutcomeDimensionStateAudit: Sendable, Equatable {
         func audit(sourceStatus: String, populationNote: String? = nil) -> OutcomeDimensionStateAudit {
             let dark = distributions.compactMap { dimension, counts -> String? in
                 guard present > 0 else { return nil }
-                let dominant = max(counts[.unknown, default: 0], counts[.censored, default: 0])
+                let dominant = counts[.unknown, default: 0] + counts[.censored, default: 0]
                 return dominant == present ? dimension : nil
             }.sorted()
             let absent = total - present
-            var leads = dark.map { "\($0): this dimension has no promoter wired" }
+            var leads = dark.map { "\($0): no observed evidence in this sample of \(present)" }
             for (dimension, counts) in distributions where !dark.contains(dimension) && present > 0 {
                 let terminal = counts[.observed, default: 0]
                     + counts[.verified, default: 0]

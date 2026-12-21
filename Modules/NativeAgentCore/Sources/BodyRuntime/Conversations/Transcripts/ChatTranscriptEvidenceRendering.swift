@@ -61,7 +61,7 @@ package enum ChatTranscriptEvidenceRendering {
                 (try? JSONValue.parse(Data($0.utf8))).flatMap(ChatTranscriptToolMessageKind.pendingApprovalReason(in:))
             } : content
             return ChatSecretRedactor.redactText((["[Approval filed] " + request, reason].compactMap { $0 }).joined(separator: "\n"))
-        case InlineInteractionWire.transcriptKind where metadata?["toolInvocationId"] == nil:
+        case _ where isInlineCardPlaceholder(metadata):
             guard let metadata, let card = try? InlineInteractionWire.checkedCard(in: .object(["metadata": .object(metadata)]), lifeID: nil)
             else { return "[Question shown] Saved card unavailable." }
             return "[Question shown] " + ChatSecretRedactor.redactText([card.title, card.why, card.state.name, card.state.outcome?.summary]
@@ -78,10 +78,14 @@ package enum ChatTranscriptEvidenceRendering {
         return "[Earlier call] " + ([action] + facts).joined(separator: "; ") + receipt.text.dropFirst(json.count)
     }
 
+    static func isInlineCardPlaceholder(_ metadata: [String: JSONValue]?) -> Bool {
+        metadata?["kind"] == .string(InlineInteractionWire.transcriptKind) && metadata?["toolInvocationId"] == nil
+    }
+
     private static func isInvocation(_ metadata: [String: JSONValue]?) -> Bool {
         switch metadata?["kind"]?.stringValue {
         case ChatTranscriptToolMessageKind.toolUse: return true
-        case InlineInteractionWire.transcriptKind: return metadata?["toolInvocationId"] != nil
+        case InlineInteractionWire.transcriptKind: return !isInlineCardPlaceholder(metadata)
         case nil: return metadata?["toolInvocationId"] != nil || (metadata?["toolName"] != nil && metadata?["inputJSON"] != nil)
         default: return false
         }
@@ -228,9 +232,9 @@ package enum ChatTranscriptEvidenceRendering {
     }
 
     package static func recentReceiptStrip(from messages: [HistoryChatMessage], excluding heldIdentities: Set<String> = [])
-        -> (text: String, historyIdentities: Set<String>)? {
+        -> (text: String, historyIdentities: Set<String>, runs: Set<String>)? {
         var receipts: [JSONValue] = []
-        var identities = Set<String>()
+        var identities = Set<String>(), runs = Set<String>()
         let newestTools = messages.reversed().lazy.filter {
             isInvocation($0.extras?.objectValue?["metadata"]?.objectValue)
         }.prefix(8)
@@ -245,12 +249,13 @@ package enum ChatTranscriptEvidenceRendering {
             if receiptValue(.array(receipts + [compact])).count > 5_000 { break }
             receipts.append(compact)
             identities.insert(identity)
+            if let run = extras?["runId"]?.stringValue ?? metadata?["runId"]?.stringValue { runs.insert(run) }
         }
         guard !receipts.isEmpty else { return nil }
         return (receiptValue(.object([
             "recent_receipts": .array(Array(receipts.reversed())),
             "verification_scope": .string("historical_tool_response_not_current_source_state"),
-        ])), identities)
+        ])), identities, runs)
     }
 
     package static func returnedIdentifier(_ result: JSONValue) -> String? {
@@ -447,6 +452,21 @@ package enum ChatTranscriptEvidenceRendering {
             nativeLog("History contact names unavailable: %@", error.localizedDescription)
             return [:]
         }
+    }
+
+    static func resolveAttributionNames(in fields: inout [String: JSONValue], names: @autoclosure () -> [String: String]) {
+        guard case .object(var attribution)? = fields["attribution"] else { return }
+        if case .object(var peer)? = attribution["speaker"]?.objectValue?["peer"],
+           let id = peer["id"]?.stringValue, let name = names()["peer:" + id] {
+            peer["name"] = .string(name)
+            attribution["speaker"] = .object(["peer": .object(peer)])
+        }
+        if case .object(var relay)? = attribution["relay"],
+           let id = relay["contactID"]?.stringValue, let name = names()["peer:" + id] {
+            relay["contactName"] = .string(name)
+            attribution["relay"] = .object(relay)
+        }
+        fields["attribution"] = .object(attribution)
     }
 
     package static func recordedOriginLabel(_ row: [String: JSONValue], role: String? = nil, metadata: [String: JSONValue]? = nil,

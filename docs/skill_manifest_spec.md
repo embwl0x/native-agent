@@ -46,6 +46,38 @@ proof and dependency shapes are checked again when the part runs.
 [Authority at the door](ONE_DOOR.md#authority-and-receipts) owns the
 current Trust judgment.
 
+### Live trials
+
+`mind.night` reads open trials and candidates for revision. The reliability
+judgment can keep a trial when its lower success bound beats the kept
+version's observed rate. A rise in surprises or round cost that clears the
+regression bound, or a heal away from the trial, takes precedence and
+recommends setting it aside.
+
+A part can come up for revision without a prior miss. For effort, every run
+of each version must have completed the same recorded operation. Its digest
+covers the input and the recorded calls, including their lines, statuses and
+effects. Mixed or incomplete records cannot tell which operation took the
+rounds. Only measured turns count toward the minimum of four per version.
+One turn can include several runs. The night estimates the next 14 days of
+measured turns from recent use of that version and its measured turns per
+run. A candidate needs enough projected turns to clear the comparison even
+if every trial turn takes just one round.
+
+The trial's `effort` reading compares the share of measured turns that took
+strictly fewer tool rounds than the kept mean. `fewer_rounds` requires both
+a lower mean and a trial share whose lower confidence bound exceeds the
+kept share's upper bound. A higher rate of recorded requests for judgment,
+a trial surprise or an unread or ambiguous surprise window withholds this
+evidence. The turn program has no comparable operation record. An uncertain
+comparison stays open. Fewer rounds alone leave the trial open too. The
+agent or user judges whether the change serves the work.
+
+Corrections and repeated calls carry the execution version from the
+dispatch receipt. Only an unversioned trace can use first-seen time, and
+only when that identifies one eligible version. Conflicting versions and
+exact versions without a unique accounting row stay unattributed.
+
 ### Save refusals
 
 `Parts` can return a bounded `correct_arguments` remedy for a declaration or
@@ -145,7 +177,7 @@ its own end and settles. See [Stop](STOP.md) and the [fetch receipt](EXPERIENCE.
 
 | Call | Wire contract |
 |---|---|
-| `host.fetch.sse.open({url,method?,headers?,body?,timeout_ms?})` | Uses the fetch address and text/JSON body rules. Returns `{id,status}` for a live event stream, or a bounded ordinary HTTP response. |
+| `host.fetch.sse.open({url,method?,headers?,body?,timeout_ms?})` | Uses the fetch address and text/JSON body rules. Returns `{id,status,headers}` for a live event stream or a bounded ordinary HTTP response. Live stream headers use the ordinary fetch scrubbing rules. |
 | `host.fetch.sse.next({id,timeout_ms?})`, `host.fetch.sse.close({id})` | Read one `{done:false,event,id,retry_ms,data}` or `{done:true,reason}`, or close the handle. The event's `id` is the server event ID, and `retry_ms` is data only. Up to four open SSE streams, 256 KiB per event and 16 MiB of decoded stream data. The broker never reconnects SSE automatically. |
 | `host.network.websocket.open({url,headers?,subprotocols?,timeout_ms?})` | Opens `ws` or `wss` and returns `{id}`. Uses a 15-second TCP connect timeout. WSS requires TLS 1.2 or later. |
 | `host.network.websocket.send({id,text\|base64})`, `host.network.websocket.receive({id,timeout_ms?})`, `host.network.websocket.close({id,code?,reason?})` | Send or receive one message up to 1 MiB, or close the handle. Send and close use the enclosing call budget. |
@@ -272,6 +304,12 @@ Attention. The wake runs the declared part; the happening enters the
 [agent's attention](SUBCONSCIOUS.md#attention). Body-joint wakes come from
 the [organism's readings](ORGANISM.md).
 
+On a resident part's `held` wake, returning `{needs_me: question}` asks the
+agent for judgment. Any value except `false` or `null` makes the request.
+Attention receives one owed `body` happening per part and wake delivery,
+with the run's peer provenance and up to 2,600 characters of redacted evidence.
+The request grants no authority. Ordinary successful wakes stay quiet.
+
 Accepted names are `schedule:<cron>`, `file.changed:<path>`, `app.installed`,
 `turn.ended`, `message.arrived:slack`, `message.arrived:telegram`, `held`,
 `resumed`, `person.away`, `person.here`, `network.down`, `network.up`,
@@ -306,10 +344,12 @@ execution and settlement. Events include `message`, `model`, `result`,
 bound to the event's Ask. Effects include `model.call`, `app`,
 `reply.stream`, `reply.end`, `after` and `notebook`. A step uses effects
 for app calls; replay reconstructs steps from held evidence. See
-[Anatomy of a turn](ANATOMY_OF_A_TURN.md) for arrivals, dispatch and settlement.
+[Anatomy of a turn](ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn) for the
+opening `message` fields, dispatch and settlement.
 
 The step can read `turn.persona()`, `turn.pins()`, `turn.recall()`,
-`turn.context()` and `turn.body()`. A fresh read from one of these reaches
+`turn.context()`, `turn.body()` and `turn.notebook()`, the settings its own
+`notebook` effect wrote. A fresh read from one of the first five
 requests context preparation. Each step records the answers it reads for replay.
 
 The night counts uses by the turn program version that opened each turn.
@@ -368,6 +408,11 @@ equivalents), with run and lifecycle evidence in `abilities/state.json`.
 the same candidate and admission form. The [restore law](canonical_data_paths.md#restore-law)
 governs restoring saved parts and their data-root life.
 
+[Repair](EXPERIENCE.md#repair-is-owed) uses the same run evidence as accounting. It compares
+the input digest and ordered call sites through the failure, allowing the outcome to change.
+An unrelated successful operation or a newly kept version alone cannot settle a repair.
+The full operation digest used for effort trials still includes status and effects.
+
 If `abilities/state.json` fails its checked read, `abilities.restore_state`
 without arguments returns the readable accounting rows, damaged row names and
 the checked digest. Restore takes `state` and `expected_digest`, keeps
@@ -376,24 +421,48 @@ readable rows unchanged, preserves the original in a sibling
 Use established evidence for any recovered accounting. If the original row
 boundaries cannot be checked, the action refuses the rewrite.
 
-Home and the ability glance read the last run's stored outcome. The glance
-reports an unavailable outcome separately from failure ranking. Home and
-Today show Set aside for a checked open trial and report damage to its
-display fields alongside the control. A malformed open trial or set-aside
-marker is a gap in the night's reading.
+Home and the ability glance read the last run's stored outcome. The turn's
+glance shows last-run problems for matching or explicitly named abilities
+and reports an unavailable outcome separately. The workspace preview
+continues to order abilities by failure and recency. Home and Today show
+Set aside for a checked open trial and report damage to its display fields
+alongside the control. A malformed open trial or set-aside marker is a gap
+in the night's reading.
 
 ## Inventory
 
 `Parts` projects the checked inventory for `ability.list` and the Tools
-page. `ability.read` opens one part, its retained versions and bounded
+page. The first list page breaks `total` down by `kind_totals`, including
+any senses and the turn program. `state_totals` covers abilities only.
+A pending version or failed validation can coexist with an active or
+disabled version. Follow `next_call` to continue in ID order.
+
+`ability.read` opens one part, its retained versions and bounded
 source; the turn program's current and previous versions are both named by
-body digest. A run call is offered there, in `ability.list` and after a keep
+body digest. For an executable part its source and `declares` are the latest
+version's (the waiting one when a version waits, the one revisions inherit),
+read together from that retained version, and `source.next_call` continues
+through `ability.read-version` at that digest. For an executable part, pass a
+candidate digest from `versions` or the failure's run evidence to
+`ability.read-version {id,version}`. The read checks
+that candidate's source and declarations together and carries the digest in
+`source.next_call`. The turn program's current or previous body digest reads
+its exact source the same way, and its `ability.read` pages continue at that
+digest. A missing retained digest returns `ability_version_unavailable`.
+In both reads, `declares.answers` gives each declared verb's argument schema.
+For the active version, `ability.read-version` adds `verb_links` to the matching live action contracts.
+
+A ready-to-run call is offered in the ordinary read, in `ability.list` and after a keep
 only when the part runs as `authored.<id>` (it publishes no `face.action` or
-`answers` verbs of its own) and its input schema accepts an empty input;
-otherwise the keep receipt names its declared verbs or the input its params
-need. For the turn program, source, version metadata and trial state come
+`answers` verbs of its own) and its input schema accepts an empty input.
+When `ability.save` keeps a callable part active and its params require inputs,
+`next_call` names its `face.action` or `authored.<id>`. The `args` object has a
+`null` placeholder for each required input. Fill these before calling. Parts with
+`answers` name their declared verbs instead.
+The [practice note](HABITS.md#h3--keep-what-repeats-not-what-happened-once)
+uses completed operations from the current version of an active, callable authored
+part. A familiar read sequence or distinctive opening can bring its call to mind
+without running it.
+For the turn program, source, version metadata and trial state come
 from one checked catalog snapshot. A retained trial for a different version
 appears as `trial_error` alongside the selected source.
-`InstalledSkillInventory` reads built-in Markdown guidance from the persona's
-skill bodies, which are discoverable reading material. Guidance and executable
-versions have distinct admission behavior.

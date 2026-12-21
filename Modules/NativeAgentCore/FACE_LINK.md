@@ -11,13 +11,21 @@ reader assembly, protected entry, OAuth, permissions, speech and process lifetim
 An absent adapter throws `body_adapter_unavailable`; there is no in-process
 window route behind that failure.
 
-`restoreConversation` joins the body's existing startup selection transaction,
-then admits its selected conversation through `BodyChatCommands`. The copied
-window commits that returned identity only while its initial selection is still
-current. It does not observe an empty conversation id. Composer demands hold
+`AppModel.loadChatState` shares one startup selection between the coordinator
+and `restoreConversation`, including when one arrives after the other finishes.
+`BodyChatCommands` admits the selection from the checked session index. The
+restore reply returns the current identity directly. A failed selection can
+be retried. The window commits the reply only while its initial selection is
+still current and never observes an empty conversation id. Composer demands hold
 `ProvidersFacade.observeSession` independently for each mounted composer;
 unobserve and disconnect cancel and join that reader. Generic settings reads
 do not substitute for the per-session routing/context presentation.
+
+Once the body publishes the selection, it schedules the session list refresh
+with retention, turn lifecycle repair and stale-state pruning at utility
+priority. This work starts even if the window never opens a conversation.
+The selected reader opens its bounded transcript independently. Opening
+does not request a complete history on behalf of another consumer.
 
 Conversation selection reuses the transcript owner's current rows unless an
 import changed them. The platform holds one store watcher per conversation
@@ -25,12 +33,30 @@ while a reader shows it or it is active (the anchor conversation or one with a
 running turn). A reader's release, a turn's settling, the anchor's move and
 disconnect re-run that rule: the watchers and press caches of every
 conversation that is neither read nor active end, and the next reader of an
-unwatched conversation reads its rows before opening. Observation and reader
-opening of a watched conversation reuse current rows; the opening viewport
-reaches the press before Inbox and attachment projection. Complete-history
-demand is held per reader at the transcript owner and released with the
-reader, on disconnect and at an offscreen capture's end. Disconnect cancels
+unwatched conversation reads its rows before opening. Each opening checks
+the saved file revision, including when a watcher already exists. The opening
+viewport reaches the press before Inbox and attachment projection. An open
+normally returns `acknowledged`. When the complete, current history confirms the
+requested saved message is absent, the same reply carries a `result` with
+`missingOpeningMessageID`. Only the matching reader, conversation and pending
+place can consume that confirmation. The Mac HUD keeps its reader as the
+conversation becomes ready. The paint receipt releases the remaining opening
+rows. Restoring a place reads back through the saved message and one
+preceding page when available. The HUD holds reading positions for
+the lifetime of the chat pane. Switching conversations preserves the visible
+line and its offset while the composer changes with the conversation. Leaving
+at the end clears the position so the next visit follows new messages.
+
+Face Link version 6 replaces the Mac `complete` receipt with `earlier`.
+Each applied `pageRows` limit can request one extension. Scrolling asks for
+one opening-sized page. An explicit command can double the extent at each
+step until its message arrives or the script says `complete`. Each reader
+holds its own extent and leading message at the transcript owner until
+release, disconnect or the end of an offscreen capture. Disconnect cancels
 and joins the store watchers independently of mounted readers.
+A busy change in another conversation leaves an idle reader's groups intact.
+Full readers share groups for the current session version. The body checks
+the reader lifetime and inputs again after off-main preparation.
 
 The connection owner creates a sink with `engine.face.attachSink()`, then passes
 its epoch and correlated call closure to `attachRenderer(sink:call:)`.
@@ -40,15 +66,22 @@ matching feed first, cancels and joins presentation subscriptions, and reports
 release failures. It does not stop a turn. The connection owns cancellation of
 pending `FaceCall` requests; the engine holds only the typed call closure.
 
-Failed acts, including applied-frame validation, return their correlated failure
-without closing the link. Act cancellation stops execution; its terminal reply
-runs through `settle` with unknown effects preserved. EOF, malformed framing or
-envelope correlation, pipe failure and owner shutdown end the connection.
+Failed acts on an attached connection, including applied-frame validation, return
+their correlated failure. Act cancellation stops execution and its terminal reply
+runs through `settle` with unknown effects preserved. An initial attachment
+rejection returns its correlated failure and closes the link with that cause.
+EOF, malformed framing or envelope correlation, pipe failure and owner shutdown
+also end the connection.
 The body and face share `diagnostics/FaceLink.log`, with PID and role on each
 line. Past 32 MiB the writer takes an exclusive lock, tries to clone the record to
 `diagnostics/FaceLink.previous.log` and truncates the open file. If the clone fails,
 the new record names the cause. A failed truncate fails the write. Body
 failures retain code, message and cause. Disconnect records precede cleanup.
+Within a display frame the face checks every epoch and sequence. It applies
+the latest counts between changes to queued notices, approvals, Inbox rows
+or the open question. Removals, full replacements and barriers end each run.
+The Inbox publishes settled changes and errors. It no longer sends the entire
+list to mark a read in progress. Panel freshness supplies visible progress.
 Frame receipts name epoch, sequence and barriers, and cancellation records name
 their target request. Observations name their demand with `slot=`. Failure
 details are credential-redacted.
@@ -93,6 +126,12 @@ Connectors call their checked owners directly; failures retain that operation's
 cause. Other panel receipts name their own failed endpoints, never another
 operation's mutable window status. A successful receipt is acknowledged.
 
+Chat settings still check Mac permissions. An unchanged local access reading
+can keep the current watch definitions. The Mac integration owner observes
+the catalog file and recomposes watch readiness when it changes, replacing a
+page-only redraw. An explicit Trust refresh reads the watches and current
+access together.
+
 Each Core presentation key has one producer task shared by its observation ids.
 The last `unobserve` cancels and joins that producer. New subscribers cannot join
 a producer still releasing its final reader. Platform observation setup is held
@@ -113,6 +152,11 @@ the owner's actual vnode-observation health, independently of act admission.
 The Mac renderer draws the controls and cards through `FaceView`. Each card
 retains its selected feed value; its event collection reads at most 256 rows
 per continuation, and expanding an event holds its shared document demand.
+Provider call rows show logical input and reported output. Turn cards show a
+subtotal for measured attempts in the current view and count attempts with
+missing, invalid, or unrepresentable usage. A subtotal outside the integer
+range is unavailable. Expanded call receipts retain the raw counters and
+cache-write breakdowns.
 Long evidence uses the shared TextKit reader rather than a row's text label.
 These demands read the held Inspector value and start no trace subscription.
 The renderer serializes selection, reverse rearm and closure through one held
@@ -257,7 +301,9 @@ cards retain the copied conversation. Sparkle's body updater sends its user-driv
 events to the requesting face, whose native driver returns operation-bound
 actions. The face checks connection and presentation ownership after suspended
 bundle lookup or payload decoding. Disconnect invalidates pending presentation.
-Mac readers resolve bookmarks through `ResourceGrant`. Attachment Open and Drag
+Each saved attachment gets a fresh bookmark on every successful read.
+Identical bookmark bytes and a matching file stamp give the same read-only
+grant ID. Mac readers resolve bookmarks through `ResourceGrant`. Attachment Open and Drag
 surface the same grant or recorded attachment-read failure. A failed drag returns
 the error to a drop destination that requests `public.file-url`.
 The Settings data-limits action opens the reference at the renderer bundle's

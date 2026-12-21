@@ -31,18 +31,31 @@ extension TurnEngine {
         run: ([String: JSONValue], String?) async throws -> JSONValue) async throws -> (JSONValue, Bool) {
         let stopFlag = cancelFlagPath ?? turn.cancelFlagPath
         var seen = Set<String>()
-        if tool == "app", let exact = try? JSONValue.object(asked).serialize(pretty: false) { seen.insert(exact) }
-        nonisolated(nonsending) func follow(_ result: JSONValue, isError: Bool, askedRead: Bool, called: JSONValue) async throws -> (JSONValue, Bool) {
-            guard !dispatchCancelSignalled(stopFlag), case .object(var fields) = result,
-                  fields["has_more"] != .bool(true),
+        func nextInput(_ result: JSONValue) -> [String: JSONValue]? {
+            guard case .object(let fields) = result, fields["has_more"] != .bool(true),
                   let next = fields["remedy"]?.objectValue?["next_call"]?.objectValue,
-                  next["tool"] == .string("app"), let input = next["input"]?.objectValue, input["preview"] != .bool(true),
+                  next["tool"] == .string("app"), let input = next["input"]?.objectValue, input["preview"] != .bool(true) else { return nil }
+            return input
+        }
+        nonisolated(nonsending) func follow(_ result: JSONValue, isError: Bool, original: Bool, called: JSONValue) async throws -> (JSONValue, Bool) {
+            let candidate = nextInput(result)
+            let askedRead: Bool
+            if original, candidate != nil {
+                if tool == "app", let exact = try? JSONValue.object(asked).serialize(pretty: false) { seen.insert(exact) }
+                askedRead = tool == "app"
+                    ? (try? await AppToolExecutor.doorStoreRead { try AppToolExecutor.doorReadOnly(asked, turn: turn) }) != nil
+                    : (try? PermissionLaw.toolClass(tool, input: asked, turn: turn)) == .read
+            } else { askedRead = true }
+            guard !dispatchCancelSignalled(stopFlag), let input = candidate, case .object(var fields) = result,
                   (try? await AppToolExecutor.doorStoreRead { try AppToolExecutor.doorReadOnly(input, turn: turn) }) != nil,
                   let exact = try? JSONValue.object(input).serialize(pretty: false), seen.insert(exact).inserted else { return (result, isError) }
             let read: JSONValue
-            if let earlier = (priorDispatches + (turn.execution?.toolRecords ?? [])).last(where: {
+            let records = priorDispatches + (turn.execution?.toolRecords ?? [])
+            if let at = records.lastIndex(where: {
                 $0.name == "app" && $0.input.filter { !$0.key.hasPrefix("__") } == input.filter { !$0.key.hasPrefix("__") }
-            }) {
+            }), ToolResult(records[at].result).outcome == .succeeded, ToolResult(result).effects == ToolFailureError.Effects.none,
+               records[(at + 1)...].allSatisfy({ ToolResult($0.result).effects == ToolFailureError.Effects.none }) {
+                let earlier = records[at]
                 var pointer = earlier.result.objectValue?.filter { ["status", "state", "reason", "effects", "dispatch_receipt_id", "dispatch_receipt_source"].contains($0.key) } ?? [:]
                 pointer["status"] = .string(ToolResult(earlier.result).outcome == .unknown
                     ? pointer["status"]?.stringValue ?? "outcome_unknown" : ToolResult(earlier.result).outcome.receipt.status)
@@ -57,7 +70,7 @@ extension TurnEngine {
                 turn.execution?.keepTools([.init(name: "app", input: input, ranCall: ("app", input), result: read)])
             }
             let followed = try await follow(read,
-                isError: !ChatToolOutcome.outputLooksSuccessful(read) && !ChatToolOutcome.isWaitingOnPerson(read), askedRead: true, called: .object(input))
+                isError: !ChatToolOutcome.outputLooksSuccessful(read) && !ChatToolOutcome.isWaitingOnPerson(read), original: false, called: .object(input))
             guard askedRead || fields["reason"] == .string("action_route"), fields["status"] == .string("refused"),
                   fields["effects"] == .string("none") else {
                 var remedy = fields["remedy"]?.objectValue ?? [:]
@@ -75,19 +88,18 @@ extension TurnEngine {
             resolved["resolved"] = input["action"] ?? .object(input)
             return (.object(resolved), followed.1)
         }
-        let askedRead = tool == "app"
-            ? (try? await AppToolExecutor.doorStoreRead { try AppToolExecutor.doorReadOnly(asked, turn: turn) }) != nil
-            : (try? PermissionLaw.toolClass(tool, input: asked, turn: turn)) == .read
-        return try await follow(result, isError: isError, askedRead: askedRead,
+        return try await follow(result, isError: isError, original: true,
             called: tool == "app" ? .object(asked) : .object(["tool": .string(tool), "input": .object(asked)]))
     }
 
     nonisolated static func repeatedReceipt(_ result: JSONValue, name: String, input: [String: JSONValue],
         priorDispatches: [TurnEngineResult.ToolDispatchRecord], appDoor: Bool) -> JSONValue {
-        let answer = receiptAnswer(result)
+        let script = name == "app" && input["script"]?.stringValue != nil
+        if script, ScriptObservations.reused(in: result) { return result }
+        let answer = receiptAnswer(result, script: script)
         let repeats = priorDispatches.filter {
             $0.name == name && $0.input == input
-                && receiptAnswer(appDoor ? ToolNameAliases.appCallPointers($0.result) : $0.result) == answer
+                && receiptAnswer(appDoor ? ToolNameAliases.appCallPointers($0.result) : $0.result, script: script) == answer
         }.count
         guard repeats > 0 else { return result }
         var fields = result.objectValue ?? ["result": result, "repeat_wrapped_value": .bool(true),
@@ -103,8 +115,9 @@ extension TurnEngine {
             "tool": .string(ChatSecretRedactor.redactText(tool)), "repeat": count]), turn: turn)
     }
 
-    nonisolated private static func receiptAnswer(_ result: JSONValue) -> JSONValue {
+    nonisolated private static func receiptAnswer(_ result: JSONValue, script: Bool) -> JSONValue {
         guard case .object(var fields) = result else { return result }
+        if script { fields["observations"] = nil }
         if fields["dispatch_receipt_source"] == .string("detail") {
             fields["dispatch_receipt_id"] = nil
             fields["dispatch_receipt_source"] = nil

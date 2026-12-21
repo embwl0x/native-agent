@@ -48,6 +48,7 @@ extension NativeCognitionRuntime {
         let parts = eligible.filter { interpretation.accepted($0) && row.partProgress[$0]?.settled != true }
         var saved = true
         var pending: Set<UInt64>? = nil
+        var heardVector: CognitiveSubstrate.HeardVector?
         for part in parts {
             let begun = row.partProgress[part]?.sequence != nil
             if Task.isCancelled { return false }
@@ -72,7 +73,8 @@ extension NativeCognitionRuntime {
                         surface: interpretation.surface, verdict: verdict)
                 }
                 let stamp = CognitiveFoldStamp(sequence: seq, pending: legacy ? nil : pending)
-                if await applyMomentFold(context, record: record, row: row, interpretation: interpretation, part: part, stamp: stamp) {
+                if await applyMomentFold(context, record: record, row: row, interpretation: interpretation, part: part, stamp: stamp,
+                                         heardVector: &heardVector) {
                     try await saveFoldParts([part], for: momentID, store: cognitiveStore)
                     pending?.remove(seq)
                 } else { saved = false }
@@ -89,7 +91,8 @@ extension NativeCognitionRuntime {
     }
 
     private func applyMomentFold(_ context: AfterTurnContext, record: CognitiveDeferredTurnRecord, row: CognitiveLivedMoment,
-                                 interpretation: AfterTurnInterpretation, part: AfterTurnPart, stamp: CognitiveFoldStamp) async -> Bool {
+                                 interpretation: AfterTurnInterpretation, part: AfterTurnPart, stamp: CognitiveFoldStamp,
+                                 heardVector: inout CognitiveSubstrate.HeardVector?) async -> Bool {
         let turn = row.input?.turn
         var appraisal = part == .affect ? interpretation.affect : nil
         if let quote = appraisal?.feeling?.quote {
@@ -101,11 +104,17 @@ extension NativeCognitionRuntime {
                 appraisal?.feeling = nil
             }
         }
+        let steering = turn.flatMap { turn in turn.carriedSources.map { $0 + (turn.elevatedSources ?? []) } }
         let mind = await substrate.foldTurn(
             context, record: record, incoming: turn?.asked, appraisal: appraisal,
             caring: part == .caring ? interpretation.caring : nil,
             cares: part == .cares ? interpretation.cares ?? [] : [],
-            appAuthored: interpretation.appAuthored, stamp: stamp, momentID: row.id)
+            appAuthored: interpretation.appAuthored, steering: steering, stamp: stamp, momentID: row.id)
+        if part == .affect, mind.saved { heardVector = mind.heard }
+        if part == .cares, mind.saved, context.careWakes.isEmpty, let heard = turn?.turnId, steering?.isEmpty == true {
+            do { try await substrate.touchOpenQuestions(heard: record.event, source: heard, epoch: context.mindEpoch, vector: heardVector) }
+            catch { return false }
+        }
         if part == .cares { await caresSourceChanged() }
         var reaction: SomaticSignal?
         if !mind.reaction.isEmpty {

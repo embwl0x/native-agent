@@ -284,7 +284,7 @@ extension DoctorRuntime {
                 id: "live.providers", title: "Providers and OAuth", status: "warn",
                 detail: "Provider registry is readable, but no provider currently has usable authentication.",
                 harm: "The agent has no authenticated provider to answer through.",
-                human_action: "Providers → Accounts → choose your provider → Add key or Sign in → protected connection card.",
+                human_action: "On the Mac, open Providers → Add a provider, or find your saved account in Accounts. Choose Add key or Sign in and finish protected entry.",
                 ask: .signIn
             )
         }

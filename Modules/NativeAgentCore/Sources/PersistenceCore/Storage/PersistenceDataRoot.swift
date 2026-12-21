@@ -4,7 +4,6 @@ import Darwin
 
 
 private let repoMarkerFiles: [String] = [
-    "persona/SOUL.template.md",
     "script/init_persona.sh",
     "Package.swift",
 ]
@@ -77,8 +76,8 @@ public func missingLaunchRoots(
     } else if let stamp,
               !isValidRepoRootDir(dataRoot.deletingLastPathComponent(), fileManager: fileManager) {
         missing.append("""
-            REPO_PATH names \(stamp.text), which is not a NativeAgent checkout (missing, or without Package.swift, script/init_persona.sh and \
-            persona/SOUL.template.md), so the app would start on \(dataRoot.path)
+            REPO_PATH names \(stamp.text), which is not a NativeAgent checkout (missing, or without Package.swift or script/init_persona.sh), \
+            so the app would start on \(dataRoot.path)
             """ + tail)
     } else if let stamp, !fileManager.fileExists(atPath: dataRoot.path) {
         missing.append("""
@@ -90,10 +89,6 @@ public func missingLaunchRoots(
             + (envDataRoot ? " (set by NATIVE_AGENT_DATA_ROOT)." : "."))
     }
 
-    let personaRoot = defaultPersonaRoot(dataRoot: dataRoot, fileManager: fileManager)
-    if !fileManager.fileExists(atPath: personaRoot.appendingPathComponent("SOUL.md").path) {
-        missing.append("SOUL.md is missing from \(personaRoot.path). The persona would start empty there.")
-    }
     return missing
 }
 
@@ -161,7 +156,7 @@ internal func isValidRepoRootDir(
 
 public func checkoutPersonaDestination(dataRoot: URL, fileManager: FileManager = .default) -> URL? {
     let checkout = dataRoot.deletingLastPathComponent()
-    guard repoMarkerFiles.filter({ !$0.hasPrefix("persona/") })
+    guard repoMarkerFiles
         .allSatisfy({ fileManager.fileExists(atPath: checkout.appendingPathComponent($0).path) }) else { return nil }
     return checkout.appendingPathComponent("persona", isDirectory: true)
 }

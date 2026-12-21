@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import NativeAgentShared
 import UniformTypeIdentifiers
-// Blueprint: | `ChatClipboardAndAttachmentSupport.swift` | Picker, paste and drop transfers held in the draft while the body validates them; capture and voice acts |
+// Blueprint: | `ChatClipboardAndAttachmentSupport.swift` | Picker, paste and drop transfers held in the draft while the body validates them; capture acts |
 
 extension FaceAttachment {
     var isPreparing: Bool { bytes == nil && resource == nil }
@@ -11,25 +11,6 @@ extension FaceAttachment {
 
 extension NativeAgentShared.ChatAttachmentTypeResolver {
     static let attachmentTypeIdentifiers = ["public.file-url", "public.image"]
-
-    @MainActor
-    static func beginDictation(
-        _ input: FaceVoiceInput, client: any FaceClient, draft: ChatComposerDraft, isCurrent: () -> Bool,
-        prepareDraft: (String, UInt64) -> Void, showToast: (String) -> Void
-    ) async -> Bool {
-        guard isCurrent() else { return false }
-        prepareDraft(draft.text, draft.manualEditRevision)
-        showToast("Checking microphone…")
-        do {
-            guard let started = try await input.start(client: client, session: draft.sessionId) else { return false }
-            guard isCurrent() else { input.discardListening(expected: started.operation); return false }
-            if started.phase == .listening { showToast("Listening") }
-            return started.phase == .listening
-        } catch {
-            if isCurrent() { showToast(error.localizedDescription) }
-            return false
-        }
-    }
 
     @MainActor
     static func sendScreenshot(
@@ -48,34 +29,6 @@ extension NativeAgentShared.ChatAttachmentTypeResolver {
             case .rejected(let message): showToast(message)
             }
         } catch { showToast(error.localizedDescription) }
-    }
-
-    @MainActor
-    static func finishDictation(
-        _ input: FaceVoiceInput, draft: ChatComposerDraft, revision: UInt64,
-        isCurrent: () -> Bool, base: () -> String, finished: () -> Void,
-        attach: (FaceAttachment) -> Void, showToast: (String) -> Void
-    ) async -> Bool {
-        do {
-            let result = try await input.finish()
-            guard isCurrent() else { return false }
-            defer { finished() }
-            guard draft.manualEditRevision == revision else { return true }
-            guard result.phase == .finished, let final = result.text,
-                  ChatTranscriptPresentation.hasVisibleText(final) else {
-                draft.edit(base())
-                showToast(result.phase == .cancelled ? "Dictation cancelled" : "No speech detected")
-                return result.phase != .cancelled
-            }
-            draft.edit(ChatAttachmentTypeResolver.voiceDraft(base: base(), transcript: final))
-            if let attachment = result.attachment { attach(attachment) }
-            return true
-        } catch {
-            if Task.isCancelled || error is CancellationError || (error as? WireFailure)?.code == "face_act_cancelled" { return false }
-            if isCurrent() { finished() }
-            showToast(error.localizedDescription)
-            return false
-        }
     }
 
     static func admittedAttachment(_ reply: FaceActReply, id: String, warning: (String) -> Void) throws -> FaceAttachment {

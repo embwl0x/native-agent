@@ -8,14 +8,60 @@ import SenseCore
 
 @MainActor
 extension AppModel: MacChatSessionSelectionPort {
-    func loadChatState() async {
-        installDefaultsBackedSettingsObserver()
-        await reloadChatState()
+    @discardableResult
+    func loadChatState() async -> String? {
+        if chatStartup == nil {
+            installDefaultsBackedSettingsObserver()
+            chatStartup = Task {
+                do {
+                    let selected = try await engine.restoreChatSelection {
+                        try await self.resolveChatSelection(startup: true)
+                    }
+                    activeChatSessionId = selected
+                    markChatSidebarLoadSucceeded()
+                    Task(priority: .utility) { await self.finishChatStartup() }
+                    return true
+                } catch {
+                    chatStartup = nil
+                    chatStateLoadFailed = true
+                    setFailureStatus(error, action: "load your chats")
+                    return false
+                }
+            }
+        }
+        guard await chatStartup?.value == true else { return nil }
+        let selected = engine.selectedConversationID
+        guard !selected.isEmpty else {
+            chatStartup = nil
+            statusText = "The selected conversation is no longer available."
+            return nil
+        }
+        return selected
     }
 
-    @MainActor
+    private func finishChatStartup() async {
+        do { _ = try await engine.transcripts.readSessionIndex() }
+        catch { setFailureStatus(error, action: "refresh the conversation list") }
+        await settleChatIndex()
+    }
+
     func reloadChatState() async {
-        await engine.transcripts.sessionTransactions.load { await performLoadChatState() }
+        await engine.transcripts.sessionTransactions.load {
+            do {
+                let generation = chatSelectionGeneration
+                let selected = try await resolveChatSelection(startup: false)
+                guard generation == chatSelectionGeneration else { return }
+                activeChatSessionId = selected
+                await settleChatIndex()
+                guard generation == chatSelectionGeneration, activeChatSessionId == selected else { return }
+                try await engine.transcripts.refreshMessages(sessionId: selected)
+                guard activeChatSessionId == selected else { return }
+                markChatSidebarLoadSucceeded()
+            } catch {
+                chatStateLoadFailed = true
+                setFailureStatus(error, action: "load your chats")
+            }
+        }
     }
 
     @MainActor
@@ -79,66 +125,41 @@ extension AppModel: MacChatSessionSelectionPort {
         await selectChatSession(resolved.session, userInitiated: false)
     }
 
-
-    @MainActor
-    private func performLoadChatState() async {
-        let selectionGenerationAtStart = chatSelectionGeneration
-        let remembered = activeChatSessionId
-        let firstRead: Task<Void, Never>? = remembered.isEmpty ? nil : Task { [engine] in
-            _ = try? await engine.transcripts.refreshMessages(sessionId: remembered)
-        }
+    private func resolveChatSelection(startup: Bool) async throws -> String {
+        let generation = chatSelectionGeneration
         if engine.doctor.health?.reachable != true {
             Task { [engine] in await engine.doctor.refreshHealth() }
         }
-        do {
-            _ = try? await engine.trust.load()
-            let transactions = engine.transcripts.sessionTransactions
-            let index = await transactions.indexRead.read({
-                do { return Result<[ChatSession], Error>.success(try await engine.transcripts.list()) }
-                catch { return .failure(error) }
-            }, publish: { result in
-                switch result {
-                case .success(let rows): engine.transcripts.publishSessionIndexRead(rows)
-                case .failure(let error): engine.transcripts.publishSessionIndexFailure(error)
-                }
-            })
-            _ = try index.get()
-            guard chatSelectionGeneration == selectionGenerationAtStart else { return }
-            let currentIsLive = engine.transcripts.sessions.contains { $0.id == activeChatSessionId && $0.archived != true }
-            if !MacChatSelectionIntent.userChoseThisLaunch || !currentIsLive {
-                let reconciled = try await transactions.reconcileStartupSession(
-                    store: engine.transcripts, anchorSessionId: engine.transcripts.conversationAnchor?.sessionId,
-                    currentSelection: activeChatSessionId.isEmpty
-                        ? UserDefaults.standard.string(forKey: "activeChatSessionId") : activeChatSessionId)
-                if reconciled.created {
-                    NativeAgentEngine.liveDeviceSync.engine.requestChatSnapshotPublication(includeTranscripts: false)
-                }
-                guard chatSelectionGeneration == selectionGenerationAtStart else { return }
-                activeChatSessionId = reconciled.session.id
-            }
-            let indexSnapshot = engine.transcripts.sessions
-            let knownSessionIds = Set(engine.transcripts.sessions.map(\.id))
-            await repairChatTurnLifecyclesIfNeeded(
-                knownSessionIds: knownSessionIds
-            ) { identity in
-                await self.readCanonicalChatTurnTerminalProof(identity: identity)
-            }
-            guard chatSelectionGeneration == selectionGenerationAtStart else { return }
-            if engine.transcripts.sessions == indexSnapshot {
-                await pruneStaleSessionChatState(knownSessionIds: knownSessionIds)
-            }
-            let targetSessionId = activeChatSessionId
-            if targetSessionId == remembered { await firstRead?.value }
-            try await engine.transcripts.refreshMessages(sessionId: targetSessionId)
-            guard activeChatSessionId == targetSessionId else { return }
-            markChatSidebarLoadSucceeded()
-        } catch {
-            chatStateLoadFailed = true
-            setFailureStatus(error, action: "load your chats")
+        _ = try? await engine.trust.load()
+        let transcripts = engine.transcripts
+        _ = try await transcripts.readSessionIndex(identitiesOnly: startup)
+        let current = startup ? engine.selectedConversationID : ""
+        let remembered = current.isEmpty ? activeChatSessionId : current
+        if generation != chatSelectionGeneration { return activeChatSessionId }
+        if (!current.isEmpty || MacChatSelectionIntent.userChoseThisLaunch),
+           transcripts.sessions.contains(where: { $0.id == remembered && $0.archived != true }) {
+            return remembered
         }
+        let reconciled = try await transcripts.sessionTransactions.reconcileStartupSession(
+            store: transcripts, anchorSessionId: transcripts.conversationAnchor?.sessionId,
+            currentSelection: remembered.isEmpty ? UserDefaults.standard.string(forKey: "activeChatSessionId") : remembered,
+            enforcingRetention: !startup)
+        if reconciled.created {
+            NativeAgentEngine.liveDeviceSync.engine.requestChatSnapshotPublication(includeTranscripts: false)
+        }
+        return generation == chatSelectionGeneration ? reconciled.session.id : activeChatSessionId
     }
 
-
+    private func settleChatIndex() async {
+        let generation = chatSelectionGeneration
+        let index = engine.transcripts.sessions
+        let knownSessionIds = Set(index.map(\.id))
+        await repairChatTurnLifecyclesIfNeeded(knownSessionIds: knownSessionIds) { identity in
+            await self.readCanonicalChatTurnTerminalProof(identity: identity)
+        }
+        guard generation == chatSelectionGeneration, engine.transcripts.sessions == index else { return }
+        await pruneStaleSessionChatState(knownSessionIds: knownSessionIds)
+    }
 
     func selectChatSession(_ session: ChatSession) async {
         await selectChatSession(session, userInitiated: true)

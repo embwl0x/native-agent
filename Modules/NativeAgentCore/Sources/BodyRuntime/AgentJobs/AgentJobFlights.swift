@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `AgentJobFlights.swift` | Live job tasks, runner cancellation ownership, the waits held on a job's flight landing, and an ended line reopened only when nothing flies it. |
+// Blueprint: | `AgentJobFlights.swift` | Live tasks, cancellation, scoped Codex observations and pickup deadlines, waiters and exclusive reopening. |
 
 actor AgentJobFlights {
     static let shared = AgentJobFlights()
@@ -8,7 +8,13 @@ actor AgentJobFlights {
         let id: String
     }
 
-    private var flights: [Key: (runner: (any JobRunner)?, task: Task<Void, Never>)] = [:]
+    private struct Flight {
+        let runner: (any JobRunner)?
+        let task: Task<Void, Never>
+        var observation: (source: CodexSessions.Source, refresh: @Sendable () -> Void)?
+        var pickupBy: Date?
+    }
+    private var flights: [Key: Flight] = [:]
     private var waits: [UUID: (keys: Set<Key>, landed: AsyncStream<String>.Continuation)] = [:]
 
     enum Reopening: Sendable { case flew, flying, refused }
@@ -27,14 +33,47 @@ actor AgentJobFlights {
     }
 
     private func launch(_ key: Key, runner: (any JobRunner)?, _ body: @escaping @Sendable () async -> Void) {
-        flights[key] = (runner, Task.detached(priority: .utility) {
+        flights[key] = Flight(runner: runner, task: Task.detached(priority: .utility) {
             await body()
             await self.land(key)
         })
     }
 
     func take(_ id: String, dataRoot: URL) -> (runner: (any JobRunner)?, task: Task<Void, Never>)? {
-        flights.removeValue(forKey: Key(root: dataRoot.standardizedFileURL, id: id))
+        guard let flight = flights.removeValue(forKey: Key(root: dataRoot.standardizedFileURL, id: id)) else { return nil }
+        return (flight.runner, flight.task)
+    }
+
+    func observeCodex(_ id: String, source: CodexSessions.Source, pickupBy: Date?, refresh: @escaping @Sendable () -> Void) {
+        let key = Key(root: source.root.standardizedFileURL, id: id)
+        guard flights[key] != nil, !Task.isCancelled else { return }
+        flights[key]?.observation = (source, refresh)
+        flights[key]?.pickupBy = pickupBy
+        if pickupBy != nil { DelegationOutcomeLoop.WorkRemaining(root: source.root).post() }
+    }
+
+    func refreshCodex(_ id: String, source: CodexSessions.Source) {
+        guard let watch = flights[Key(root: source.root.standardizedFileURL, id: id)]?.observation,
+              watch.source == source else { return }
+        watch.refresh()
+    }
+
+    func pickedUp(_ id: String, root: URL) {
+        flights[Key(root: root.standardizedFileURL, id: id)]?.pickupBy = nil
+    }
+
+    func nextPickup(in root: URL) -> Date? {
+        let path = root.standardizedFileURL
+        return flights.compactMap { $0.key.root == path ? $0.value.pickupBy : nil }.min()
+    }
+
+    func checkPickups(in root: URL, now: Date) {
+        let path = root.standardizedFileURL
+        for (key, flight) in flights where key.root == path {
+            guard let due = flight.pickupBy, due <= now else { continue }
+            flights[key]?.pickupBy = nil
+            flight.observation?.refresh()
+        }
     }
 
     func listen(_ wait: UUID, to ids: [String], dataRoot: URL, landed: AsyncStream<String>.Continuation) -> [String] {

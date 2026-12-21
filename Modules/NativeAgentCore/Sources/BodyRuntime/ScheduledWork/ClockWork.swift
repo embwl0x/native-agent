@@ -8,7 +8,6 @@ import DeskCore
 
 public struct ClockWork: Sendable {
     struct DreamDiarySnippet: Sendable {
-        let path: String
         let title: String
         let summary: String
     }
@@ -36,12 +35,11 @@ public struct ClockWork: Sendable {
             throw PersistenceCoreError.ioFailure("The dream result has no entry date; its presentation remains owed.")
         }
         let entriesForToday: [DreamDiarySnippet]
-        do { entriesForToday = try Self.dreamEntriesForToday(dataRoot: root, dateKey: dateKey, written: entries) }
+        do { entriesForToday = try await Self.dreamEntriesForToday(dataRoot: root, dateKey: dateKey, written: entries) }
         catch {
             entriesForToday = []
             errors.append("The dream result is retained, but its diary presentation is unavailable: \(error.localizedDescription)")
         }
-        let paths = entriesForToday.map { $0.path }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         let agentName = NotificationDefaults.agentDisplayName(dataRoot: root)
         let title = failedWithoutEntry ? "\(agentName) dream needs repair" : "\(agentName) dreamed"
         let message = Self.dreamInboxMessage(entriesWritten: entries, sessionsProcessed: sessions, errors: errors, entries: entriesForToday)
@@ -49,7 +47,7 @@ public struct ClockWork: Sendable {
         let itemId = "dream-cycle-\(dateKey)-\(UUID().uuidString.lowercased())"
         let delivery = try await tell(Matter(id: itemId, form: failedWithoutEntry ? .wentWrong : .done,
             from: "dream_cycle", title: title, summary: String(message.prefix(500)), words: message,
-            symbol: "moon.stars.fill", badge: "DREAM", artifacts: paths.map { .init(source: Matter.files, id: $0) }))
+            symbol: "moon.stars.fill", badge: "DREAM", open: entriesForToday.isEmpty ? nil : "page:dreams/" + dateKey))
         var receipt: [String: JSONValue] = [
             "inboxItemId": .string(itemId), "delivery": delivery
         ]

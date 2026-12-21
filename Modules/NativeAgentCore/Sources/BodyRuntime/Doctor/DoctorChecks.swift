@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `DoctorChecks.swift` | Ordered Doctor inventory; StorageCheck-first setup; concurrent readings and scoped repair |
+// Blueprint: | `DoctorChecks.swift` | Run storage first and identity after transcript integrity, preserving inventory order across concurrent checks |
 
 public protocol DoctorCheck: Sendable {
     var id: String { get }
@@ -12,6 +12,14 @@ public protocol RepairingDoctorCheck: DoctorCheck {
     func run(repair: Bool) async -> CheckResult
 }
 
+public protocol TurnEvidenceDoctorCheck: DoctorCheck {
+    func run(fresh: Bool) async -> CheckResult
+}
+
+public extension TurnEvidenceDoctorCheck {
+    func run() async -> CheckResult { await run(fresh: false) }
+}
+
 public extension RepairingDoctorCheck {
     func run() async -> CheckResult {
         await run(repair: false)
@@ -20,6 +28,7 @@ public extension RepairingDoctorCheck {
 
 public actor DoctorChecks: Sendable {
     private let checks: [DoctorCheck]
+    private let freshMeasurement: Bool
 
     public static let defaultChecks: [DoctorCheck] = checks()
 
@@ -45,28 +54,47 @@ public actor DoctorChecks: Sendable {
         ]
     }
 
-    public init(checks: [DoctorCheck] = DoctorChecks.defaultChecks) {
+    public init(checks: [DoctorCheck] = DoctorChecks.defaultChecks, freshMeasurement: Bool = false) {
         self.checks = checks
+        self.freshMeasurement = freshMeasurement
     }
 
-    public func runAll() async -> [CheckResult] {
+    public func runAll() async -> [CheckResult] { await run(onlyTurnEvidence: false) }
+
+    func run(onlyTurnEvidence: Bool) async -> [CheckResult] {
+        let fresh = onlyTurnEvidence || freshMeasurement
         var sequentialResults: [(Int, CheckResult)] = []
         var concurrentChecks: [(Int, any DoctorCheck)] = []
+        var integrity: (Int, ChatMessagesIntegrityCheck)?
+        var identity: (Int, SessionIdentityCheck)?
         for (index, check) in checks.enumerated() {
+            if onlyTurnEvidence && !(check is any TurnEvidenceDoctorCheck) { continue }
             if check is StorageCheck {
                 sequentialResults.append((index, await check.run()))
             } else {
+                if integrity == nil, let logs = check as? ChatMessagesIntegrityCheck { integrity = (index, logs) }
+                if identity == nil, let sessions = check as? SessionIdentityCheck { identity = (index, sessions) }
                 concurrentChecks.append((index, check))
             }
         }
         let ordered = await withTaskGroup(of: (Int, CheckResult).self) { group in
+            let paired = integrity != nil && identity != nil && integrity?.1.root == identity?.1.root
             for (index, check) in concurrentChecks {
+                if paired && (index == integrity?.0 || index == identity?.0) { continue }
                 group.addTask {
+                    if fresh, let turn = check as? any TurnEvidenceDoctorCheck {
+                        return (index, await turn.run(fresh: true))
+                    }
                     return (index, await check.run())
                 }
             }
             var collected = sequentialResults
             collected.reserveCapacity(checks.count)
+            if paired, let (logsIndex, logs) = integrity, let (sessionsIndex, sessions) = identity {
+                let scan = await logs.scan()
+                collected.append((logsIndex, scan.result))
+                collected.append((sessionsIndex, await sessions.run(checked: scan.checked, paired: true)))
+            }
             for await item in group { collected.append(item) }
             return collected
         }
@@ -86,16 +114,6 @@ public actor DoctorChecks: Sendable {
 
 public func makeDoctorChecks(root: URL? = nil, freshMeasurement: Bool = false) -> DoctorChecks {
     let root = root == defaultDataRoot() ? nil : root
-    var checks = root.map { DoctorChecks.checks(root: $0) } ?? DoctorChecks.defaultChecks
-    if freshMeasurement {
-        checks = checks.map { check in
-            switch check.id {
-            case "prompt_prefix_health": PromptPrefixHealthCheck(root: root ?? defaultDataRoot(), cacheTTL: 0)
-            case "subconscious_vitals": SubconsciousVitalsCheck(root: root ?? defaultDataRoot(), cacheTTL: 0)
-            case "model.shims": ModelCompensationsCheck(root: root ?? defaultDataRoot(), cacheTTL: 0)
-            default: check
-            }
-        }
-    }
-    return DoctorChecks(checks: checks)
+    let checks = root.map { DoctorChecks.checks(root: $0) } ?? DoctorChecks.defaultChecks
+    return DoctorChecks(checks: checks, freshMeasurement: freshMeasurement)
 }

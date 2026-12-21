@@ -5,7 +5,7 @@ import NativeAgentShared
 import ProviderRouting
 import SenseCore
 import PersistenceCore
-// Blueprint: | `MindMemoryJudgment+Recall.swift` | Score paged recall relevance and cache the checked judgments |
+// Blueprint: | `MindMemoryJudgment+Recall.swift` | Pack compact recall windows into one judgment, page longer evidence and cache checked relevance |
 
 extension MindMemoryJudgment {
     struct RecallRoute: Sendable, Equatable {
@@ -60,7 +60,7 @@ extension MindMemoryJudgment {
         let started = ProcessInfo.processInfo.systemUptime
         let candidates = topK.map { requested in
             let limit = MemoryRecallScoring.relevanceCandidateLimit(topK: requested, count: candidates.count)
-            return Array(candidates.prefix(limit))
+            return limit == candidates.count ? candidates : Array(candidates.prefix(limit))
         } ?? candidates
         let route: RecallRoute
         switch await recallJudgmentRoute() {
@@ -241,13 +241,29 @@ extension MindMemoryJudgment {
         case failed(AfterTurnMemoryFailure.Reason)
     }
 
+    private static func fitsRecallTail(_ tail: ArraySlice<MemoryManagerExistingMemory>, in bytes: Int) -> Bool {
+        let rowOverhead = #",{"content":"","id":"99","memory_id":""}"#.utf8.count
+        let maxEscapeBytes = #"\u0000"#.utf8.count
+        var remaining = bytes
+        for item in tail {
+            let content = item.content.utf8.count
+            guard content <= memoryRecallContentCap else { return false }
+            remaining -= rowOverhead + (content + item.id.utf8.count) * maxEscapeBytes
+            if remaining < 0 { return false }
+        }
+        return true
+    }
+
     private func prepareRecallBatch(query: String, candidates: [MemoryManagerExistingMemory], topK: Int?, envelopeBytes: Int,
                                     pageLimit: Int, route: RecallRoute, scope: RecallCacheScope?, progress: RecallJudgmentProgress) async
         -> RecallBatchPreparation {
         let payloadByteCap = route.payloadByteCap
         var batch: [RecallPage] = []
         var batchBytes = envelopeBytes
-        while batch.count < pageLimit, !progress.enough(topK: topK, candidates: candidates) {
+        var limit = pageLimit
+        var compactPair = progress.next == 0 && progress.pageStart == nil
+            && candidates.count <= 100 && candidates.count <= 2 * pageLimit
+        while batch.count < limit, !progress.enough(topK: topK, candidates: candidates) {
             if let page = progress.pendingPage {
                 if progress.admitted.contains(page.id) {
                     progress.uncheckedCounts[page.id, default: 0] -= 1
@@ -262,6 +278,10 @@ extension MindMemoryJudgment {
                 batchBytes += rowBytes
                 batch.append(page)
                 progress.pendingPage = nil
+                if compactPair, batch.count == pageLimit, progress.next < candidates.count,
+                   Self.fitsRecallTail(candidates[progress.next...], in: payloadByteCap - batchBytes) {
+                    limit += candidates.count - progress.next
+                }
                 continue
             }
             guard progress.next < candidates.count else { break }
@@ -307,6 +327,7 @@ extension MindMemoryJudgment {
                 progress.next += 1
                 progress.pageStart = nil
             } else {
+                compactPair = false
                 progress.pageStart = scalars.index(end, offsetBy: -min(200, length / 2))
             }
             progress.metrics.pagingMilliseconds += (ProcessInfo.processInfo.systemUptime - pagingStarted) * 1_000

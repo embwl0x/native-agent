@@ -2,16 +2,43 @@ import Foundation
 import GRDB
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MemoryStorage+Curation.swift` | Paged memory curation, filtering and status counts |
+// Blueprint: | `MemoryStorage+Curation.swift` | Paged memory curation, standing candidates, filtering and status counts |
 
 extension MemoryStorage {
-    func listMemoryRecords(kind: String?) async throws -> [MemoryRecord] {
+    private static let missingRoots = "coalesce(json_array_length(metadata_json, '$.\(MemoryRoot.key)'), 0) = 0"
+
+    func listMemoryRecords(kind: String?, standingOnly: Bool = false) async throws -> [MemoryRecord] {
         try await dbPool.read { db in
-            try Row.fetchAll(db, sql: "SELECT \(Self.memoryProjectionColumns) FROM memories ORDER BY created_at DESC").compactMap { row in
+            let selection = standingOnly ? """
+                WHERE CASE WHEN json_valid(metadata_json) THEN
+                    \(Self.missingRoots)
+                    OR (status = 'active' AND (json_type(metadata_json, '$.pinned') = 'true'
+                                          OR json_extract(metadata_json, '$.kind') = 'correction'))
+                ELSE 1 END
+                """ : ""
+            return try Row.fetchAll(db, sql: """
+                SELECT \(Self.memoryProjectionColumns) FROM memories \(selection) ORDER BY created_at DESC
+                """).compactMap { row in
                 let memory = try Self.decodeMemoryProjection(row)
                 guard MemoryLifecycle.isRecallEligible(memory.lifecycle),
                       kind == nil || MemoryRecallScoring.kind(of: memory.metadata) == kind else { return nil }
                 return MemoryRecord(stored: memory)
+            }
+        }
+    }
+
+    package func activeMemoryDueDates() async throws -> [Date] {
+        try await dbPool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT \(Self.memoryProjectionColumns) FROM memories
+                WHERE status = 'active' AND CASE WHEN json_valid(metadata_json) THEN
+                    \(Self.missingRoots) OR json_type(metadata_json, '$.\(MemoryDueDateStamp.dueAtKey)') IS NOT NULL
+                ELSE 1 END
+                ORDER BY created_at DESC
+                """).compactMap { row in
+                let memory = try Self.decodeMemoryProjection(row)
+                guard MemoryLifecycle.isRecallEligible(memory.lifecycle) else { return nil }
+                return MemoryDueDateStamp.dueAt(in: memory.metadata)
             }
         }
     }

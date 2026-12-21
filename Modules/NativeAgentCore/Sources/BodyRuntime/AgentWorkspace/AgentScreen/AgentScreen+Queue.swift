@@ -25,8 +25,22 @@ extension AgentScreen {
             if let card = try await queueCard(id, dataRoot: dataRoot), card.completed { completed.insert(id) }
         }
         let presence = PersonPresence.read(dataRoot: dataRoot, now: now).transition
-        return MyQueue.Context(now: now, completedCards: completed,
-                               occurrence: { step, now in IntentionClock.occurrence(step, at: now) }, presence: { presence })
+        var context = MyQueue.Context(now: now, completedCards: completed,
+                                     occurrence: { step, now in IntentionClock.occurrence(step, at: now) }, presence: { presence })
+        let subjects = items.compactMap { item -> String? in
+            guard MyQueue.carries(item) else { return nil }
+            switch item.nextMove {
+            case .agent, .event(.review), .event(.moment(.quiet)), .event(.moment(.at)): return "queue:" + item.handle
+            default: return nil
+            }
+        }
+        for item in items where item.isPursuit {
+            if let decision = MyQueue.PursuitReturn(item, in: items), try decision.pending(dataRoot: dataRoot) {
+                context.pursuitReturns[item.handle] = decision
+            }
+        }
+        context.latestOccurrences = try await ExperienceStore.at(dataRoot).latestMomentOccurrences(subjects: subjects)
+        return context
     }
 
     package struct QueueCard: Sendable {

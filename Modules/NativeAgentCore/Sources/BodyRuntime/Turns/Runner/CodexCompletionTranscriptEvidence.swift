@@ -94,6 +94,7 @@ public enum CodexCompletionTranscriptEvidence {
     public struct SavedTurnInput: Sendable {
         public let runId: String
         public let content: String
+        public let attribution: MessageAttribution?
         public let awaitingConsumption: Bool
         public let attachments: Result<[MultimodalAttachment], any Error>
     }
@@ -105,7 +106,8 @@ public enum CodexCompletionTranscriptEvidence {
                   case .string(let run)? = fields["runId"] else { return nil }
             let metadata: [String: JSONValue] = if case .object(let value)? = fields["metadata"] { value } else { [:] }
             let awaiting = metadata["awaitingConsumption"] == .bool(true)
-            return SavedTurnInput(runId: run, content: message.content, awaitingConsumption: awaiting,
+            return SavedTurnInput(runId: run, content: message.content, attribution: .recorded(in: metadata),
+                                  awaitingConsumption: awaiting,
                                   attachments: awaiting ? Result { try savedAttachments(metadata["attachments"]) } : .success([]))
         }
     }

@@ -69,6 +69,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var changeContinuations: [UUID: AsyncStream<NativeCognitionRuntimeChange>.Continuation] = [:]
 
     var pursuitCandidates: [DeskItem] = []
+    var pursuitBaselined = false
     var pursuitCarriedContext: MyQueue.Context?
     var causalReplays: Set<String> = []
     let pursuitRead = LatestRead()
@@ -394,14 +395,14 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         publishRuntimeChange(reason: "experiment:ablation")
     }
 
-    @discardableResult
-    public func pinTopConcern(text: String? = nil, care: String? = nil, seat: StudioCanonTurnProvenance) async throws -> String? {
-        guard seat.isComplete else { return nil }
+    public func moveOwnCare(named: String?, attended: UUID?, question: String?, answered: String?,
+                            stance: String?, because: String?, rest: Bool, source: String) async throws -> CognitiveCare? {
         await bootstrap()
-        guard let concern = try await substrate.pinConcern(text, in: care, source: "turn:\(seat.surface)/\(seat.turnID)") else { return nil }
-        scheduleDirtyMicrocycle(reason: "concern_pinned")
-        publishRuntimeChange(reason: "care:pinned")
-        return concern
+        guard let care = try await substrate.moveOwnCare(named: named, attended: attended, question: question, answered: answered,
+            stance: stance, because: because, rest: rest, source: source) else { return nil }
+        scheduleDirtyMicrocycle(reason: "care_moved")
+        publishRuntimeChange(reason: "care:moved")
+        return care
     }
 
     public var liveTurnInFlight: Bool {

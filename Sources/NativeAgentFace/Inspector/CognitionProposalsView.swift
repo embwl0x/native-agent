@@ -13,10 +13,10 @@ struct CognitionProposalsView: View {
                 if let reading {
                     Text("These come from my dreams and REM review, and are read-only here.")
                         .font(ShellType.label)
-                        .foregroundStyle(NativeAgentShell.secondary)
+                        .foregroundStyle(ShellInk.quiet)
                     ForEach(reading.proposals) { row in FaceDocumentContent(row: row) }
                 }
-            }.padding(NativeAgentSpacing.xl)
+            }.padding(NativeAgentSpacing.lg)
         }
         .navigationTitle("Growth proposals")
         .faceObservation(.key(.cognition))

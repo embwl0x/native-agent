@@ -192,8 +192,9 @@ public actor LoopScheduler {
         await flushLoopState()
     }
 
-    public func allLoopStates() async -> [LoopState] {
-        states.values.map(withDurableCompletion).sorted { $0.loopId < $1.loopId }
+    public func allLoopStates(only id: String? = nil) async -> [LoopState] {
+        if let id { return states[id].map { [withDurableCompletion($0)] } ?? [] }
+        return states.values.map(withDurableCompletion).sorted { $0.loopId < $1.loopId }
     }
 
     private func withDurableCompletion(_ state: LoopState) -> LoopState {

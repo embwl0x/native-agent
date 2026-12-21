@@ -2,10 +2,10 @@ import AppKit
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `AgentMarkAlive.swift` | `AgentMarkAlive`: the agent's one living mark, the same everywhere it appears; eases between states and draws only while it moves and its window shows |
+// Blueprint: | `AgentMarkAlive.swift` | `AgentMarkAlive`: the agent's one living mark, the same everywhere it appears; eases between states and draws only while it moves and its window shows; `AgentMarkWindowWatch` reports a view's `WindowPresence` (window ordered in, and seen: ordered in and not occluded) |
 
 struct AgentMarkAlive: View {
-    private let fixed: AgentMarkState?
+    private let fixed: AgentActivity.Kind?
     private let session: String?
     private let animates: Bool
     @Environment(AppModel.self) private var appModel
@@ -16,7 +16,7 @@ struct AgentMarkAlive: View {
     @State private var settled: AgentMarkUniforms?
     @State private var visible = false
 
-    init(state: AgentMarkState, animates: Bool = true) {
+    init(state: AgentActivity.Kind, animates: Bool = true) {
         fixed = state
         session = nil
         self.animates = animates
@@ -29,10 +29,20 @@ struct AgentMarkAlive: View {
     }
 
     var body: some View {
-        let state = fixed ?? appModel.agentMarkState(for: session ?? appModel.activeChatSessionId)
-        let target = state.uniforms
+        if let fixed {
+            mark(fixed)
+        } else {
+            let activity = appModel.agentActivity(for: session ?? appModel.activeChatSessionId)
+            TimelineView(activity.schedule) { context in
+                mark(activity.kind(at: context.date))
+            }
+        }
+    }
+
+    private func mark(_ state: AgentActivity.Kind) -> some View {
+        let target = AgentMarkUniforms(state)
         let ink = self.ink
-        Group {
+        return Group {
             if reduceMotion {
                 Canvas { context, size in
                     AgentMarkField.draw(target, AgentMarkField.Phases(), ink, in: &context, size: size)
@@ -42,8 +52,10 @@ struct AgentMarkAlive: View {
             } else {
                 TimelineView(.animation(minimumInterval: AgentMarkField.frameInterval, paused: !animates || !visible || settled == target)) { timeline in
                     let frame = clock.advance(to: timeline.date, toward: target)
-                    Canvas { context, size in
-                        AgentMarkField.draw(frame.uniforms, frame.phases, ink, in: &context, size: size)
+                    let uniforms = frame.uniforms
+                    let phases = frame.phases
+                    Canvas(rendersAsynchronously: true) { @Sendable context, size in
+                        AgentMarkField.draw(uniforms, phases, ink, in: &context, size: size)
                     }
                     .onChange(of: target.isStill && frame.uniforms == target, initial: true) { _, rested in
                         settled = rested ? target : nil
@@ -52,7 +64,7 @@ struct AgentMarkAlive: View {
             }
         }
         .animation(reduceMotion ? NativeAgentMotion.crossfade : nil, value: state)
-        .background { AgentMarkWindowWatch { visible = $0 } }
+        .background { AgentMarkWindowWatch { visible = $0.seen } }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -88,18 +100,23 @@ private final class AgentMarkClock {
     }
 }
 
-private struct AgentMarkWindowWatch: NSViewRepresentable {
-    let changed: (Bool) -> Void
+struct WindowPresence: Equatable {
+    var ordered = false
+    var seen = false
+}
+
+struct AgentMarkWindowWatch: NSViewRepresentable {
+    let changed: (WindowPresence) -> Void
 
     func makeNSView(context: Context) -> Watch { Watch(changed: changed) }
     func updateNSView(_ view: Watch, context: Context) { view.changed = changed }
     static func dismantleNSView(_ view: Watch, coordinator: ()) { view.stop() }
 
     final class Watch: NSView {
-        var changed: (Bool) -> Void
+        var changed: (WindowPresence) -> Void
         private var observer: NSObjectProtocol?
 
-        init(changed: @escaping (Bool) -> Void) {
+        init(changed: @escaping (WindowPresence) -> Void) {
             self.changed = changed
             super.init(frame: .zero)
         }
@@ -127,7 +144,8 @@ private struct AgentMarkWindowWatch: NSViewRepresentable {
         }
 
         private func report() {
-            changed(window?.isVisible == true && window?.occlusionState.contains(.visible) == true)
+            let ordered = window?.isVisible == true
+            changed(WindowPresence(ordered: ordered, seen: ordered && window?.occlusionState.contains(.visible) == true))
         }
     }
 }

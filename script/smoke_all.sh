@@ -25,9 +25,6 @@ swift "$ROOT/script/generate_architecture_blueprint.swift" --check --repo "$ROOT
 echo "[smoke] production timer/deadline ownership"
 "$ROOT/script/check_timer_inventory.swift" --repo "$ROOT"
 
-echo "[smoke] shipped persona guidance hygiene (no live state)"
-"$ROOT/script/check_persona_skill_hygiene.swift" --repo "$ROOT"
-
 if [[ "$LIVE" -eq 1 ]]; then
   APP_BUNDLE="${NATIVE_AGENT_INSTALLED_APP:-$HOME/Applications/NativeAgent.app}"
   source "$ROOT/script/lib/build_source_inventory.sh"

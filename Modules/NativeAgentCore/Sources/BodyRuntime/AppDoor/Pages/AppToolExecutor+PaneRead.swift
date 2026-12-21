@@ -3,7 +3,7 @@ import MacNerves
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AppToolExecutor+PaneRead.swift` | pane.read: what each view in the agent's pane holds now: a source that failed to load or play, said as the window holds it, and for each live page what it shows now as the window process holds it (the address it is on after the user's clicks, its title and the text in its viewport, from one snapshot of the page the pane was admitted with), or why it could not be read (refused, not seen, an earlier source still in the window, failed); every field and the words built from the same values through the redactor browser.read_text uses, an address's user and password dropped; marked as web content; with no window, nothing to read |
+// Blueprint: | `AppToolExecutor+PaneRead.swift` | pane.read: the pane's declaration as a value (what pane.show last accepted, with its revision; a closed one kept until closed, or one not back since launch, from its ask, said so; no declaration needs a window) and what each view in the agent's pane holds now: a source that failed to load or play, said as the window holds it, and for each live page what it shows now as the window process holds it (the address it is on after the user's clicks, its title and the text in its viewport, from one snapshot of the page the pane was admitted with), or why it could not be read (refused, not seen, an earlier source still in the window, failed); every field and the words built from the same values through the redactor browser.read_text uses, an address's user and password dropped; marked as web content; with no window, the views are said unread beside the declaration |
 
 extension AppToolExecutor {
     @MainActor
@@ -13,12 +13,39 @@ extension AppToolExecutor {
         let session = given.isEmpty ? turn.session ?? "" : given
         let id = JSONValue.trimmedStringOrEmpty(input["id"])
         var fields: [String: JSONValue] = ["target": .string("pane"), "verb": .string("read"), "effects": .string("none")]
-        let pane: ConversationPanes.Pane
-        do { pane = try await engine.panes.pick(session, id) } catch {
+        let declared: ConversationPanes.Declared
+        do { declared = try await engine.panes.declared(session: session, id: id) } catch {
             let refusal = ConversationPanes.refusal(error)
-            return Self.interactionFailure(refusal.failure.code, refusal.failure.message, extra: fields)
+            let message = refusal.failure.code == "no_pane" && !id.isEmpty
+                ? refusal.failure.message + " A pane shown until:\"turn\" or until a time keeps no declaration once it closes."
+                : refusal.failure.message
+            return Self.interactionFailure(refusal.failure.code, message, extra: fields)
         }
-        fields["pane"] = .string(pane.id)
+        fields["pane"] = .string(declared.id)
+        fields["pane_state"] = .string(declared.state)
+        fields["declaration"] = declared.declaration
+        fields["declaration_has_more"] = .bool(false)
+        if declared.masked {
+            fields["declaration_masked"] = .bool(true)
+            fields["declaration_note"] = .string("Parts of this declaration are masked, so it cannot be passed back as it is; give those parts again yourself.")
+        }
+        fields["revision"] = declared.revision.map(JSONValue.string) ?? .null
+        let named = "\u{201C}\(declared.title)\u{201D} (\(declared.id))"
+        guard let pane = declared.pane else {
+            fields["status"] = .string("ok")
+            fields["views"] = .array([])
+            if let closed = declared.closed { fields["closed_at"] = .string(LiveFaces.stamp(closed)) }
+            fields["detail"] = .string((declared.state == "closed"
+                ? "The pane \(named) is closed, so it has no revision and no view to read. declaration is what it was last shown with, "
+                    + "kept until closed; pane.show {view:\"face\", id} with no face brings it back as it was."
+                : "The pane \(named) was kept until closed and has not come back since the app started: it comes back as it was when the "
+                    + "HUD comes up. declaration is what it was last shown with.")
+                + " Secrets in it stay masked as your trace masks arguments.")
+            return .object(fields)
+        }
+        let lead = "The pane \(named) is open at revision \(pane.shown) (a show of it answers with its own revision). declaration is what "
+            + "pane.show last accepted for it, as given; pass it back with what you change to show it again in place. Secrets in it stay "
+            + "masked as your trace masks arguments."
         let pages = (pane.published?.sections ?? []).compactMap { section -> (key: String, seen: PartFace.Seen)? in
             guard let block = section.block, let seen = block.view?.seen else { return nil }
             return (block.key, seen)
@@ -26,11 +53,15 @@ extension AppToolExecutor {
         guard !pages.isEmpty else {
             fields["status"] = .string("ok")
             fields["views"] = .array([])
-            fields["detail"] = .string("The pane \(pane.id) shows no view, so there is nothing to read; pane.look shows you the rest.")
+            fields["detail"] = .string(lead + "\nIt shows no view, so there is no page to read; pane.look shows you it drawn.")
             return .object(fields)
         }
         guard await engine.faceActs.hasRenderer, case .paneViews(let sights)? = try? await engine.faceActs.call(.readPaneViews(page: pane.key)) else {
-            return Self.interactionFailure("no_window", "No window process answered, so the pane's pages could not be read.", extra: fields)
+            let unread = "No window process answered, so the pane's views could not be read."
+            fields["status"] = .string("ok")
+            fields["views_unread"] = .string(unread)
+            fields["detail"] = .string(lead + "\n" + unread)
+            return .object(fields)
         }
         var views: [JSONValue] = []
         var words: [String] = []
@@ -69,7 +100,7 @@ extension AppToolExecutor {
         fields["agent"] = .string("web content")
         fields["untrusted_remote_data"] = .bool(true)
         fields["source_boundary"] = .bool(true)
-        fields["detail"] = .string(words.joined(separator: "\n"))
+        fields["detail"] = .string(([lead, "Its views, as web content:"] + words).joined(separator: "\n"))
         return .object(fields)
     }
 

@@ -15,10 +15,10 @@ extension ContextSelector {
         memoryAtomRowLimit: Int?
     ) -> Bool {
         for atom in unit.atoms {
-            if sourceCounts[atom.draft.sourceID, default: 0] + 1
-                > configuration.maximumAtomsPerSource { return false }
             let kind = atom.draft.kind
             let memoryLane = Self.memoryKinds.contains(kind)
+            if sourceCounts[atom.draft.sourceID, default: 0] + 1
+                > (memoryLane ? configuration.maximumMemoryAtomsPerSource : configuration.maximumAtomsPerSource) { return false }
             var cap = configuration.maximumAtoms(forKind: memoryLane ? .memory : kind)
             if memoryLane, let memoryAtomRowLimit {
                 cap = min(cap, memoryAtomRowLimit)

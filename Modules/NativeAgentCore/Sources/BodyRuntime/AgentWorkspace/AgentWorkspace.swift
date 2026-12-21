@@ -184,6 +184,9 @@ package enum AgentWorkspace {
         }
         var effect: (tool: String, input: [String: JSONValue], title: String, readback: AgentWorkspaceLocation?)?
         switch selected {
+        case .moreWork(let page):
+            guard suppliedText == nil else { throw AgentWorkspaceFailure(message: "Opening more work does not take text.") }
+            return .page(.string(await AgentScreen.ongoing(workspace: workspace, dataRoot: dataRoot, scope: scope, page: page)))
         case .openArrival(let id):
             guard suppliedText == nil else { throw AgentWorkspaceFailure(message: "Opening an arrival does not take text.") }
             location = try await navigation.openArrival(id, key: key)
@@ -255,12 +258,15 @@ package enum AgentWorkspace {
         }
         let source: AgentWorkspaceLocation = if case .page(let source, _) = location { source } else { location }
         var roomObservation: (world: AgentWorld, at: Date, health: Set<String>)?
-        if [.area("ongoing"), .area("computer"), .area("helpers"), .area("browser"), .people(page: 0),
+        if case .area("ongoing") = location {
+            return .string(await AgentScreen.ongoing(workspace: workspace, dataRoot: dataRoot, scope: scope))
+        }
+        if [.area("computer"), .area("helpers"), .area("browser"), .people(page: 0),
             .area("files"), .area("code")].contains(location)
             || { if case .conversations = location { return true }; return false }(),
            let room = await AgentScreen.room(workspace: workspace, location, dataRoot: dataRoot, scope: scope,
                                            observed: { roomObservation = ($0, $1, $2) }) {
-            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, shown: room, observation: roomObservation)
+            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, scope: scope, shown: room, observation: roomObservation)
             return .string(room)
         }
         if case .arrivals = source {
@@ -375,7 +381,7 @@ package enum AgentWorkspace {
             projection: recoveredProjection,
                                            observed: { roomObservation = ($0, $1, $2) }) {
             _ = await navigation.observe(location: location, result: value, key: key)
-            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, shown: room, observation: roomObservation)
+            await AgentScreen.markRoomSeen(workspace: workspace, location, dataRoot: dataRoot, scope: scope, shown: room, observation: roomObservation)
             var fields: [String: JSONValue] = if issue != nil, case .object(let row) = value { row } else { [:] }
             fields["status"] = outcome
             fields["content"] = .string(room)

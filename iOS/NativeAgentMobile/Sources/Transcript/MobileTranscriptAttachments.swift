@@ -161,7 +161,7 @@ private struct TranscriptAttachmentBody: View {
             .font(.footnote)
         case .unavailable(let cause):
             Label(cause, systemImage: "exclamationmark.triangle")
-                .font(.footnote).foregroundStyle(NativeAgentMobileTheme.Colors.trouble)
+                .font(.footnote).foregroundStyle(AlivePalette.trouble)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -198,7 +198,7 @@ private struct TranscriptTableView: View {
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(NativeAgentMobileTheme.Colors.quietFill, in: RoundedRectangle(cornerRadius: TranscriptMetrics.codeRadius, style: .continuous))
+        .background(AlivePalette.quietFill, in: RoundedRectangle(cornerRadius: TranscriptMetrics.codeRadius, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Table")
     }
@@ -250,7 +250,7 @@ private struct TranscriptImageAttachment: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                            .strokeBorder(AlivePalette.hairline, lineWidth: 0.8)
                     }
                     .accessibilityLabel(attachment.name)
             } else {

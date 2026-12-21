@@ -103,17 +103,8 @@ final class BodyFaceServices {
         guard case .notSent = queued.state else {
             throw Self.failure("contact_message_not_held", "This message is not waiting for an explicit resend. Read its current state.")
         }
-        let turn = TurnRequest(message: queued.text, sessionID: session, surface: "native_actions",
-            envelope: .personOnMac("mac_ui:contact.send")).turn(dataRoot: engine.dataRoot)
-        let send = await engine.sendContactMessage(agent: contact, text: queued.text, session: session, root: engine.dataRoot,
-            conversation: contact.hasPrefix("bot:") ? nil : flight.recordID, turn: turn)
-        let result = try Self.contactSendResult(send, code: "contact_resend_unconfirmed", identities: [contact, item])
-        do { try await engine.withdrawContactMessage(item, record: flight.recordID, root: engine.dataRoot) }
-        catch {
-            throw WireFailure(code: "contact_replacement_withdrawal_failed", message: "The replacement was accepted; the held copy could not be withdrawn.",
-                cause: error.localizedDescription, effects: .known, committed: Self.contactMessageFacts(send.receipt))
-        }
-        return result
+        let send = try await engine.resendContactMessage(agent: flight.agent, record: flight.recordID, item: item, displayedScope: session)
+        return try Self.contactSendResult(send, code: "contact_resend_unconfirmed", identities: [contact, item])
     }
 
     private static func contactSendResult(_ send: (receipt: JSONValue?, failure: String?), code: String,
@@ -326,7 +317,8 @@ final class BodyFaceServices {
             accessURL = try BodyFaceResources.resolve(grant)
             destination = accessURL.appendingPathComponent(name)
         case .project:
-            let name = request.reference + "-v" + request.version + "." + source.pathExtension
+            let pathExtension = source.pathExtension
+            let name = request.reference + "-v" + request.version + (pathExtension.isEmpty ? "" : "." + pathExtension)
             let plan = MakeStudio.exportDestination(projectPath: projectPath, name: name)
             guard let target = plan.target else {
                 let directory = try plan.project.map { folder in
@@ -342,11 +334,13 @@ final class BodyFaceServices {
         let access = accessURL.startAccessingSecurityScopedResource()
         defer { if access { accessURL.stopAccessingSecurityScopedResource() } }
         let result = try MakeStudio.export(source, to: destination, prompt: version.prompt ?? "")
-        guard case .saved = result.work, case .saved = result.prompt else {
+        switch (result.work, result.prompt) {
+        case (.saved, .saved), (.saved, .notAttempted):
+            return committed(.string(result.message), identities: [request.reference, request.version])
+        default:
             throw WireFailure(code: "make_export_unconfirmed", message: "The export did not fully complete.",
                 cause: result.message, effects: .unknown)
         }
-        return committed(.string(result.message), identities: [request.reference, request.version])
     }
 
     @concurrent private static func protectedWindows(_ report: ProtectedWindowsReport) async {

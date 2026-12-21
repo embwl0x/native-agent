@@ -96,16 +96,18 @@ extension MacSyncEngine {
 
     func chatTranscriptSnapshots(for sessions: [ChatSession], api: NativeAgentEngine) async throws -> Data {
         guard !sessions.isEmpty else { return Data("[]".utf8) }
-        var out: [ChatTranscriptSnapshot] = []
+        var out: [MobileSnapshotBuilder.ChatSlice] = []
         var revisions: [String: TranscriptsFacade.PhoneTranscriptRevision] = [:]
         let exchanges: Result<[OtherRoomExchange], Error>
         do { exchanges = .success(try await api.mobileOtherRoomExchanges()) }
         catch { exchanges = .failure(error) }
+        let receiptTitle = await api.mobileReceiptTitle()
         var used = 2
         for session in sessions {
             var snapshot = ChatTranscriptSnapshot(sessionId: session.id, messages: [], transcriptGeneration: nil)
             do {
-                let (page, revision) = try await api.mobileChatMessages(sessionId: session.id, limit: Self.transcriptSnapshotRowLimit)
+                let (page, revision) = try await api.mobileChatMessages(sessionId: session.id, limit: Self.transcriptSnapshotRowLimit,
+                    receiptTitle: receiptTitle)
                 revisions[session.id] = revision
                 snapshot = page
                 snapshot.messages = await MobileSnapshotBuilder.shared.build { [messages = snapshot.messages] in
@@ -123,34 +125,33 @@ extension MacSyncEngine {
             } catch {
                 snapshot.readError = error.localizedDescription
             }
-            let encodedBytes = (try? await MobileSnapshotBuilder.shared.encode(snapshot))?.count
-                ?? Self.chatTranscriptGroupByteBudget
-            var candidates = out + [snapshot]
-            var size = used + encodedBytes + (out.isEmpty ? 0 : 1)
+            let slice = try await MobileSnapshotBuilder.shared.chatSlice(snapshot)
+            var candidates = out + [slice]
+            var size = used + slice.bytes.count + (out.isEmpty ? 0 : 1)
             if size > Self.chatTranscriptGroupByteBudget {
-                candidates = await MobileSnapshotBuilder.shared.build { [candidates] in
-                    candidates.map { $0.omittingAttachmentPreviews() }
-                }
-                size = (try? await MobileSnapshotBuilder.shared.encode(candidates))?.count
-                    ?? (Self.chatTranscriptGroupByteBudget + 1)
+                candidates = try await MobileSnapshotBuilder.shared.withoutChatPreviews(candidates)
+                size = candidates.reduce(1) { $0 + 1 + $1.bytes.count }
             }
             guard size <= Self.chatTranscriptGroupByteBudget else { break }
             used = size
             out = candidates
         }
         do {
-            let current = try await api.transcripts.phoneTranscriptRevisions(for: out.map(\.sessionId))
-            out = out.filter { snapshot in
+            let current = try await api.transcripts.phoneTranscriptRevisions(for: out.map(\.snapshot.sessionId))
+            out = out.filter { slice in
+                let snapshot = slice.snapshot
                 if snapshot.readError != nil { return true }
                 guard let before = revisions[snapshot.sessionId], let after = current[snapshot.sessionId] else { return false }
                 return before == after
             }
         } catch {
-            out = out.map { snapshot in
-                var unavailable = ChatTranscriptSnapshot(sessionId: snapshot.sessionId, messages: [], transcriptGeneration: nil)
-                unavailable.readError = "Transcript generation is unavailable: \(error.localizedDescription)"
-                return unavailable
+            var unavailable: [MobileSnapshotBuilder.ChatSlice] = []
+            for slice in out {
+                var row = ChatTranscriptSnapshot(sessionId: slice.snapshot.sessionId, messages: [], transcriptGeneration: nil)
+                row.readError = "Transcript generation is unavailable: \(error.localizedDescription)"
+                unavailable.append(try await MobileSnapshotBuilder.shared.chatSlice(row))
             }
+            out = unavailable
         }
         return try await MobileSnapshotBuilder.shared.chatWithinStatusBudget(out)
     }

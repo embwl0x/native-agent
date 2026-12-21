@@ -5,6 +5,10 @@ which owner decides a moment or commitment has settled.
 
 ## Intention readiness
 
+A change earns the agent a thought when it gives the agent a move toward something it holds.
+Until that move is spent, answered or genuinely handed away, it belongs to the agent.
+Free time makes the move possible and creates no reason of its own.
+
 `DeskStep` holds the words, `when`, `until`, optional fixed `say` or carried `action`, and the
 source and reply route. `MyQueue` interprets the step and uses the `DeskStore` revision
 check to edit it. `AppToolExecutor` exposes `queue.add`, `queue.update`, `queue.done`,
@@ -54,14 +58,24 @@ step for **Try again**. A chat-tool approval refused before admission leaves its
 pending for reconciliation. An uncertain outcome holds the step for review without replay.
 
 `NativeCognitionRuntime` rechecks readiness just before admission. A step that needs judgment
-posts a due `moment` per occurrence to [attention](SUBCONSCIOUS.md#attention). A promise to the
-user returns to the conversation where it is owed when that conversation is the user's own; one
-made anywhere else (an agent conversation, a helper) opens in the agent's own thoughts, to be
-delivered to the user from there. For an ordinary moment still owed, the runtime
-uses one `OneClock` declaration to re-offer it 1, 2, 4, 8, 16 and 32 minutes after birth, then
-every 30 minutes. It withdraws the declaration when no ordinary moment remains owed. A moment
-whose step was filed again after the moment was made is let go when it is next offered.
-delivered to the user from there. A moment a thought holds (a member of an open attention batch)
+posts a due `moment` per occurrence to [attention](SUBCONSCIOUS.md#attention). Its short
+heading stays within 280 characters. The same record keeps any remaining task text, including
+the handle, separately from the receipt budget. A thought or a conversation return reads the
+admitted words once. Scheduled recall can use the whole task without the heading. File limits
+intersect across the steps that reached the turn. Older records keep their original text.
+
+A request in the user's conversation normally returns there. For a watch the user explicitly
+wants kept quietly, `queue.add` and `queue.update` accept `report:"quiet"` from the verified
+user's own unsteered turn in that conversation. Future checks then open in private thought,
+where the agent can record observations and judge whether anything warrants reaching out.
+`report:"reply"` restores the normal route. Neither choice changes who asked. Fixed speech,
+next-turn and user-message triggers cannot take a quiet report. Omitting the field on an edit
+keeps the current agreement. Steps filed elsewhere open in the agent's own thoughts.
+
+An interrupted personal return can carry verified changes and dated reads from earlier attempts
+at the same occurrence. They leave its original digest and outstanding reply intact.
+A moment whose step was refiled after it was made is let go
+when next offered. A moment a thought holds (a member of an open attention batch)
 is that thought's: its completion settles the moment, and nothing re-offers it meanwhile. For an
 ordinary moment still owed and held by no thought (its thought stopped or never started, or its
 Desk evidence was unreadable), the runtime uses one `OneClock` declaration to re-offer it 1, 2, 4,
@@ -70,15 +84,22 @@ else changes, and later than at once after the user's Stop. The next Desk refres
 edge) re-reads who holds what, and relaunch reopens every owed moment. The declaration is
 withdrawn when no unheld ordinary moment remains owed; when what is owed or which thought holds it
 cannot be read, the existing declaration is kept.
+
 Between-turn `own_turn` and `quiet` work waits for 30 minutes since the last activity and for all
-live conversations to close. A step with an end that had its moment and is still open, waiting on
-nothing, comes back each time the agent is free again (a once `at` step too, after its time), until
-it is done, dropped or given what it waits on; a moment still owed is never doubled. Standing steps
-and habits keep their own occurrences. An open Desk row with no owner is the agent's to carry, the
-same as one assigned to it; a row assigned by the agent's own name is saved as assigned to the agent,
-and filing the same work again under that name reuses the row. A row held on words alone (no Desk dependency, declared cause, defer or
-owner answer that could release it) comes back once a day at the agent's first free time, to be
-looked at again: done, closed, or left to wait.
+live conversations to close. An unassigned ordinary Desk item belongs to the agent just like one assigned
+to it. Filing the same work under the agent's own name reuses the row.
+
+For ordinary work, `MyQueueReady` compares the item's revision, the end of a deferral and
+the closure of named dependencies with the latest occurrence recorded for that item.
+Releasing an experience dependency revises the item. A new occurrence can bring work back
+even if the previous thought left it open. A one-time `at` step first comes due at its
+declared time. A later revision can bring it back in free time. Standing steps and habits
+keep their own occurrences.
+
+The [Desk next move](DESK.md#my-queue-and-waits) takes precedence over the stored timing.
+A party wait suppresses turn triggers, free-time pickup, block review and outstanding offers.
+A plain block eligible for review gets one look per revision in free time. A new local day
+can satisfy a dated deferral or a rhythm. Midnight alone leaves a block unchanged.
 
 `MyQueue.spoken` permits fixed words only on an eligible self-origin or user-owed step without
 a worded end.
@@ -90,7 +111,9 @@ change. A speech settled before this identity existed, recorded against an occur
 step's filing with the same words, counts as that delivery. A later pass can post the spent speech as a moment for judgment without saying the
 words again. The moment carries the saved delivery verdict.
 A bound [habit](HABITS.md) runs first. An uncertain or judgment-seeking result
-travels on the moment with its receipt.
+travels on the moment with its receipt. A clipped receipt keeps effect uncertainty visible and
+directs inspection to existing evidence. A step with an acknowledged [work review](EXPERIENCE.md#work-reviews)
+can pick up the latest reviewed trace kind at its next ordinary moment. This adds no new wake.
 
 ### Until
 
@@ -102,17 +125,33 @@ rhythm. `MyQueue` settles saved carried results before choosing a step's ending 
 
 ## Promises the agent makes
 
-`MindMemoryJudgment` can return promise and settlement candidates from the shared
-[lived moment](SUBCONSCIOUS.md#lived-moments). `AdaptiveMemoryPromoter` uses the recorded origin,
-shown evidence and current open Desk rows to adjudicate filing, updates and closure. A promise
-requires a delivered reply or the applicable recorded evidence. A restatement keeps the same Desk
-row and preserves its step's condition unless explicitly changed. A row without a step takes an
-exact candidate condition. Rejected conditions and conflicting targets stay owed while unrelated
-valid groups settle. Rematching waits for a route change or a newer successful answer on that route.
-A provider's refusal of the matching is not a complaint to correct: it waits the same way.
-Stable capture identity survives closure and archive. Interrupted filing or settlement keeps the
-work owed, and a retry reconciles the captured identity. The Desk remains the authority for whether
-the step is open.
+The [lived moment](SUBCONSCIOUS.md#lived-moments) digest judges each undertaking against
+the whole exchange, [completed act accounts](EXPERIENCE.md#what-an-act-keeps) and shown open steps. Standing conduct without an ending
+creates no work; conduct the agent undertakes to the user is [held in its self](AGENT_IS_THE_APP.md#the-self) instead. A report already given in the answer or an act already completed can leave
+nothing owed. `MemoryManagerPromise` checks the undertaking's exact reply words and any
+[completion evidence](EXPERIENCE.md#delivery-and-face) before passing on only remaining work.
+An ending for an existing step goes in `settled` with its exact handle, evidence and reviewed
+revision. A settled target cannot also receive a promise from the same judgment.
+
+For an addition or restatement the digest names the exact open handle once and uses `keep`
+unless the condition changes. A check or report that belongs to work already held goes on that
+item. [Desk capture](DESK.md#my-queue-and-waits) keeps the instructions and records the
+addition. The source quote travels with the session and turn in which it was
+heard, independently of where the reply is owed. A new responsibility can file directly when the digest saw the full carried set
+at its current revisions. The digest sees queue entries. The matcher also sees other carried
+items, including those without steps.
+
+`AdaptiveMemoryPromoter` files resolved groups independently. Only unresolved candidates
+and their source excerpts go to the matcher, including uncertain grouping, partial or unseen
+work, a changed revision, and older candidates without a recorded choice. It checks the wider
+Desk and work already closed by this exchange. On a route that caches only whole earlier
+inputs, the matcher sends its stable rules first and the changing evidence last.
+It can group candidates, keep a condition or take an exact candidate condition.
+A row without a step needs a candidate condition.
+A conflicting target or invalid group condition leaves that group owed until a route change
+or a newer successful answer on that route. A provider refusal waits the same way.
+Capture identities use the original moment and candidate position through retries, closure
+and archive. A changed revision cannot authorize a stale write.
 
 Promise capture resolves an `at` condition through `MyQueue.When` and saves its absolute instant
 before filing. Recovery uses that instant even if the Mac's time zone changes. Older promises
@@ -121,7 +160,7 @@ that saved local date words still load and resolve those words when filed.
 A reply that ends on work the agent could have done in that turn ("Next I'm sending…") is read as a
 promise for `now`: `MemoryManagerPromise` files it at the moment it was said, so it returns to the
 agent in that conversation at once, with no 30-minute wait, to be done or given what it waits on.
-A commitment that waits on something not here yet stays `own_turn`.
+A new commitment that waits on something not here yet takes `own_turn`.
 
 `AdaptiveMemoryPromoter` can count a saved, nonempty reply as delivery on a local route in a
 direct or channel conversation when it answers the user or the agent's own moment. Slack,
@@ -131,6 +170,34 @@ Filing the agent's promises and settling open moments are separate after-turn ob
 If matching promises to the Desk is rejected, the next drain reuses the captured promises
 and gives the matcher the validator's complaint. Completed settlements remain settled
 and the matcher can recognize those commitments on retry.
+
+## When the last pursuit step ends
+
+When the last live `lane_of` step finishes, is dropped or is canceled, the
+open pursuit gets one decision on the agent's next own turn. The Desk records
+the step handle, closing operation and outcome with the pursuit. A terminal
+status alone supplies the status and any progress note. A later step ending
+has its own operation, even when the same step reopened. Notes, free time and
+relaunch cannot renew a spent ending.
+
+The existing Desk refresh reads that ending at launch and on changes.
+`MyQueueReady` applies the same free-time and readiness checks as for
+`own_turn`. The pursuit stays outside ordinary pickup. The exact causal
+offer carries the step and pursuit's steering and the closing sources. For
+older journal entries without those sources, the experience record matches
+the changed handle and operation ID. Missing evidence retains unknown steering.
+The thought keeps the applicable file restrictions and goes through the same
+unattended-work and [causal admission](#declared-pursuit-waits) checks.
+
+At delivery and again under the Desk lock before spending the offer, a
+closed pursuit, a new live step or a declared wait retires that return.
+The private opening shows why the pursuit matters, what finishes it, when
+to abandon it and how the step ended, within the usual space limit. It
+shows them whoever's turn ended the step: the pursuit is the agent's own
+and the thought is its own stream, while that turn's steering still rides
+the thought and governs what it may do. The agent can continue with another `lane_of` step, name a
+wait, finish the pursuit, let it go or tell the user. The ending alone
+neither closes the pursuit nor sends a message.
 
 ## Declared pursuit waits
 
@@ -144,8 +211,11 @@ conversation and reply route, and the wait, steering and narrowed file access st
 a committed happening uses its exact `kind` and `subject` (for example
 `{happening: {kind: "returned", subject: "<exact subject>"}}`), and a Desk dependency uses
 `{desk: "<handle>"}`. `wait_for: null` clears it. A step with a habit, fixed speech or a rhythm
-takes no cause. A wait described only in words stays a status and cannot release itself; it still
-gets the daily look described above.
+takes no cause. A named or descriptive wait holds until the agent changes it.
+`desk.wait {handle, on:"agent"}` hands ordinary work back for free time in one act.
+
+A [live session send](agent-communication.md#live-session-jobs) is a job and
+files no wait: the job returns its answer once to the commissioning conversation.
 
 The queue reads the local offset shown in a result.
 
@@ -175,30 +245,53 @@ fields. `pursuit: {title, why, done, abandon}` (all four required, nothing else)
 is about as the agent's own pursuit. It opens only from the [thought about that care](SUBCONSCIOUS.md#a-thought-about-a-care)
 itself (`MindStream.boundThoughtID`, with the turn's care wake), never from a turn another agent steered, and only
 while the user's Autonomy admits unattended work (`UnattendedWork`); each refusal is plain and opens nothing.
-`DeskStore.openPursuit` opens the pursuit, citing the care, and its `own_turn` first step (`text`; any other `when`
-is refused) in one locked batch, writing the same step history `queue.add` writes. In that lock an open pursuit with
+`DeskStore.openPursuit` opens the pursuit, citing the care, and its first step (`text`, on `own_turn` or at one
+time; any other `when` is refused) in one locked batch, writing the same step history `queue.add` writes. In that lock an open pursuit with
 the same care, title, why, done and abandon is reused, a care cited by a canceled pursuit (the user's veto or one let
 go) is refused, and the two-open limit refuses with no effect. The user can veto it from the Desk. The agent's
 ambitions are its own words, and nothing in Swift chooses or writes one. A null action drops the binding, a null `say` clears fixed words, a null `until` clears
-the explicit end, and a null `when` returns it to `next_turn`. `queue.list` reads one compact row per
-open step from `MyQueue.readout`: its name, bounded words, recorded condition, what holds it, what
+the explicit end, and an omitted `when` on add or a null `when` on update
+selects `own_turn`. An explicit `next_turn` keeps its conversation rule. `queue.list` reads one compact row per
+open step from `MyQueue.readout`: its name, bounded words, next move, effective condition, what holds it, what
 brings it back (read against release evidence, so a released card or news step reads as released)
 and any end, each field bounded; `updated_on` and `waiting_on_user` filter it as they filter `desk.read`. `desk.read` shows the same
 reading, with the step's whole words and declared wait, on each step's item, and `desk.read {handle}`
 reads one whole. [Desk](DESK.md) owns reading work and archives.
 
-`TurnEngine` shows up to six intention rows in the prompt. The user's turn shows
-only due steps, with a remainder count and `queue.list` when more are held. The bound
-thought woken by one carried item (work identity `carry.<handle>`; never a turn derived
-from it) opens with that item first, under `# What woke me`, from the same live Desk read:
-the step's own words, its `until` and any stopped reason, the item's Desk truth (purpose,
-why held, done when, blocked reason, waiting on, the dependencies still outstanding) and,
-when it is a lane of a pursuit, that pursuit's purpose and finish condition. It fits 4 KiB
-of UTF-8 by clipping its longest fields, never dropping the whole, and its intention row is
-not shown again. Any turn carrying that work identity suppresses the item's resident-work
-atom before selection, so it takes no place among memories; a turn another agent steered
-sees the opening only when it is that agent's own step, and without the pursuit. The
-[working set](ANATOMY_OF_A_TURN.md#recall-unavailability) owns the unavailable projection.
+For turn-triggered steps, NativeAgent checks the visible queue against the
+turn and the step's own conditions first. If any step qualifies, one readiness
+plan covers the entire Desk snapshot, including parents and dependencies
+outside the visible queue. Wake descriptions and resident-work recall use
+the planner's direct blocker rule without calculating readiness. Closed work
+keeps its history on the Desk. Only open items carry current waits and
+blockers into recall or a wake.
+
+`TurnEngine` shows up to six intention rows in the prompt. On the user's turn
+those rows show only due steps, with a remainder count and `queue.list` for more.
+A message verified by `TurnRunner.isUsersTurn` with no other agent steering
+also shows up to six recent owner waits from that Desk read, with
+`desk.read {waiting_on_user:true}` for the rest. These are questions to
+check against the message. They stay held until the agent judges the answer
+and hands the item back or closes it. A bound
+thought opens with a `# What woke me` section for each distinct carried step it can
+show from the same live Desk read. Each section gives that step's own words, the
+current trigger for a step listed in the queue, `until` and any stopped reason or
+unreadable status. It gives the item's live Desk status, purpose, blocker,
+outstanding dependencies and decision need. A pursuit lane can also show
+its pursuit's purpose, reason, finish and abandonment conditions. The sections share 4 KiB of UTF-8 and
+clip longer fields after accounting for the shorter sections. An unavailable step
+leaves the others eligible. A step shown in the opening is omitted from the
+intention rows and its resident-work atom is suppressed before selection. For a
+turn another agent steered, the opening shows only steps belonging to a resolved
+peer on the turn and omits their pursuits. The context trace times the
+[audience decision](agent-communication.md#identity-and-authority) on peer
+turns inside `context.intentions` as `context.intentions.audience`.
+
+Thought admission assigns work identity `carry.<handle>` only for a single
+distinct carried step. A turn carrying that identity suppresses the item's
+resident-work atom before selection. A batch has no work identity or single-step
+habit attribution. The [working set](ANATOMY_OF_A_TURN.md#recall-unavailability)
+owns the unavailable projection.
 
 ## What stays a rhythm
 
@@ -232,6 +325,10 @@ run and a part's wake claim are keyed by the instant, so a repeated offer finds 
 nothing more. MY QUEUE accepts after a Desk pass that read past the instant at the current Desk
 revision, posted every moment that came due or found it no longer due, and recorded no failure: a
 moment that did not reach attention, or fixed words that did not land, keep the occurrence owed.
+A re-offer of a settled occurrence keeps the original handoff. New provenance applies to
+subsequent work. At launch, a stale posting repair for a recurring check can settle against
+the exact saved occurrence and its earlier acceptance evidence. A closed card alone is
+insufficient. Signal releases, habit receipts and fixed speech retain their own settlement.
 Several owed instants of one recurring intention are answered by its latest occurrence, which is
 the intention's own meaning of a missed time. Watches, scans and contact conversations read now:
 they ignore the instant, and their record is a completed read, a recorded failure, or the contact's
@@ -250,6 +347,16 @@ An unreadable clock or failed save leaves the occurrence pending. A failed save,
 occurrence or of a zone change's projection, keeps every other declaration's deadline armed and
 tries again a minute later, with its repair owed. One invalid recurrence can report its own repair while healthy siblings proceed. An offered occurrence opens the owner's work. Its
 outcome belongs to that owner.
+
+`schedule.list` includes pending reads and reads that still owe an occurrence.
+`oldest_owed.at` is the oldest outstanding occurrence and its status is
+`awaiting_owner_result`. A fired one-shot has `next: null` and keeps its ID
+in the list for `schedule.cancel` until settlement or cancellation clears the
+occurrence. A recurring read can show both `next` and `oldest_owed`.
+An unreadable payload reports the affected ID and reason on its own row. If
+the read still has its saved declaration mark, `schedule.cancel` can retire
+it and returns an unavailable readout under `withdrawn`. The clock checks
+the same mark when withdrawing the declaration.
 
 `schedule.list` identifies source-driven watches as firing on change. A
 listed next time is a backstop re-read. For the Calendar watch it is when the

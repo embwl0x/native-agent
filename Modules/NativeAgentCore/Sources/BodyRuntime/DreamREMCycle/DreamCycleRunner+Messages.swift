@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import MindCore
-// Blueprint: | `DreamCycleRunner+Messages.swift` | `DreamCycleRunner`, `gatherRecentMessagesAcrossSessions`: oldest-first whole exchanges. |
+// Blueprint: | `DreamCycleRunner+Messages.swift` | `DreamCycleRunner`, `gatherRecentMessagesAcrossSessions`: oldest-first whole exchanges, none an untrusted source steered (`ConversationHistory.unsteered`), so a dream is made only of what is the agent's own. |
 
 extension DreamCycleRunner {
     private static let convCharBudget: Int = 160_000
@@ -39,18 +39,19 @@ extension DreamCycleRunner {
         return false
     }
 
-    func gatherRecentMessagesAcrossSessions(since mark: Date) throws -> (
+    func gatherRecentMessagesAcrossSessions(since mark: Date, through bound: Date? = nil) throws -> (
         messages: [(sessionId: String, role: String, content: String, source: String?)],
         newest: Date?,
         sources: [DreamSourceRef],
         material: [String: CognitiveReflectionCause],
-        moreMessagesRemain: Bool
+        moreMessagesRemain: Bool,
+        remaining: Int
     ) {
         let messagesDir = dataRoot.appendingPathComponent("chat", isDirectory: true)
             .appendingPathComponent("messages", isDirectory: true)
         let names: [String]
         do { names = try fm.contentsOfDirectory(atPath: messagesDir.path) }
-        catch CocoaError.fileReadNoSuchFile { return ([], nil, [], [:], false) }
+        catch CocoaError.fileReadNoSuchFile { return ([], nil, [], [:], false, 0) }
         let conversations = try SessionConversation(dataRoot: dataRoot, includingArchived: true)
         struct Row {
             let at: Date;
@@ -60,6 +61,7 @@ extension DreamCycleRunner {
             let role: String;
             let content: String;
             var lived = true
+            let unsteered: Bool
         }
         var all: [Row] = []
         for name in names where name.hasSuffix(".jsonl") {
@@ -83,7 +85,6 @@ extension DreamCycleRunner {
                 if case .string(let r)? = obj["role"] { role = r.lowercased() }
                 if case .string(let c)? = obj["content"] { content = c }
                 if case .string(let mid)? = obj["id"] { messageId = mid }
-                if content.isEmpty { continue }
                 if !Self.identityRoles.contains(role.lowercased()) { continue }
                 let metadata: [String: JSONValue]
                 switch obj["metadata"] {
@@ -95,13 +96,14 @@ extension DreamCycleRunner {
                     metadata = value
                 default: metadata = [:]
                 }
-                let runID: String? = if case .string(let id)? = obj["runId"], !id.isEmpty { id } else { nil }
+                let runID = [obj["runId"], metadata["runId"]].lazy.compactMap { $0?.stringValue }.first { !$0.isEmpty }
                 let lived = !CognitiveMechanicalRowKind.marksMechanicalRow(metadata)
                 guard let at = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(obj["createdAt"]?.stringValue) else {
                     throw PersistenceCoreError.ioFailure(
                         "Transcript occurrence time unavailable at \(url.path); preserve and repair its createdAt before dreaming it")
                 }
-                all.append(Row(at: at, sid: sid, mid: messageId, runID: runID, role: role, content: content, lived: lived))
+                all.append(Row(at: at, sid: sid, mid: messageId, runID: runID, role: role, content: content, lived: lived,
+                    unsteered: ConversationHistory.unsteered(metadata)))
             }
         }
         let paired = ConversationHistory.pairExchanges(all.map { ($0.sid, $0.runID, $0.role, $0.lived) })
@@ -113,6 +115,7 @@ extension DreamCycleRunner {
             var rows: [(index: Int, row: Row)]
             var at: Date
             var length: Int
+            let unsteered: Bool
         }
         func rowLength(_ row: Row) -> Int { row.role.count + row.content.count + 4 }
         var exchanges: [Exchange] = []
@@ -120,10 +123,13 @@ extension DreamCycleRunner {
         for entries in grouped.values {
             let rows = entries.map { (index: $0.offset, row: $0.element) }
             guard let first = rows.first else { continue }
-            exchanges.append(Exchange(start: first.index, rows: rows, at: rows.map { $0.row.at }.max() ?? first.row.at,
-                length: rows.reduce(0) { $0 + rowLength($1.row) }))
+            exchanges.append(Exchange(start: first.index, rows: rows.filter { !$0.row.content.isEmpty }, at: rows.map { $0.row.at }.max() ?? first.row.at,
+                length: rows.reduce(0) { $0 + ($1.row.content.isEmpty ? 0 : rowLength($1.row)) },
+                unsteered: rows.allSatisfy(\.row.unsteered)))
         }
-        exchanges.removeAll { $0.at <= mark }
+        exchanges.removeAll { exchange in
+            exchange.at <= mark || bound.map { exchange.at > $0 } == true || !exchange.unsteered || exchange.rows.isEmpty
+        }
         exchanges.sort { ($0.at, $0.start) < ($1.at, $1.start) }
         var pickedEntries: [(index: Int, row: Row)] = []
         var clippedIndex: Int?
@@ -179,7 +185,9 @@ extension DreamCycleRunner {
             material[source.reference] = CognitiveReflectionCause(text: "\(row.role):\n\(content)", sourcePeerIds: [])
             return (row.sid, row.role, content, source.reference)
         }
-        return (messages, newest, sources, material, moreMessagesRemain)
+        let remaining = moreMessagesRemain
+            ? newest.map { cutoff in exchanges.filter { $0.at > cutoff }.reduce(0) { $0 + $1.rows.count } } ?? 0 : 0
+        return (messages, newest, sources, material, moreMessagesRemain, remaining)
     }
 
     private static let identityRoles: Set<String> = ["user", "assistant"]

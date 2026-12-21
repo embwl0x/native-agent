@@ -22,8 +22,10 @@ public final class AgentContacts: Sendable {
                 elevated: PeerTrust.ownerTrusts("peer:" + owner, dataRoot: dataRoot),
                 displayName: bot.name, localHelperID: bot.id)
             let request = UUID().uuidString
-            let turn = AgentContactTurn(taskID: request, context: "mcp-" + owner,
-                requestID: request, principal: principal, parts: [.text(text)])
+            let context = "mcp-" + owner
+            let turn = AgentContactTurn(taskID: request, context: context,
+                requestID: request, principal: principal, parts: [.text(text)],
+                attribution: MessageAttribution(.helper(id: bot.id.uuidString), relay: .init(surface: AgentBridgeSurface.id, conversationID: context)))
             do {
                 let outcome = try await AgentContactRuntime.run(turn, client: engine.resolve().chatClient(profile: .bridge), dataRoot: dataRoot,
                     emit: { _ in call?.moved() })

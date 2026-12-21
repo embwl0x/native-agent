@@ -24,7 +24,7 @@ extension AgentConversationSession {
         }
         let peer = try AgentPeerStore(dataRoot: dataRoot).list().first { "peer:" + $0.id == held.agent }
         guard AgentConversationStore.sameRoute(held.peerRouteFingerprint, peer) else {
-            let detail = "The contact's connection changed. Start a separate conversation explicitly; this conversation has been preserved."
+            let detail = AgentConversationStore.routeChanged
             try store.update(id: held.id, operationID: held.operationID) {
                 guard $0.phase == "attention", $0.receipt == held.receipt else {
                     throw AgentConversationStore.Failure.movedOn

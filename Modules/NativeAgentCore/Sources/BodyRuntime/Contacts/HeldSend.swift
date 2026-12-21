@@ -4,7 +4,7 @@ import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `HeldSend.swift` | `HeldSend`, `HeldSends`: one append-only record per held send (agents/held/<send>.jsonl); only its answer or the agent's withdrawal ends it |
+// Blueprint: | `HeldSend.swift` | Held send records, scoped work reads, unanswered questions, withdrawals and delivery of exact answers |
 
 public struct HeldSend: Sendable {
     public struct Line: Codable, Sendable {
@@ -21,6 +21,7 @@ public struct HeldSend: Sendable {
         public var task: String?
         public var by: String?
         public var from: String?
+        public var attribution: MessageAttribution?
         public var text: String?
 
         init(_ event: String) { self.event = event; life = ExperienceStore.processID; at = Date() }
@@ -34,6 +35,11 @@ public struct HeldSend: Sendable {
     public private(set) var outcome: Line?
     public private(set) var unreadable: String?
     public private(set) var missing = false
+
+    fileprivate mutating func keepQuestion(_ permitted: String?) {
+        sent?.text = permitted
+        answered?.text = nil
+    }
 
     public var owed: Bool { answered == nil && withdrawn == nil }
 
@@ -136,6 +142,40 @@ public struct HeldSends: Sendable {
 
     static let askedLimit = 160
 
+    struct Work: Sendable {
+        var rows: [HeldSend]
+        var omitted: Int
+        var unreadable: Int
+        var scoped: Bool
+    }
+
+    private static let workLimit = 128
+
+    private func workFiles() throws -> [String] {
+        do {
+            return try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                .filter { $0.hasSuffix(".jsonl") }.sorted()
+        } catch CocoaError.fileReadNoSuchFile { return [] }
+    }
+
+    var workPaths: [URL] {
+        [folder] + ((try? workFiles()) ?? []).prefix(Self.workLimit).map { folder.appendingPathComponent($0) }
+    }
+
+    func work(includingQuestions: Bool, sends: [String]? = nil) throws -> Work {
+        let files = try sends?.map { $0 + ".jsonl" } ?? workFiles()
+        var result = Work(rows: [], omitted: max(0, files.count - Self.workLimit), unreadable: 0, scoped: sends != nil)
+        for name in files.prefix(Self.workLimit) {
+            var row = read(String(name.dropLast(6)))
+            if row.unreadable != nil { result.unreadable += 1; continue }
+            guard row.sent != nil else { continue }
+            let question = includingQuestions && row.owed && row.sent?.byPerson != true ? asked(row) : nil
+            row.keepQuestion(question)
+            result.rows.append(row)
+        }
+        return result
+    }
+
     func awaiting(row: String) throws -> [HeldSend] {
         let names: [String]
         do { names = try FileManager.default.contentsOfDirectory(atPath: folder.path) }
@@ -151,7 +191,8 @@ public struct HeldSends: Sendable {
         case unmatched
     }
 
-    public func claim(_ id: String, contact: String, by: String, text: String, from: String) throws -> Claim {
+    public func claim(_ id: String, contact: String, by: String, text: String, from: String,
+                      attribution: MessageAttribution? = nil) throws -> Claim {
         let identity = try AgentContactIdentity(dataRoot: dataRoot)
         let claim: Claim = try append(id) { record in
             if let why = record.unreadable {
@@ -162,6 +203,7 @@ public struct HeldSends: Sendable {
             if record.withdrawn != nil { return (nil, .taken) }
             var line = HeldSend.Line("answered")
             line.by = by; line.from = from; line.text = text
+            line.attribution = attribution
             return (line, .answered)
         }
         if claim == .answered {
@@ -182,7 +224,8 @@ public struct HeldSends: Sendable {
             return ended
         }
         if withdrew {
-            await Self.settle(id, dataRoot: dataRoot)
+            do { try await archive(id) }
+            catch { nativeLog("Withdrawn held send %@ could not be archived: %@", id, error.localizedDescription) }
             AgentConversationRunning.shared.changed()
         }
         return withdrew
@@ -305,8 +348,11 @@ public struct HeldSends: Sendable {
         let owner = String(contact.dropFirst(5)), from = answer.from ?? contact
         let identity = try AgentContactIdentity(dataRoot: dataRoot)
         if try !ContactThread.mergedLines(dataRoot: dataRoot, owner: owner, identity: identity).contains(where: { $0.answers == record.id }) {
+            let replyID = "agent-conversation:" + record.id
+            let attribution = answer.attribution ?? .reply(from: answer.from, through: owner, conversationID: sent.conversation,
+                to: replyID, identity: identity)
             try await write(.reply(owner: owner, conversation: sent.conversation, name: sent.name ?? owner, text: text,
-                replyID: "agent-conversation:" + record.id, at: answer.at, from: from, steeredBy: [from]))
+                replyID: replyID, at: answer.at, from: from, steeredBy: [from], attribution: attribution))
         }
         await Self.settle(record.id, dataRoot: dataRoot)
         guard let experience = try await ExperienceStore.at(dataRoot).experience(record.id),
@@ -325,16 +371,25 @@ public struct HeldSends: Sendable {
     private func archive(_ id: String) async throws {
         guard let url = file(id), FileManager.default.fileExists(atPath: url.path) else { return }
         let current = read(id)
-        guard current.unreadable == nil, let delivered = current.delivered, current.outcome != nil else { return }
-        if let news = Self.returnHappening(current, asked: nil) {
-            let confirmed = try await ContactReturns.shared.confirm(news, dataRoot: dataRoot)
-            guard confirmed || delivered.by != "news" else {
-                throw AgentConversationStore.Failure(message: "Held send \(id)'s return evidence is unavailable.")
+        guard current.unreadable == nil else { return }
+        if current.withdrawn != nil {
+            await Self.settle(id, dataRoot: dataRoot)
+            if let experience = try await ExperienceStore.at(dataRoot).experience(id),
+               !experience.owes.values.allSatisfy({ $0.phase.isSettled }) {
+                throw AgentConversationStore.Failure(message: "Withdrawn held send \(id)'s experience is not settled.")
+            }
+        } else {
+            guard let delivered = current.delivered, current.outcome != nil else { return }
+            if let news = Self.returnHappening(current, asked: nil) {
+                let confirmed = try await ContactReturns.shared.confirm(news, dataRoot: dataRoot)
+                guard confirmed || delivered.by != "news" else {
+                    throw AgentConversationStore.Failure(message: "Held send \(id)'s return evidence is unavailable.")
+                }
             }
         }
         try CredentialFileLock.withLock(url) {
             let record = read(id)
-            guard record.unreadable == nil, record.delivered != nil, record.outcome != nil,
+            guard record.unreadable == nil, record.withdrawn != nil || (record.delivered != nil && record.outcome != nil),
                   FileManager.default.fileExists(atPath: url.path) else { return }
             try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try FileManager.default.moveItem(at: url, to: archive.appendingPathComponent(url.lastPathComponent))
@@ -356,6 +411,72 @@ public struct HeldSends: Sendable {
         return Happening(.returned, subject: "conversation:" + (sent.row ?? record.id), door: "contact:" + owner,
             words: (sent.name ?? owner) + " answered " + asked + " in \"" + String((sent.label ?? "").prefix(60)) + "\"",
             once: "reply:" + record.id, route: sent.scope, shows: "Read its answer: " + readCall(record.id, agent: contact))
+    }
+
+    static let silenceReview: Range<TimeInterval> = 3600..<(8 * 86_400)
+    static let silenceOnce = "silence:"
+
+    func reviewSilence(contact: String? = nil) async {
+        do {
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            var rows: [AgentConversationRecord]?
+            for name in names where name.hasSuffix(".jsonl") {
+                let record = read(String(name.dropLast(6)))
+                guard record.owed, let sent = record.sent, sent.byPerson != true,
+                      contact == nil || sent.contact == contact else { continue }
+                if rows == nil { rows = try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: false) }
+                guard let row = rows?.first(where: { $0.id == sent.row && $0.agent == sent.contact }) else { continue }
+                do { try await offerSilence(record, row: row) }
+                catch { nativeLog("Unanswered send %@ could not be offered: %@", record.id, error.localizedDescription) }
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+        } catch {
+            nativeLog("Unanswered contact sends could not be reviewed: %@", error.localizedDescription)
+        }
+    }
+
+    func offerSilence(_ record: HeldSend, row: AgentConversationRecord, sourceEnded: Bool = false) async throws {
+        guard record.owed, let sent = record.sent, sent.byPerson != true, let scope = sent.scope,
+              let contact = sent.contact, contact.hasPrefix("peer:"), row.agent == contact, sent.row == row.id,
+              row.stop?.detail != DataRootLife.stoppedReason, try DataRootLife.isCurrent(row.lifeID, in: dataRoot),
+              !Carries.holds(record.id, root: dataRoot.standardizedFileURL.resolvingSymlinksInPath().path),
+              row.operationID != record.id || !AgentConversationRunning.shared.watched(row.id) else { return }
+        let exchange = ((row.exchanges ?? []) + (row.releasing ?? [])).first { $0.id == record.id }
+        guard exchange?.reply == nil, exchange?.expectsReply != false, exchange?.byPerson != true,
+              exchange?.phase != "stopped", exchange?.status != DataRootLife.stoppedReason else { return }
+        let age = Date().timeIntervalSince(exchange?.sentAt ?? sent.at)
+        guard age >= 0, age < Self.silenceReview.upperBound else { return }
+        let once = Self.silenceOnce + record.id
+        let store = ExperienceStore.at(dataRoot)
+        guard try await store.experience(Happening.id(once: once)) == nil else { return }
+        let owner = String(contact.dropFirst(5))
+        let caller = sent.conversation.flatMap { ContactCaller(conversation: $0, peer: owner) }
+        guard sourceEnded || age >= Self.silenceReview.lowerBound || (try? caller?.isLive()) == false else { return }
+        let original = try await store.experience(record.id)
+        let accepted = original?.owes["accept"]
+        let delivery: String
+        if let exchange, let at = AgentConversationDelivery.deliveredAt(exchange, in: row) {
+            delivery = "Delivered at \(at)."
+        } else if exchange?.recipientEvidence != nil || (accepted?.phase == .accepted && accepted?.evidence == .init(source: "agents/conversations", id: row.id)) {
+            delivery = "Recipient acceptance recorded."
+        } else if exchange?.status == "held" {
+            delivery = "Held for pickup. No confirmed delivery."
+        } else {
+            delivery = "Delivery unconfirmed."
+        }
+        let elapsed = age >= 3600 ? "\(Int(age / 3600))h \(Int(age / 60) % 60)m" : "\(Int(age))s"
+        var evidence = [delivery]
+        if original?.steeredBy == [], let question = sent.text {
+            evidence.append("You asked: " + question.replacingOccurrences(of: "``", with: "`\\`", options: .literal))
+        }
+        evidence.append("Check: " + Self.readCall(record.id, agent: contact))
+        evidence.append("Decide whether to follow up or release: app {action:\"agent.cancel\", args:{agent:\"\(contact)\", exchange:\"\(record.id)\"}}")
+        let news = Happening(.returned, subject: "conversation:" + row.id, door: "contact:" + owner,
+            words: "No answer from \(sent.name ?? owner) after \(elapsed). Nothing was resent.",
+            once: once, route: scope, shows: evidence.joined(separator: "\n"))
+        let latest = read(record.id)
+        guard latest.owed, latest.sent != nil else { return }
+        _ = await ContactReturns.shared.post(news, dataRoot: dataRoot)
     }
 
     static func readCall(_ send: String, agent: String) -> String {
@@ -395,6 +516,13 @@ public struct HeldSends: Sendable {
         let store = AgentConversationStore(dataRoot: dataRoot)
         for name in names where name.hasSuffix(".jsonl") {
             let record = read(String(name.dropLast(6)))
+            if record.withdrawn != nil {
+                do {
+                    try store.retireWithdrawn(record.id)
+                    try await archive(record.id)
+                } catch { nativeLog("Withdrawn held send %@ could not be archived: %@", record.id, error.localizedDescription) }
+                continue
+            }
             guard record.answered != nil, let sent = record.sent, let contact = sent.contact, contact.hasPrefix("peer:") else { continue }
             let row = sent.row ?? record.id
             do { try await outcome(record, write: write) }

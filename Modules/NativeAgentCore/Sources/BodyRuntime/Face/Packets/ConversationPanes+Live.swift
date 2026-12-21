@@ -145,7 +145,8 @@ extension ConversationPanes {
         else if !pane.reads.isEmpty { redraws = ", and its compositions' binds draw again from its reads' answers" } else { redraws = "" }
         var words = "This conversation holds the pane \u{201C}\(pane.title)\u{201D} (\(pane.id)). Controls the user moves are kept "
             + "in it without waking you" + redraws
-            + (sends(pane) ? "; Send delivers its current values to this conversation" : "; it draws no Send, since it holds no control or ask")
+            + (sends(pane) ? ". The app already draws a Send button beside Keep and Close. It sends the current values here. Leave Send out of the face"
+                : ". The app draws no Send button because the pane holds no control or ask")
             + (unkept(pane).map { "; Keep is drawn unavailable, since " + $0.why } ?? "; Keep saves it as a page of your own")
             + ". pane.look shows you it as drawn, "
             + "and pane.set moves its controls as the user's hand would. It reads now"

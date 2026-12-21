@@ -85,8 +85,11 @@ and edits.
 Open **Work pane → Make** for the conversation's produced artifacts.
 `WorkPaneMakeView` presents the selected artifact. Use **Memories** for
 saved facts and the graph, and **Personality** for identity and dreams.
-`MemoryStore` owns durable memory, and `PersonaFacade` serves persona
-documents.
+`MemoryStore` owns durable memory and [the self](AGENT_IS_THE_APP.md#the-self)
+the agent holds in mind, and `PersonaFacade` serves its persona documents.
+Personality's **Lately in mind** shows what lately arrived in the agent's self
+or left it, by whom and why; a passage the agent rested still comes back when
+memory recalls it.
 Use **Forget this…** in Memories to remove a selected memory and any copies
 that differ only in case or whitespace. Forget hides matching proposals from
 review and history and refuses new matches. [Memory map](MEMORY_SYSTEM_MAP.md) ·
@@ -109,6 +112,16 @@ publishes the Helpers controls. Choose **Run once** for an explicit run. **Pause
 stops scheduled and event-driven work. **Run once** and manual messages remain
 available. A scheduled helper wakes through `OneClock`.
 
+You can keep a helper on demand, give it a time limit or let it keep working
+until you pause it. Try “Check every four hours for a month and brief yourself
+each time.” Automatic starts end at the cutoff. Work underway can finish, and
+you can still talk to the helper or run it once.
+
+Ask for a private report to your agent, for example “Check every four hours
+and brief yourself when something changes or you can't check.” Your agent
+can also ask for every report. Private reports go to the agent's thoughts.
+Your existing personal alerts keep their own destination.
+
 Ask the agent in Chat to pin a connected provider and model for a helper, or
 to have the helper follow Chat again. `BotChatContract` checks helper routing,
 and the helper composer directs edits back to Chat. `BotRunConversation`
@@ -124,6 +137,22 @@ A run started on the helper page stays in that helper's conversation.
 specialist and read its returned work in the requesting conversation. See the
 [agent communication guide](agent-communication.md) for connection, authority,
 and result delivery.
+
+The standard Codex connection includes [local chat access](agent-communication.md#codex-sessions).
+Find Codex in **Agents**, connect it if needed, then restart Codex if prompted
+so it loads the return connection. You can ask your agent to find a project
+chat, read the last reply, or continue that chat and bring back the answer.
+If Codex is already working there, a queued message may have to wait until
+its client opens the chat. Connecting does not start a supervision loop.
+
+Connect or reconnect **Claude Code** in **Agents** to let the agent find,
+read, and message [local Claude Code sessions](agent-communication.md#claude-code-sessions).
+Sending into an open session requires Full Mac and contact elevation.
+Connecting turns on `crossSessionInbound`
+in the settings file the Connect card names (`~/.claude/settings.json` by default)
+so every Claude Code session on this Mac can accept messages from other
+sessions. Disconnecting restores the previous setting if NativeAgent
+changed it and it still has the value NativeAgent wrote.
 
 ## Providers
 
@@ -180,10 +209,13 @@ preparation. [Senses](SENSES.md)
 When a frontmost look reaches NativeAgent, `MacFourVerbs` offers its
 in-process page and can name the on-screen app behind it in `behind_app`.
 Use the named app for a separate look. `MacActClosedLoop` reports observed
-effects. A contradicted destination can return `acted_mismatch`. An unchanged
-surface or unrelated changes with no evidence of the effect can return
-`acted_unobserved`. Inspect the receipt and the target before repeating an
-unconfirmed action. [Authority and receipts](ONE_DOOR.md#authority-and-receipts)
+effects. A contradicted destination can return `acted_mismatch`. An act whose
+window was read after the input says what that read saw: the window changed,
+nothing changed, or another window is in front. A declared expectation is
+judged apart as met, unmet or unread. An act with no read after it stays
+unknown, and so does typed text that reads unchanged or different and an
+answer readout that is unreadable or unchanged; inspect the target before
+repeating one of those. [Authority and receipts](ONE_DOOR.md#authority-and-receipts)
 
 ## Search, shared folders, and messaging
 

@@ -55,7 +55,7 @@ struct ConversationPaneView: View {
                     } else {
                         Text("When I open a pane in this conversation, it shows up here.")
                             .font(ShellType.label)
-                            .foregroundStyle(NativeAgentShell.secondary)
+                            .foregroundStyle(ShellInk.quiet)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -84,7 +84,7 @@ struct ConversationPaneView: View {
             if let issue { FaceObservationIssue(text: issue) }
             if let followed { FaceObservationIssue(text: followed) }
         }
-        .sheet(item: $activityTarget) { target in
+        .pageSheet(item: $activityTarget) { target in
             MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
         }
         .onChange(of: unable) { _, now in

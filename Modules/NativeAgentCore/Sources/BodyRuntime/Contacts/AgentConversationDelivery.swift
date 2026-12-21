@@ -7,10 +7,21 @@ import MindCore
 import SenseCore
 import os
 import CryptoKit
-// Blueprint: | `AgentConversationDelivery.swift` | Delivery states require retained evidence. |
+// Blueprint: | `AgentConversationDelivery.swift` | Delivery states and exact contact acceptance evidence beyond the retained exchange window |
 
 extension AgentConversationRecord {
     public var awaitsReply: Bool { expectsReply != false }
+
+    var heldAcceptance: Experience.Obligation {
+        var accepted = Experience.Obligation(to: "agent:" + agent)
+        accepted.phase = .accepted
+        accepted.evidence = .init(source: "agents/conversations", id: self.id)
+        return accepted
+    }
+
+    func acceptedHeldSend(_ id: String) -> Bool {
+        agent.hasPrefix("peer:") && settledObligations?[id]?["accept"] == heldAcceptance
+    }
 }
 
 public enum AgentConversationDelivery: String, Sendable {

@@ -8,7 +8,7 @@ import CoreGraphics
 import AppKit
 import Carbon
 
-// Blueprint: | `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: Input-owned pointer holds restore the user's cursor |
+// Blueprint: | `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: where the hand last was; input-owned pointer holds restore the user's cursor; a hover keeps the cursor at its point through its dwell |
 
 public enum MacMouseButton: String, Sendable, Equatable {
     case left
@@ -46,6 +46,7 @@ public enum MacScrollUnit: String, Sendable, Equatable {
 }
 
 public struct MacScrollEvent: Sendable, Equatable {
+    public static let maxLines = 1_000_000
     public let deltaX: Int32
     public let deltaY: Int32
     public let unit: MacScrollUnit
@@ -65,11 +66,27 @@ enum AgentPointerHold {
         var held = false
         var personPoint = CGPoint.zero
         var agentPoint: CGPoint?
+        var shownPoint: CGPoint?
+        var agentSession: String?
         var buttonsDown: Set<MacMouseButton> = []
+        var dwelling = false
     }
     private static let state = Mutex(State())
 
     static var lastAgentPoint: CGPoint? { state.withLock { $0.agentPoint } }
+
+    static func reachStart(session: String?) -> CGPoint? {
+        let known = state.withLock { state -> CGPoint? in
+            if let point = state.shownPoint ?? state.agentPoint, state.agentSession == session { return point }
+            return state.held ? state.personPoint : nil
+        }
+        return known ?? CGEvent(source: nil)?.location
+    }
+
+    static func passed(over point: CGPoint, session: String?) {
+        state.withLock { $0.shownPoint = point; $0.agentSession = session }
+        PersonOnlyWindows.noteAgentPointer(at: point, pressed: false)
+    }
 
     @discardableResult
     static func begin(warpTo point: CGPoint?) -> CGPoint? {
@@ -84,19 +101,27 @@ enum AgentPointerHold {
         }
     }
 
-    static func posted(phase: MacMousePhase?, button: MacMouseButton? = nil, at point: CGPoint, emitted: Bool) {
+    static func posted(phase: MacMousePhase?, button: MacMouseButton? = nil, at point: CGPoint, emitted: Bool, session: String? = nil) {
         state.withLock {
-            if emitted { $0.agentPoint = point }
-            if emitted, let button {
-                if phase == .down { $0.buttonsDown.insert(button) }
-                if phase == .up { $0.buttonsDown.remove(button) }
-            }
-            guard $0.held, $0.buttonsDown.isEmpty else { return }
+            if emitted { $0.agentPoint = point; $0.shownPoint = point; $0.agentSession = session }
+            if emitted, let button, phase == .down { $0.buttonsDown.insert(button) }
+            if let button, phase == .up { $0.buttonsDown.remove(button) }
+            guard $0.held, $0.buttonsDown.isEmpty, !$0.dwelling else { return }
             $0.held = false
             CGWarpMouseCursorPosition($0.personPoint)
             CGAssociateMouseAndMouseCursorPosition(1)
         }
         if emitted { PersonOnlyWindows.noteAgentPointer(at: point, pressed: phase == .down) }
+    }
+
+    static func dwell(_ on: Bool) {
+        state.withLock {
+            $0.dwelling = on
+            guard !on, $0.held, $0.buttonsDown.isEmpty else { return }
+            $0.held = false
+            CGWarpMouseCursorPosition($0.personPoint)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
     }
 }
 

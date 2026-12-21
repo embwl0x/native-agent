@@ -11,7 +11,6 @@ struct SimpleComposer: View {
     var note: String?
     var alternate: (title: String, send: (String) async -> Bool)?
     let send: (String) async -> Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focused: Bool
     @Environment(AppModel.self) private var appModel
     private var draftSubject: String { "simple-thread/\(thread)" }
@@ -41,7 +40,7 @@ struct SimpleComposer: View {
                 HStack(alignment: .center, spacing: NativeAgentSpacing.xs) {
                     Text(note ?? "")
                         .font(ShellType.caption)
-                        .foregroundStyle(NativeAgentShell.secondary)
+                        .foregroundStyle(ShellInk.quiet)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if sending {
@@ -58,12 +57,12 @@ struct SimpleComposer: View {
                     Button(action: { submit() }) {
                         Image(systemName: "arrow.right")
                             .font(ShellType.body)
-                            .frame(width: 36, height: 36)
+                            .frame(width: NativeAgentShellLayout.sendButtonSize, height: NativeAgentShellLayout.sendButtonSize)
                             .background(
                                 sendable ? NativeAgentShell.pressedFill : NativeAgentShell.quietFill,
                                 in: Circle()
                             )
-                            .foregroundStyle(sendable ? NativeAgentShell.text : NativeAgentShell.tertiary)
+                            .foregroundStyle(sendable ? ShellInk.text : ShellInk.faint)
                     }
                     .buttonStyle(.shellGlyph)
                     .disabled(!sendable)
@@ -82,13 +81,7 @@ struct SimpleComposer: View {
                 HazeBottomGlow(cornerRadius: NativeAgentShellLayout.composerRadius)
             }
             .houseSurface(in: shape, opaqueFill: Color(nsColor: .controlBackgroundColor))
-            .overlay {
-                shape
-                    .strokeBorder(NativeAgentShell.text, lineWidth: focused ? 2 : 0)
-                    .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: focused)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+            .shellFocusRing(shape, focused: focused)
         }
         .simpleRoomColumn(gutter: 0)
         .padding(.bottom, NativeAgentSpacing.xl)

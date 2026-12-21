@@ -1,10 +1,12 @@
+import Dispatch
 import Foundation
+import Synchronization
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import MindCore
 import ProviderRouting
-// Blueprint: | `SessionContextRequest.swift` | Request sizing and replay inputs; current public evidence stays separate from live private context |
+// Blueprint: | `SessionContextRequest.swift` | Size the request from checked history, reuse earlier leads for the same delivered rows within a replay, narrow the lineage to what the replay carries, and hold whole-turn boundaries for the live request |
 
 public struct SessionContextRequest: Sendable {
     public let characters: Int
@@ -17,45 +19,79 @@ public struct SessionContextRequest: Sendable {
     }
     package init(messages: [LLMMessage], systemAndToolsCharacters: Int,
                  historyCharacters: Int) throws {
-        let (count, overflow) = LLMMessage.inputCharacters(messages, system: nil, tools: [], toolResultContent: providerToolResultContent)
-            .addingReportingOverflow(systemAndToolsCharacters)
-        guard !overflow, systemAndToolsCharacters >= 0 else {
+        let body = LLMMessage.inputCharacters(messages, system: nil, tools: [], toolResultContent: providerToolResultContent)
+        try self.init(base: body, adding: systemAndToolsCharacters, historyCharacters: historyCharacters)
+    }
+
+    func includingReasoning(_ replay: Int) throws -> Self {
+        try Self(base: characters, adding: replay, historyCharacters: historyCharacters)
+    }
+
+    private init(base: Int, adding extra: Int, historyCharacters: Int) throws {
+        let (count, overflow) = base.addingReportingOverflow(extra)
+        guard !overflow, extra >= 0 else {
             throw ProviderRoutingError.configurationFailed("The built request size is not representable.")
         }
         characters = count
         self.historyCharacters = historyCharacters
     }
-    public typealias Builder = @Sendable ([JSONValue], Int, Data?) async throws -> SessionContextRequest
-
-    package static func transcript(_ rows: [JSONValue]) throws -> Data {
-        var bytes = Data()
-        for row in rows {
-            bytes.append(try row.serializedData(pretty: false))
-            bytes.append(10)
-        }
-        return bytes
-    }
 }
 
-package struct SessionReplaySpec: Codable, Sendable {
-    package let historyLimit: Int
-    package let excludedRunID: String?
-    package let replacementUserMessageID: String?
-    package var historySnapshot: SessionHistoryTail? = nil
-    package var historyReceipts: (@Sendable (Set<String>) -> (text: String, historyIdentities: Set<String>)?)? = nil
-    package var historyLeads: (@Sendable (Set<String>) -> String?)? = nil
-    package var currentUser: SessionHistoryPromptRenderer.Renderable? = nil
-    private enum CodingKeys: String, CodingKey { case historyLimit, excludedRunID, replacementUserMessageID }
-    package init(historyLimit: Int, excludedRunID: String?, replacementUserMessageID: String?) {
-        self.historyLimit = historyLimit; self.excludedRunID = excludedRunID
-        self.replacementUserMessageID = replacementUserMessageID
+package struct SessionReplaySpec: Sendable {
+    final class EarlierLeads: Sendable {
+        private struct State {
+            var delivered: Set<String>?
+            var leads: (text: String?, runs: Set<String>) = (nil, [])
+            var renders: Int64 = 0
+            var reuses: Int64 = 0
+            var renderUs: Int64 = 0
+        }
+
+        private let state = Mutex(State())
+        private let render: @Sendable (Set<String>) -> (text: String?, runs: Set<String>)
+
+        init(_ render: @escaping @Sendable (Set<String>) -> (text: String?, runs: Set<String>)) {
+            self.render = render
+        }
+
+        func select(excluding delivered: Set<String>) -> (text: String?, runs: Set<String>) {
+            state.withLock { last in
+                if last.delivered == delivered {
+                    last.reuses += 1
+                    return last.leads
+                }
+                let start = DispatchTime.now().uptimeNanoseconds
+                last.leads = render(delivered)
+                last.renderUs += Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000)
+                last.renders += 1
+                last.delivered = delivered
+                return last.leads
+            }
+        }
+
+        var totals: (renders: Int64, reuses: Int64, renderUs: Int64) {
+            state.withLock { ($0.renders, $0.reuses, $0.renderUs) }
+        }
     }
 
-    package func messages(_ rows: [JSONValue], dataRoot: URL) throws -> [HistoryChatMessage] {
-        let selected = SessionHistoryReader(dataRoot: dataRoot).promptMessagesWithStats(
-            transcript: try SessionContextRequest.transcript(rows))
-        return SessionHistoryTail.select(
-            try selected.checkedMessages(), beforeQuestionID: replacementUserMessageID, excludingRunID: excludedRunID)
+    package let replacementUserMessageID: String?
+    package var historySnapshot: SessionHistoryTail? = nil
+    package var historyReceipts: (@Sendable (Set<String>) -> (text: String, historyIdentities: Set<String>, runs: Set<String>)?)? = nil
+    var historyLeads: EarlierLeads? = nil
+    package var currentUser: SessionHistoryPromptRenderer.Renderable? = nil
+    package var strand: SessionStrand.Lineage? = nil
+    var heldBoundary: Result<Int?, any Error>? = nil
+
+    func carrying(_ held: Set<String>, retaining runs: Set<String>) -> SessionReplaySpec {
+        guard let strand else { return self }
+        let receipts = historyReceipts?(held)
+        let leads = historyLeads?.select(excluding: held.union(receipts?.historyIdentities ?? [])).runs ?? []
+        var carried = self
+        carried.strand = strand.carrying(runs.union(receipts?.runs ?? []).union(leads))
+        return carried
+    }
+    package init(replacementUserMessageID: String?) {
+        self.replacementUserMessageID = replacementUserMessageID
     }
 }
 
@@ -88,65 +124,5 @@ package enum SessionRequestMessages {
             messages.append(LLMMessage(role: .user, content: blocks))
         }
         return Seed(messages: messages, sent: sent, currentUserIndex: index)
-    }
-}
-
-package struct SessionContextPlan: Codable, Sendable {
-    let replay: SessionReplaySpec
-    let currentRunID: String
-    let currentUserMessageID: String?
-    let systemAndToolsCharacters: Int
-    let additionalCharacters: Int
-    let model: String
-    let provider: String?
-
-    package init(replay: SessionReplaySpec, currentRunID: String, currentUserMessageID: String?,
-                 systemAndToolsCharacters: Int, additionalCharacters: Int, model: String, provider: String?) {
-        self.replay = replay; self.currentRunID = currentRunID; self.currentUserMessageID = currentUserMessageID
-        self.systemAndToolsCharacters = systemAndToolsCharacters; self.additionalCharacters = additionalCharacters; self.model = model; self.provider = provider
-    }
-    package var encoded: Data { get throws { try JSONEncoder().encode(self) } }
-    package func build(_ rows: [JSONValue], dataRoot: URL, heldWindow: String?,
-                       windowTokens: Int, outputTokens: Int, charactersPerToken: Double) async throws -> SessionContextRequest {
-        guard systemAndToolsCharacters >= 0, additionalCharacters >= 0, !currentRunID.isEmpty,
-              let row = rows.last(where: {
-                  guard let fields = $0.objectValue else { return false }
-                  return SentTurnContext.matches(fields, runID: currentRunID, userMessageID: currentUserMessageID)
-              })?.objectValue,
-              let sent = SentTurnContext(metadata: row["metadata"]?.objectValue),
-              sent.model == model, sent.provider == provider, sent.userText != nil else {
-            throw ProviderRoutingError.configurationFailed(
-                "The admitted request's exact user context is unavailable. Repair its saved user-row delivery before measuring this conversation.")
-        }
-        let nextReplay = SessionReplaySpec(historyLimit: replay.historyLimit,
-            excludedRunID: nil, replacementUserMessageID: nil)
-        let messages = try nextReplay.messages(rows, dataRoot: dataRoot)
-        let admission = try await SessionHistoryMessages.admission(messages: messages, dataRoot: dataRoot, historyLimit: replay.historyLimit,
-            budget: ContextBudgetPolicy.resolve(windowTokens: windowTokens))
-        let (fixedCharacters, overflow) = systemAndToolsCharacters.addingReportingOverflow(additionalCharacters)
-        guard !overflow else { throw ProviderRoutingError.configurationFailed("The admitted request size is not representable.") }
-        func request(_ history: SessionHistoryMessages.Result) throws -> SessionContextRequest {
-            let seed = SessionRequestMessages.seed(history: history.messages, block: sent.block,
-                model: model, provider: provider, userText: "", images: [])
-            return try SessionContextRequest(messages: seed.messages, systemAndToolsCharacters: fixedCharacters,
-                historyCharacters: history.characters)
-        }
-        guard let admission else { return try request(.empty) }
-        let history = SessionHistoryMessages.project(admission)
-        let tail = SessionHistoryTail(admission, rowCharacters: history.rowCharacters)
-        let anchor = tail.boundary(at: heldWindow) ?? 0
-        var built = try request(anchor > 0 ? tail.project(from: anchor) : history)
-        let inputBudget = Double(ContextBudgetPolicy.inputTokens(windowTokens: windowTokens, outputTokens: outputTokens)) * charactersPerToken
-        if Double(built.characters) > inputBudget {
-            let halfBudget = try SessionHistoryTail.halfBudgetCharacters(windowTokens: windowTokens, outputTokens: outputTokens,
-                charactersPerToken: charactersPerToken)
-            let fixed = built.characters - built.historyCharacters
-            for checkpoint in tail.fittingCheckpoints(halfBudgetCharacters: halfBudget,
-                maximumRetainedCharacters: inputBudget - Double(fixed), after: anchor) {
-                built = try request(tail.project(after: checkpoint))
-                if Double(built.characters) <= inputBudget { break }
-            }
-        }
-        return built
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `SimpleSidebar.swift` | The agent's card, the places, and the folded Agents and Helpers lists in the layout's order; `SimplePlaces` is shared with the HUD presence dropdown, which peeks a place's page on hover |
+// Blueprint: | `SimpleSidebar.swift` | The agent's card, the places, and the folded Agents and Helpers lists in the layout's order, all on the place words' one left edge, the fold lines (and in the HUD their rows) on the shared row button (`.shellRow`); `SimplePlaces` is shared with the HUD presence dropdown, which peeks a place's page on hover and unfolds and folds Agents and Helpers on the glide (`HUDPlacesFold`) |
 
 struct SimpleSidebar: View {
     @Binding var pane: SimpleShellView.Pane
@@ -48,6 +48,7 @@ struct SimpleSidebar: View {
     }
 
     private func showInChat(_ next: SimpleShellView.Pane) {
+        if next != .agent { FaceFollows.shared.endChoice() }
         pane = next
         if !inChat { select(.item(.chat)) }
     }
@@ -98,7 +99,7 @@ struct SimplePlaces: View {
                 }
             }
         }
-        .animation(Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion), value: selectedPlace)
+        .animation(Animation.respecting(NativeAgentMotion.spring, reduceMotion: reduceMotion), value: selectedPlace)
         .listRowInsets(EdgeInsets())
         .listRowBackground(Color.clear)
         .selectionDisabled()
@@ -111,29 +112,29 @@ struct SimplePlaces: View {
         let state = contacts.select("state", as: ContactsFace.self) { $0?.state }
         let ids = contacts.select("ids", as: ContactsFace.self) { $0?.contacts.map(\.id) ?? [] }
         let needsYou = contacts.select("needsYou", as: ContactsFace.self) { $0?.contacts.contains(where: \.needsYou) == true }
-        SimpleFoldLine(title: "Agents", count: state == .ready ? ids.count : nil, needsYou: needsYou, isOpen: $agentsOpen)
+        fold(SimpleFoldLine(title: "Agents", count: state == .ready ? ids.count : nil, needsYou: needsYou, isOpen: $agentsOpen)
             .onChange(of: agentsOpen) { _, open in
                 guard open else { return }
                 Task {
                     do { try await appModel.client.act(.refresh(.page("connectors"))).checkedAcknowledgement() }
                     catch { appModel.systemToasts.push(error: error.localizedDescription) }
                 }
-            }
-        if agentsOpen {
-            FaceReadStatus(state: state)
+            }, isOpen: agentsOpen) {
+            FaceReadStatus(state: state).placeEdge()
             if let open {
                 ForEach(ids, id: \.self) { id in
-                    Button { open(.contact(id)) } label: { SimpleContactSidebarRow(contacts: contacts, id: id).contentShape(Rectangle()) }
-                        .buttonStyle(.plain)
+                    Button { open(.contact(id)) } label: { SimpleContactSidebarRow(contacts: contacts, id: id).shellRowLabel(trailing: NativeAgentSpacing.xs) }
+                        .buttonStyle(.shellRow)
                 }
             } else {
                 ForEach(ids, id: \.self) { id in
                     SimpleContactSidebarRow(contacts: contacts, id: id)
+                        .placeEdge()
                         .tag(SimpleShellView.Pane.contact(id))
                 }
             }
             if ids.isEmpty, state == .ready {
-                Text("None connected yet.").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                Text("None connected yet.").font(ShellType.label).foregroundStyle(ShellInk.quiet).placeEdge()
             }
         }
     }
@@ -142,23 +143,36 @@ struct SimplePlaces: View {
         let state = helpers.select("state", as: HelpersFace.self) { $0?.state }
         let ids = helpers.select("ids", as: HelpersFace.self) { $0?.rows.map(\.id) ?? [] }
         let needsYou = helpers.select("needsYou", as: HelpersFace.self) { $0?.needsYouIDs.isEmpty == false }
-        SimpleFoldLine(title: "Helpers", count: state == .ready ? ids.count : nil, needsYou: needsYou, isOpen: $helpersOpen)
-        if helpersOpen {
-            FaceReadStatus(state: state)
+        fold(SimpleFoldLine(title: "Helpers", count: state == .ready ? ids.count : nil, needsYou: needsYou, isOpen: $helpersOpen),
+             isOpen: helpersOpen) {
+            FaceReadStatus(state: state).placeEdge()
             if let open {
                 ForEach(ids, id: \.self) { id in
-                    Button { open(.helper(id)) } label: { SimpleHelperSidebarRow(helpers: helpers, id: id).contentShape(Rectangle()) }
-                        .buttonStyle(.plain)
+                    Button { open(.helper(id)) } label: { SimpleHelperSidebarRow(helpers: helpers, id: id).shellRowLabel(trailing: NativeAgentSpacing.xs) }
+                        .buttonStyle(.shellRow)
                 }
             } else {
                 ForEach(ids, id: \.self) { id in
                     SimpleHelperSidebarRow(helpers: helpers, id: id)
+                        .placeEdge()
                         .tag(SimpleShellView.Pane.helper(id))
                 }
             }
             if ids.isEmpty, state == .ready {
-                Text("None yet.").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                Text("None yet.").font(ShellType.label).foregroundStyle(ShellInk.quiet).placeEdge()
             }
+        }
+    }
+
+    @ViewBuilder private func fold<Line: View, Rows: View>(_ line: Line, isOpen: Bool, @ViewBuilder rows: () -> Rows) -> some View {
+        if open != nil {
+            VStack(alignment: .leading, spacing: 0) {
+                line
+                HUDPlacesFold(open: isOpen, content: rows)
+            }
+        } else {
+            line
+            if isOpen { rows() }
         }
     }
 }
@@ -171,8 +185,8 @@ private struct SimpleContactSidebarRow: View {
         if let contact = contacts.select("contact." + id, as: ContactsFace.self, { $0?.contacts.first { $0.id == id } }) {
             HStack(spacing: NativeAgentSpacing.sm) {
                 SimpleAvatar(contact: contact)
-                VStack(alignment: .leading) {
-                    Text(contact.label).font(ShellType.rail)
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.hair) {
+                    Text(contact.label).font(ShellType.rail).foregroundStyle(ShellInk.text)
                     FaceReadStatus(state: contact.state).font(ShellType.caption)
                 }
             }.frame(minHeight: NativeAgentShellLayout.railItemHeight)
@@ -222,30 +236,34 @@ private struct SimpleFoldLine: View {
             HStack(spacing: NativeAgentSpacing.xs) {
                 Image(systemName: "chevron.right")
                     .font(ShellType.captionSemibold)
-                    .foregroundStyle(NativeAgentShell.secondary)
                     .rotationEffect(.degrees(isOpen ? 90 : 0))
                     .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: isOpen)
                     .accessibilityHidden(true)
-                Text(title).font(ShellType.labelSemibold).foregroundStyle(NativeAgentShell.secondary)
+                Text(title).font(ShellType.labelSemibold)
                 if let count {
                     Text("\(count)")
                         .font(ShellType.caption)
-                        .foregroundStyle(NativeAgentShell.secondary)
                         .monospacedDigit()
-                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(count)))
-                        .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: count)
                 }
-                if waiting {
-                    Circle().fill(NativeAgentShell.needsYou).frame(width: 6, height: 6).accessibilityHidden(true)
-                }
+                if waiting { NeedsYouDot() }
                 Spacer(minLength: 0)
             }
-            .contentShape(Rectangle())
+            .shellRowLabel(trailing: NativeAgentSpacing.xs)
+            .frame(minHeight: NativeAgentShellLayout.controlHeight)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.shellRow)
+        .listRowInsets(EdgeInsets())
         .selectionDisabled()
         .accessibilityLabel(count.map { "\(title), \($0)" } ?? title)
         .accessibilityValue(isOpen ? "open" : waiting ? "closed, waiting for you" : "closed")
         .accessibilityIdentifier("simple.fold.\(title.lowercased())")
+    }
+}
+
+private extension View {
+    func placeEdge() -> some View {
+        padding(.leading, NativeAgentShellLayout.railWordInset)
+            .padding(.trailing, NativeAgentSpacing.xs)
+            .listRowInsets(EdgeInsets())
     }
 }

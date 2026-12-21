@@ -3,7 +3,7 @@
  "id":"native-personality", "kind":"ability", "version":1,
  "reach":{"capabilities":[],"readPaths":[],"hosts":[],"apps":[]},
  "face":{"projection":true},
- "record":{"description":"Draw the Personality page from the persona owner's packet: who I am, my persona documents, how I am becoming, and my dreams.","actions":[],"inputSchema":{"type":"object","required":["profile","documents","identityInitialized","becoming","dreams","keys"]}}
+ "record":{"description":"Draw the Personality page from the persona owner's packet: who I am, my persona documents, what lately came into mind or left it, how I am becoming, and my dreams.","actions":[],"inputSchema":{"type":"object","required":["profile","documents","identityInitialized","becoming","dreams","keys"]}}
 }
 */
 function face(input) {
@@ -22,16 +22,24 @@ function face(input) {
 
     const documents = input.documents;
     sections.push(documents.state === "available"
-        ? {id: "documents", title: "Persona documents", style: "list",
+        ? {id: "documents", title: "My documents", style: "list",
             footer: "Open a document to read or edit it. About you is written from memory and stays read-only here.",
             rows: documents.documents.map(doc => timed({id: "document:" + doc.id, title: doc.title,
                 open: keys["document:" + doc.id].open}, doc.updatedAt))}
-        : issue("documents", "Persona documents", documents.reason));
+        : issue("documents", "My documents", documents.reason));
+
+    const lately = input.lately;
+    if (!lately) {}
+    else if (lately.state !== "available") sections.push(issue("lately", "Lately in mind", lately.reason));
+    else if (lately.passings.length > 0) {
+        sections.push({id: "lately", title: "Lately in mind", style: "timeline",
+            rows: lately.passings.map(p => ({id: p.id, title: p.title, detail: p.detail, at: p.at}))});
+    }
 
     const becoming = input.becoming;
     let reading;
     if (becoming.state === "not_running") {
-        reading = [{id: "becoming-unavailable", title: "My self-reading is unavailable while cognition is not running.", tone: "quiet"}];
+        reading = [{id: "becoming-unavailable", title: "I can't read myself while my inner life isn't running.", tone: "quiet"}];
     } else if (becoming.state === "failed") {
         reading = [{id: "becoming-unavailable", title: "My self-reading is unavailable.", detail: becoming.reason, tone: "failed"}];
     } else if (becoming.state === "none") {
@@ -44,13 +52,10 @@ function face(input) {
 
     const dreams = input.dreams;
     if (dreams.state === "available") {
-        const rows = [{id: "dreams", title: "Dream diary", value: dreams.enabled ? "Dream cycle on" : "Dream cycle off", open: keys.dreams.open}];
+        const rows = [{id: "dreams", title: "Dream diary", value: dreams.enabled ? "On" : "Off", open: keys.dreams.open}];
         for (const entry of dreams.entries) {
             const row = {id: "dream:" + entry.date, title: entry.date, open: keys["dream:" + entry.date].open};
             rows.push(timed(row, entry.modifiedAt));
-        }
-        if (dreams.unreadable !== null && dreams.unreadable > 0) {
-            rows.push({id: "dreams-unreadable", title: dreams.unreadable + " diary files could not be read.", tone: "attention"});
         }
         sections.push({id: "dreams", title: "Dreams", style: "timeline", rows});
     } else sections.push(issue("dreams", "Dreams", dreams.reason));

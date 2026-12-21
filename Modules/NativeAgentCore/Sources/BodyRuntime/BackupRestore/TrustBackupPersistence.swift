@@ -67,8 +67,8 @@ public enum TrustBackupPersistence {
         try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
         let personaRoot = PersistenceCore.defaultPersonaRoot(dataRoot: root).standardizedFileURL
+        try fm.createDirectory(at: personaRoot, withIntermediateDirectories: true)
         try Self.requireRegularDirectory(personaRoot)
-        try Self.requireRegularFile(personaRoot.appendingPathComponent("SOUL.md"), maximumBytes: nil)
         var copied: [String] = []
         if offDisk {
             if try await Self.copyOffDiskItem(personaRoot, relative: "persona", into: dataDir, dataRoot: root) {

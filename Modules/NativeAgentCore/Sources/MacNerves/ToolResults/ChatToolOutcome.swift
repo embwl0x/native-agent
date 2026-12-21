@@ -44,8 +44,11 @@ public enum ChatToolOutcome {
     }
 
     public static func isToolHandBack(_ output: JSONValue) -> Bool {
-        let reply = ToolResult(output)
-        guard let fields = output.objectValue, let status = reply.status, !reply.carriesFailureEvidence else { return false }
+        isToolHandBack(ToolResult(output))
+    }
+
+    private static func isToolHandBack(_ reply: ToolResult) -> Bool {
+        guard let fields = reply.payload.objectValue, let status = reply.status, !reply.carriesFailureEvidence else { return false }
         if case .array(let receipts)? = fields["receipts"],
            receipts.contains(where: { exactResultClass($0, inspectWrappedResult: true).isFailure }) { return false }
         switch fields["reason"] {
@@ -101,11 +104,11 @@ public enum ChatToolOutcome {
         interactionState: String? = nil
     ) -> (status: FoldStatus, outcome: DisplayOutcome) {
         guard kind == InlineInteractionWire.transcriptKind else {
-            if let result, isToolHandBack(result) {
-                return (.plain, displayOutcome(result: result, ok: ok, hasResult: hasResult))
-            }
-            return (ok == false ? .failed : .plain,
-                    displayOutcome(result: result, ok: ok, hasResult: hasResult))
+            let reply = result.map(ToolResult.init)
+            let outcome = displayOutcome(reply: reply, ok: ok, hasResult: hasResult)
+            if reply?.isWaitingInteraction == true { return (.asked, outcome) }
+            let failed = ok == false && reply.map(isToolHandBack) != true
+            return (failed ? .failed : .plain, outcome)
         }
         for recorded in [resultStatus, interactionState] {
             switch (recorded ?? "").lowercased() {
@@ -128,9 +131,13 @@ public enum ChatToolOutcome {
     }
 
     public static func displayOutcome(result: JSONValue?, ok: Bool?, hasResult: Bool) -> DisplayOutcome {
+        displayOutcome(reply: hasResult ? result.map(ToolResult.init) : nil, ok: ok, hasResult: hasResult)
+    }
+
+    private static func displayOutcome(reply: ToolResult?, ok: Bool?, hasResult: Bool) -> DisplayOutcome {
         guard hasResult else { return ok == false ? .failed : (ok == nil ? .pending : .unknown) }
-        guard let value = result else { return ok == false ? .failed : .unknown }
-        let reply = ToolResult(value)
+        guard let reply else { return ok == false ? .failed : .unknown }
+        let value = reply.payload
         let classification = ChatToolOutcome.recordedResultClass(value) ?? reply.outcome
         let macOutcome = MacControlReceiptOutcome.projecting(envelope: value)
         let fields: [String: JSONValue] = { if case .object(let fields) = value { return fields }; return [:] }()

@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `TranscriptRow.swift` | The row a conversation's face is built from, the same on the Mac and the iPhone, and its groups: tool runs, mirrored cards, replies, quiet gaps, and the reply that hosts a run's cards |
+// Blueprint: | `TranscriptRow.swift` | The row a conversation's face is built from, the same on the Mac and the iPhone, and its groups: tool runs, mirrored cards, replies, quiet gaps, the reply that hosts a run's cards, and the window of latest rows a reader holds |
 
 public protocol TranscriptRow: Sendable, Equatable {
     var id: String { get }
@@ -73,6 +73,24 @@ public enum TranscriptGrouping {
             hosts[reply.id, default: []] += groups[index].messages.filter { $0.metadata?.interactionMirror == nil }.map(\.id)
         }
         return hosts
+    }
+
+    public static func windowStart<Row: TranscriptRow>(_ rows: [Row], limit: Int, anchors: [String?]) -> Int {
+        var start = max(0, rows.count - limit)
+        for case let anchor? in anchors where start > 0 {
+            if let index = rows.lastIndex(where: { $0.id == anchor }) { start = min(start, index) }
+        }
+        return start
+    }
+
+    public static func runStart<Row: TranscriptRow>(_ rows: [Row], at index: Int) -> Int {
+        func inRun(_ row: Row) -> Bool {
+            (row.role == "system" && row.content.hasPrefix("[tool:")) || (row.role == "tool" && row.metadata?.interactionMirror == nil)
+        }
+        guard rows.indices.contains(index), inRun(rows[index]) else { return index }
+        var start = index
+        while start > 0, inRun(rows[start - 1]) { start -= 1 }
+        return start
     }
 
     public static func readableText(_ content: String) -> String {

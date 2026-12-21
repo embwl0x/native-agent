@@ -156,10 +156,10 @@ extension AppModel {
     }
 
     @MainActor
-    func runDreamPassForDreams(parent: Turn? = nil) async -> (ok: Bool, busy: [String], stopped: Bool) {
+    func runDreamPassForDreams() async -> (ok: Bool, busy: [String], stopped: Bool) {
         dreamError = nil
         do {
-            let result = try await NativeAgentEngine.runDream(dataRoot: engine.dataRoot, trigger: .manual, parent: parent)
+            let result = try await NativeAgentEngine.dreamNow(dataRoot: engine.dataRoot)
             if result["status"] as? String == "stopped" {
                 statusText = (result["entriesWritten"] as? Int ?? 0) > 0
                     ? "Dream cycle stopped after writing a diary entry" : "Dream cycle stopped"

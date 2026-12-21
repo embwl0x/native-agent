@@ -6,7 +6,7 @@ struct DeskWaitArgs: DoorArgs {
     static let handleField = DoorFieldDescriptor.string("handle", "The item's handle or visible Desk number.", required: true, subject: true)
     static let onField = DoorFieldDescriptor("on", ToolSchema.obj([
             ("anyOf", .array([
-                ToolSchema.strSchema("A name, a sentence saying what you wait for, or a conversation id (a status only), or one observed Desk/experience id (released when it settles)."),
+                ToolSchema.strSchema("agent for my own time, owner for a user answer, another name or description to hold, or a Desk/experience id to return on settlement."),
                 ToolSchema.obj([("type", .string("array")), ("items", ToolSchema.strSchema("An observed Desk/experience id.")), ("minItems",
                     .int(1))]),
                 AppActions.causeSchema,
@@ -27,7 +27,8 @@ struct DeskWaitArgs: DoorArgs {
         case .object:
             guard let trigger = DeskStep.CausalWait.Trigger(declared: raw) else {
                 throw DoorDecodeError(path: door.path + ".on",
-                                      accepted: "one cause: {at:<ISO 8601 instant>}, {happening:{kind,subject}} or {desk:<id>}")
+                                      accepted: "one cause: {at:<ISO 8601 instant>}, {happening:{kind:<kind>,subject:<exact subject>}} or {desk:<id>}; "
+                                          + "a wait in your own words is on:\"<words>\", a plain string")
             }
             on = nil
             cause = trigger

@@ -28,7 +28,9 @@ extension AgentCommsActions {
                 .toolCall], effectInputPolicy: .agentConnection, description: """
                 Connect a participant by name, URL or desktop app. First resolve it with agent.contacts; Codex/Claude may also name providers. Call \
                 directly: Trust supplies any required approval card with the exact change. Name alone finds a supported installed host and adds one \
-                MCP entry for nativeagent-link with a connection-specific key. Preserves other settings; keeps the newest NativeAgent backup for \
+                MCP entry for nativeagent-link with a connection-specific key. Connecting Claude Code also turns on \
+                cross-session messaging for all Claude Code sessions on this Mac. Disconnect restores that setting if the agent changed it and \
+                it still has the value the agent wrote. Setup preserves other settings and keeps the newest NativeAgent backup for \
                 each owned section beside its file and removes those backups on disconnect. Unknown/uninstalled hosts leave settings unchanged; no \
                 app is restarted unless reopen:true. Setup may run one fixed CLI verification probe asking the participant to answer through the entry; \
                 this is a message, not task work or an authority grant. Connected requires an authenticated inbound request, not a successful CLI \
@@ -48,7 +50,7 @@ extension AgentCommsActions {
                 Omitted, it is 20, or 2 when the contact's last three counted sends got no answer within 20 seconds; expects_reply:false \
                 holds at most 2 for its receipt. An answered receipt has reply, replied_at and delivery:answered. Timeout preserves queued delivery and the later reply; \
                 async lanes return immediately with wait_ignored:lane_is_async. A known agent not yet connected is connected first through its \
-                setup gates. Continues the current thread; conversation names a separate one, new_conversation:true starts fresh. While its reply \
+                setup gates. Continues the thread. Only where supported, conversation names one and new_conversation:true starts fresh. While its reply \
                 is still coming, a new message queues behind it and goes by itself when that reply settles. Queued or delivered is not done; never \
                 auto-resend.
                 """),

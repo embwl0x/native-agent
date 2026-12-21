@@ -32,6 +32,7 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
         return (mirrorInteractionSessionId, mirrorInteractionId)
     }
     public var attachments: [PersistedAttachment]?
+    public var attribution: MessageAttribution?
     public var origin: ChatMessageOriginMetadata?
     public var envelope: ChatMessageOriginMetadata?
     public var workingCommentaryChars: Int?
@@ -39,9 +40,11 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
     public var mechanicalKind: String?
     public var failureWork: String?
     public var awaitingConsumption: Bool?
+    public var terminalState: String?
 
     enum CodingKeys: String, CodingKey {
         case model, requestedModel, reasoningEffort, fileAccessMode, codexSandbox, error, partial, cancelled, completionState, failureWork
+        case terminalState
         case providerRefusal = "provider_refusal"
         case providerRefusalDraft = "provider_refusal_draft"
         case kind
@@ -55,7 +58,7 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
         case approvalId = "approval_id"
         case inputJSON = "input"
         case attachments
-        case origin
+        case origin, attribution
         case workingCommentaryChars
         case turnTraceId
     }
@@ -67,7 +70,7 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
 
     private enum RetainedKeys: String, CodingKey {
         case toolName, resultSummary, resultStatus, approvalId, inputJSON
-        case interaction, interactionId, interactionSessionId, envelope, mechanicalKind, awaitingConsumption
+        case interaction, interactionId, interactionSessionId, envelope, mechanicalKind, awaitingConsumption, terminalState
     }
     private struct InteractionState: Decodable {
         struct State: Decodable { let name: String }
@@ -99,11 +102,13 @@ public struct ChatMessageMetadata: Codable, Hashable, Sendable {
         mirrorInteractionSessionId = try retained.decodeIfPresent(String.self, forKey: .interactionSessionId)
         mechanicalKind = try retained.decodeIfPresent(String.self, forKey: .mechanicalKind)
         awaitingConsumption = try retained.decodeIfPresent(Bool.self, forKey: .awaitingConsumption)
+        terminalState = try retained.decodeIfPresent(String.self, forKey: .terminalState)
         ok = try fields.decodeIfPresent(Bool.self, forKey: .ok)
         durationMs = try fields.decodeIfPresent(Int.self, forKey: .durationMs)
         beforeContent = try fields.decodeIfPresent(String.self, forKey: .beforeContent)
         afterContent = try fields.decodeIfPresent(String.self, forKey: .afterContent)
         workingCommentaryChars = try fields.decodeIfPresent(Int.self, forKey: .workingCommentaryChars)
+        attribution = try fields.decodeIfPresent(MessageAttribution.self, forKey: .attribution)
         if fields.contains(.origin) {
             do { origin = try fields.decode(ChatMessageOriginMetadata.self, forKey: .origin) }
             catch { origin = ChatMessageOriginMetadata(surface: "unreadable") }

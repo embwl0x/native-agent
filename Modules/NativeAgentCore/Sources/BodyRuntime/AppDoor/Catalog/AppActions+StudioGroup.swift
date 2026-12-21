@@ -16,7 +16,7 @@ extension AppActions {
         return [
         AppAction("make.add", "make", """
             Add a file (path) or words I already hold (content) to Make. For content with an existing ref, omit name to keep its file type. \
-            For a new piece with content, supply name with its type, such as board.html. Returns the ref
+            For a new piece with content, give a name. Omit the extension to infer SVG, HTML, a board or JSON from the content, otherwise Markdown. Returns the ref
             """,
                   [.optional("path"), .optional("content"), .optional("name"), .optional("ref"), .optional("prompt"), .optional("model")],
                   examples: [["path": .string("<file path>")], ["content": .string("<words>"), "name": .string("<name.md>")]], warn: """

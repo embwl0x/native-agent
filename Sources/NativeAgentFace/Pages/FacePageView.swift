@@ -2,20 +2,24 @@ import AppKit
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `FacePageView.swift` | Page slots, answering doors and document demands, a leaf or view block handed to what draws it; MacFaceLinks owns destinations |
+// Blueprint: | `FacePageView.swift` | Page slots, answering doors and document demands, a leaf or view block handed to what draws it; a page `FaceFence.keepsMain` does not keep (not Trust, the Inbox, a single item's sheet or the approvals list) drawn in the house look (`facePageKit`) with its name handed to the fence (`facePageName`), its summary on its sections' heading edge and its scrolling rows dissolving at both edges, a fenced page as before; a scrolling page builds only the rows on screen and hands its rows the scroll that reveals one by its item (`faceScroll`), and a page shown again starts from the drawing its sessions hold (`FaceDrawing`); `FaceObservation` holds its body reader only while its page is shown or reached for (`facePageStage`) and a page's waiting spinner is still while it is hidden; MacFaceLinks owns destinations |
 
 struct FacePageView: View {
     static let standaloneInset = NativeAgentSpacing.pageInset
     let page: String
     var only: String? = nil
     var rowID: String? = nil
-    var isReading = false
+    var reading: SidebarItem? = nil
+    var readsAlways = false
+    var approvals = false
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.quietCaptureSession) private var capture
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.faceStyle) private var faceStyle
     @State private var feedback: String?
-    @State private var readIssue: String?
+    @State private var ownReadIssue: String?
+    private var readIssue: String? { ownReadIssue }
     @State private var topRequest = UUID()
     @State private var activityTarget: ActivityTarget?
     @State private var document: PageDocument?
@@ -43,7 +47,10 @@ struct FacePageView: View {
         return appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self)
     }
     private var title: String { QuietPages.page(named: page)?.title ?? page }
-    private var readsInPlace: Bool { isReading && snapshot == nil && rowID == nil && only == nil }
+    private var isReading: Bool { readsAlways || reading.map { appModel.panelIsReading($0) } ?? false }
+    private var readsInPlace: Bool { snapshot == nil && rowID == nil && only == nil && isReading }
+    private var housePage: Bool { !FaceFence.keepsMain(page: page, item: rowID, approvals: approvals) }
+    private var bottomDissolve: CGFloat { quietOffscreenRead ? 0 : AliveMetrics.sectionSpacing }
     private var showsIssueInPlace: Bool { readsInPlace || (snapshot?.drawnFace == nil && (rowID != nil || only != nil)) }
 
     private var pageIssue: String? {
@@ -56,16 +63,19 @@ struct FacePageView: View {
 
     var body: some View {
         content
+            .environment(\.facePageKit, housePage)
+            .environment(\.facePageName, page)
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: [.top, .bottom])
             .authoredSecretEntry(page: page)
             .safeAreaInset(edge: .bottom) {
                 if let readIssue, !showsIssueInPlace { FaceObservationIssue(text: readIssue) }
             }
-            .modifier(FaceObservation(demand: .key(.page(page)), reported: $readIssue)).environment(\.boardPage, page)
-            .sheet(item: $activityTarget) { target in
+            .modifier(FaceObservation(demand: .key(.page(page)), reported: $ownReadIssue)).environment(\.boardPage, page)
+            .onAppear { FaceLinkLog.during = .mount(page: page) }
+            .pageSheet(item: $activityTarget) { target in
                 MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
             }
-            .sheet(item: $document) { document in
+            .pageSheet(item: $document) { document in
                 FaceDocumentSheet(request: DocumentRequest(id: document.id, subject: document.subject)) { self.document = nil }
             }
     }
@@ -77,9 +87,9 @@ struct FacePageView: View {
                     if let row = face.allRows.first(where: { $0.id == rowID }) {
                         FaceView(face: PartFace(sections: [.init(id: rowID, style: .list, rows: [row])]),
                                  door: door, session: session, leaf: { Self.leaf($0) })
-                    } else { Text("This item is no longer on \(title).").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary) }
+                    } else { Text("This item is no longer on \(title).").font(ShellType.label).foregroundStyle(ShellInk.quiet) }
                 } else if let message = snapshot?.error?.message {
-                    Text(message).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    Text(message).font(ShellType.label).foregroundStyle(ShellInk.quiet)
                 } else if let readIssue {
                     Text(readIssue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
                 } else { ShellLoadingState(text: "Waiting on \(title)…") }
@@ -92,7 +102,7 @@ struct FacePageView: View {
                     FaceView(face: PartFace(sections: face.sections.filter { $0.id == only }.map { var open = $0; open.folded = nil; return open }),
                              door: door, session: session, leaf: { Self.leaf($0) })
                 } else if let message = snapshot?.error?.message ?? pageIssue {
-                    Text(message).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    Text(message).font(ShellType.label).foregroundStyle(ShellInk.quiet)
                 } else if let readIssue {
                     Text(readIssue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
                 } else {
@@ -115,7 +125,7 @@ struct FacePageView: View {
                 var item = selected
                 if let row {
                     guard let open = row.open, case .page(let target, item: let linked?)? = FaceLink(open), target == page else {
-                        return AnyView(Text("This row has no item link on " + page + ".").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary))
+                        return AnyView(Text("This row has no item link on " + page + ".").font(ShellType.label).foregroundStyle(ShellInk.quiet))
                     }
                     item = linked
                 }
@@ -127,20 +137,16 @@ struct FacePageView: View {
                 pinnedHeader
                 if let feedback {
                     linkFeedback(feedback)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, NativeAgentSpacing.pageInset)
-                        .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-                        .frame(maxWidth: .infinity)
+                        .pageColumn()
                         .padding(.top, AliveMetrics.sectionSpacing)
                 }
-                List {
+                dissolving(List {
                     FaceView(snapshot: snapshot, title: title, header: false, door: door, session: session, leaf: { Self.leaf($0) })
                 }
                 .faceList()
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
-                .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
-                .aliveTopDissolve(gap: AliveMetrics.sectionSpacing)
+                .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top))
                 .pageScrollColumn()
                 .environment(\.faceListColumnWidth, TodayMetrics.contentWidth)
                 .contentMargins(.bottom, quietOffscreenRead ? NativeAgentSpacing.section : NativeAgentSpacing.pageTop, for: .scrollContent)
@@ -153,16 +159,20 @@ struct FacePageView: View {
     @ViewBuilder private var pinnedHeader: some View {
         let face = snapshot?.status == .ready ? snapshot?.face : nil
         AlivePageHeader(title: face?.title.flatMap { $0.isEmpty ? nil : $0 } ?? title, line: face?.line, wrapsLine: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, NativeAgentSpacing.pageInset)
-            .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .top)
+            .padding(.leading, housePage ? faceStyle.headingInset : 0)
+            .pageColumn()
+    }
+
+    @ViewBuilder private func dissolving(_ content: some View) -> some View {
+        if housePage { content.aliveScrollDissolve(gap: AliveMetrics.sectionSpacing, bottom: bottomDissolve) }
+        else { content.aliveTopDissolve(gap: AliveMetrics.sectionSpacing) }
     }
 
     private var scrollingContent: some View {
         VStack(alignment: .leading, spacing: 0) {
         pinnedHeader
-        ScrollViewReader { reader in
+        ShellRoom(anchor: .topLeading) {
+        dissolving(ScrollViewReader { reader in
         ScrollView {
             VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
                 if readsInPlace {
@@ -174,33 +184,32 @@ struct FacePageView: View {
                 }
                 if let snapshot {
                     FaceView(snapshot: snapshot, title: title, header: false, door: door, session: session, leaf: { Self.leaf($0) }).id(page)
+                        .environment(\.faceScroll, FaceScroll { reader.scrollTo($0) })
                 } else if let pageIssue {
-                    Text(pageIssue).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
+                    Text(pageIssue).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
                 } else if !isReading {
-                    Text("Waiting on " + title + "…").font(ShellType.label).foregroundStyle(NativeAgentShell.secondary)
+                    ShellLoadingState(text: "Waiting on " + title + "…")
                 }
                 if let feedback { linkFeedback(feedback) }
             }
-            .padding(.horizontal, NativeAgentSpacing.pageInset)
             .padding(.bottom, quietOffscreenRead ? NativeAgentSpacing.section : NativeAgentSpacing.pageTop)
-            .frame(maxWidth: TodayMetrics.contentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .top)
+            .pageColumn()
             .id("face-top")
         }
         .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
         .onChange(of: topRequest) {
             withAnimation(Animation.respecting(NativeAgentMotion.scrollJump, reduceMotion: reduceMotion)) { reader.scrollTo("face-top", anchor: .top) }
         }
-        }
-        .aliveTopDissolve(gap: AliveMetrics.sectionSpacing)
+        })
         .pageScrollColumn()
+        }
         }
         .padding(.top, TodayMetrics.topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func linkFeedback(_ words: String) -> some View {
-        Text(words).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary).textSelection(.enabled)
+        Text(words).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -212,7 +221,7 @@ struct FacePageView: View {
         if block.isTableSlice { return AnyView(MacTableSlice(block: block)) }
         if block.kind == "view", let view = block.view { return AnyView(FaceSourceView(key: block.key, view: view)) }
         guard let piece = piece(block) else {
-            return AnyView(Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(NativeAgentShell.secondary))
+            return AnyView(Text(block.alt ?? PartFace.Block.updateNote).font(ShellType.label).foregroundStyle(ShellInk.quiet))
         }
         if block.leaf == BoardDocument.type {
             return AnyView(PageMakeBoard(reference: piece.reference, version: piece.version, cards: block.cards ?? [:], choices: block.choices ?? [])
@@ -307,7 +316,7 @@ extension AppModel {
 }
 
 enum MacFaceLinks {
-    @MainActor static func follow(_ destination: FaceDestination, appModel: AppModel) async throws {
+    @MainActor static func follow(_ destination: FaceDestination) async throws {
         _ = try await ApplicationLifetime.shared.navigate(.init(destination: destination, policy: .foreground), byPerson: true)
     }
 
@@ -391,6 +400,8 @@ struct FaceReadStatus: View {
     let state: FaceReadState?
     @Environment(\.font) private var font
     @Environment(\.faceObservationIssue) private var observationIssue
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
 
     var body: some View {
         Group {
@@ -409,8 +420,8 @@ struct FaceReadStatus: View {
     @ViewBuilder private func waiting(_ words: String) -> some View {
         if observationIssue == nil {
             HStack(spacing: NativeAgentSpacing.sm) {
-                ProgressView().controlSize(.small)
-                Text(words).foregroundStyle(NativeAgentShell.secondary)
+                ProgressView(value: pageShown ? nil : 0.0).progressViewStyle(.circular).controlSize(.small)
+                Text(words).foregroundStyle(ShellInk.quiet)
             }
             .accessibilityElement(children: .combine)
         }
@@ -424,6 +435,8 @@ extension EnvironmentValues {
 struct FaceObservation: ViewModifier {
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+    @Environment(\.facePageStage) private var pageStage
+    private var pageShown: Bool { pageStage.shown }
     @State private var subscription = FaceObservationSubscription()
     @State private var held: String? = nil
     @Environment(\.faceObservationIssue) private var enclosingIssue
@@ -436,12 +449,13 @@ struct FaceObservation: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        let live: FaceDemand? = quietOffscreenRead ? nil : pageShown ? demand : pageStage.reached ? demand.flatMap(Self.ahead) : nil
         content.environment(\.faceObservationIssue, reported?.wrappedValue ?? held ?? enclosingIssue).safeAreaInset(edge: .bottom) {
             if reported == nil, let held { FaceObservationIssue(text: held) }
-        }.task(id: quietOffscreenRead ? nil : demand) {
+        }.task(id: live) {
+            guard let live else { return }
             report(nil)
-            guard !quietOffscreenRead, let demand else { return }
-            do { try await subscription.observe(demand, client: appModel.client) }
+            do { try await subscription.observe(live, client: appModel.client) }
             catch is CancellationError {
             } catch {
                 guard !Task.isCancelled else { return }
@@ -453,6 +467,10 @@ struct FaceObservation: ViewModifier {
     private func report(_ issue: String?) {
         if let reported { reported.wrappedValue = issue } else { held = issue }
     }
+
+    private static func ahead(_ demand: FaceDemand) -> FaceDemand? {
+        if case .key(.page(let page)) = demand { .pageAhead(page) } else { nil }
+    }
 }
 
 struct FaceObservationIssue: View {
@@ -463,7 +481,7 @@ struct FaceObservationIssue: View {
     }
 }
 
-@MainActor private final class FaceObservationSubscription {
+@MainActor final class FaceObservationSubscription {
     private var held: Task<Void, Error>?
     private var releaseFailure: WireFailure?
 
@@ -511,6 +529,7 @@ struct FaceDocumentSheet: View {
         PageSheetHost(title: "Document", onDone: onDone) {
             FaceDocumentReader(identity: request.id, presentation: { _ in try await appModel.documentPresentation(request.subject) })
             .padding(NativeAgentSpacing.lg)
+            .scrollsInPlace()
         }
     }
 }

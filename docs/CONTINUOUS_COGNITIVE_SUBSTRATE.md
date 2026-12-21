@@ -19,7 +19,7 @@ an effect receipt and a lived moment. The next reading can use that evidence wit
 allowed by its owner. The [Stop law](STOP.md) keeps the terminal evidence and releases held work
 when an effect is cancelled.
 
-Persona and `MemoryStore` remain the authorities for persona and durable memory.
+`MemoryStore` remains the authority for durable memory and for [the self](AGENT_IS_THE_APP.md#the-self), the persona the agent holds in mind.
 `CognitiveSubstrate` owns accumulated drive, `OrganismKernel` owns body state and
 `ExperienceStore` owns what happened. Attention, context and Face projections derive their
 readings from these owners and create no additional authority.

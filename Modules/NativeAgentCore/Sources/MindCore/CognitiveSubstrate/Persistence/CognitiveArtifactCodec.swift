@@ -72,6 +72,7 @@ enum CognitiveArtifactCodec {
             for key in ["soundRutTurnsSinceSurfaced", "remindedOfTurnsSinceSurfaced"] {
                 try field(key) { if case .int(let count) = $0 { return count >= 0 && Int(exactly: count) != nil }; return false }
             }
+            try strings("lastSoundEchoNodeIds", uuids: true)
             try field("soundRutSignature") { $0.stringValue.map { $0.contains(":") } == true }
             try field("soundRutEarlyRepeatSpent") { if case .bool = $0 { return true }; return false }
             try field("fingerprintFamily") {
@@ -105,6 +106,16 @@ enum CognitiveArtifactCodec {
             guard number(object, "socialWarmth", range: -1...1) else { throw FieldFailure(path: family + ".socialWarmth") }
             for key in ["lastUserPresenceAt", "lastWarmPresenceAt"] {
                 try field(key) { $0.numberValue(coercingStrings: false, finiteOnly: true) != nil }
+            }
+            for key in ["refeltNodes", "refeltRecords"] {
+                try field(key) {
+                    guard case .object(let dates) = $0 else { return false }
+                    return dates.allSatisfy { id, date in
+                        let valid = key == "refeltNodes" ? UUID(uuidString: id) != nil
+                            : !id.isEmpty && id == MemoryStorage.contextRecordID(id)
+                        return valid && date.numberValue(coercingStrings: false, finiteOnly: true) != nil
+                    }
+                }
             }
             try field("lived") {
                 switch $0 {
